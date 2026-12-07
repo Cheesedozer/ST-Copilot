@@ -72,6 +72,11 @@ const _SETTINGS_DEF = [
     { key: 'customKey',   stId: 'scp-custom-key',   spId: 'scp-sp-custom-key',   type: 'input', profileKey: true },
     { key: 'customModel', stId: 'scp-custom-model', spId: 'scp-sp-custom-model', type: 'input', profileKey: true },
     { key: 'maxTokens',   stId: 'scp-max-tokens',   spId: 'scp-sp-max-tokens',   type: 'input', toVal: Number, profileKey: true },
+    { key: 'reasoningEffort', stId: 'scp-reasoning-effort', spId: 'scp-sp-reasoning-effort', type: 'select', profileKey: true,
+      fromSetting: s => s.reasoningEffort || 'follow_st',
+      onChange: () => { _syncReasoningQuickSelector(); } },
+    { key: 'reasoningBudgetTokens', stId: 'scp-reasoning-budget', spId: 'scp-sp-reasoning-budget', type: 'input',
+      toVal: v => Math.max(0, parseInt(v) || 0), profileKey: true },
 
     // ── Context ───────────────────────────────────────────────────────────────
     { key: 'contextDepth', stId: 'scp-depth-slider', spId: 'scp-sp-depth-slider', type: 'slider', toVal: Number,
@@ -89,12 +94,15 @@ const _SETTINGS_DEF = [
       fromSetting: s => s.systemPrompt || DEFAULT_SYSTEM_PROMPT,
       toVal: v => v.trim() === DEFAULT_SYSTEM_PROMPT.trim() ? '' : v },
 
-    // ── Character Edit ────────────────────────────────────────────────────────
+    // ── Character & Persona Edit ──────────────────────────────────────────────
     { key: 'charEditAIEnabled', stId: 'scp-char-edit-enabled', spId: 'scp-sp-char-edit-enabled', type: 'checkbox', updCtx: true, profileKey: true },
+    { key: 'personaEditAIEnabled', stId: 'scp-persona-edit-enabled', spId: 'scp-sp-persona-edit-enabled', type: 'checkbox', updCtx: true, profileKey: true },
     { key: 'charEditPrompt', stId: 'scp-char-edit-prompt', spId: 'scp-sp-char-edit-prompt', type: 'textarea', updCtx: true, profileKey: true,
       fromSetting: s => s.charEditPrompt || DEFAULT_CHAR_EDIT_DIRECTIVE.trim(),
       toVal: v => v.trim() === DEFAULT_CHAR_EDIT_DIRECTIVE.trim() ? '' : v },
-    { key: 'cardGuideEnabled', stId: 'scp-card-guide-enabled', spId: 'scp-sp-card-guide-enabled', type: 'checkbox', updCtx: true, profileKey: true },
+    { key: 'cardGuideMode', stId: 'scp-card-guide-mode', spId: 'scp-sp-card-guide-mode', type: 'select', updCtx: true, profileKey: true,
+      fromSetting: s => s.cardGuideMode || (s.cardGuideEnabled === false ? 'off' : 'on_demand'),
+      onChange: val => { getSettings().cardGuideEnabled = val !== 'off'; saveSettings(); } },
     { key: 'cardGuidePrompt', stId: 'scp-card-guide-prompt', spId: 'scp-sp-card-guide-prompt', type: 'textarea', updCtx: true, profileKey: true,
       fromSetting: s => s.cardGuidePrompt || DEFAULT_CARD_GUIDE_PROMPT.trim(),
       toVal: v => v.trim() === DEFAULT_CARD_GUIDE_PROMPT.trim() ? '' : v },
@@ -161,6 +169,7 @@ const _CE_FIELDS_DEF = [
 const _OV_EL_MAP = {
     contextDepth: ['scp-sp-ov-depth-slider', 'scp-sp-ov-depth-val'],
     maxTokens: ['scp-sp-ov-max-tokens'],           localHistoryLimit: ['scp-sp-ov-history-limit'],
+    reasoningEffort: ['scp-sp-ov-reasoning-effort'],
     reasoningTrimStrings: ['scp-sp-ov-reasoning-trim'], systemPrompt: ['scp-sp-ov-sysprompt'],
     connectionSource: ['scp-sp-ov-conn-source'],   customUrl: ['scp-sp-ov-custom-url'],
     customKey: ['scp-sp-ov-custom-key'],           customModel: ['scp-sp-ov-custom-model'],
@@ -185,7 +194,6 @@ const _OV_EL_MAP = {
 // Profile keys
 const _PROFILE_KEYS = [
     ..._SETTINGS_DEF.filter(d => d.profileKey).map(d => d.key),
-    'includeAuthorsNote', 'includeCharacterCard'
 ];
 
 // ─── Configuration Profiles ───────────────────────────────────────────────────
@@ -531,12 +539,21 @@ export function buildThemeEditor(containerOverride) {
 
 // ─── Settings Engine ──────────────────────────────────────────────────────────
 
+function _syncReasoningQuickSelector() {
+    const q = document.getElementById('scp-reasoning-effort-quick');
+    if (!q) return;
+    const eff = getEffectiveSettings();
+    q.value = eff.reasoningEffort || 'follow_st';
+    q.classList.toggle('scp-overridden', 'reasoningEffort' in getSessionOverrides());
+}
+
 function _applyConnectionSourceVisibility(val) {
-    [['scp-profile-group', 'scp-custom-profile-group'],
-     ['scp-sp-global-profile-group', 'scp-sp-custom-profile-group']].forEach(([pId, cId]) => {
-        const pEl = document.getElementById(pId); const cEl = document.getElementById(cId);
+    [['scp-profile-group', 'scp-custom-profile-group', 'scp-reasoning-budget-group'],
+     ['scp-sp-global-profile-group', 'scp-sp-custom-profile-group', 'scp-sp-reasoning-budget-group']].forEach(([pId, cId, bId]) => {
+        const pEl = document.getElementById(pId); const cEl = document.getElementById(cId); const bEl = document.getElementById(bId);
         if (pEl) pEl.style.display = val === 'profile' ? '' : 'none';
         if (cEl) cEl.style.display = val === 'custom' ? '' : 'none';
+        if (bEl) bEl.style.display = val === 'custom' ? '' : 'none';
     });
     if (val === 'profile') updateSPConnProfileList();
 }
@@ -730,6 +747,7 @@ export function updateSettingsUI() {
         b.style.color = active ? 'var(--SmartThemeQuoteColor,#a99bfb)' : ''; b.style.borderColor = active ? 'rgba(124,109,250,0.5)' : ''; b.style.background = active ? 'rgba(124,109,250,0.12)' : '';
     });
     _applyConnectionSourceVisibility(s.connectionSource ?? 'default');
+    _syncReasoningQuickSelector();
     const agPicker = document.getElementById('scp-ce-alt-greetings-picker');
     if (agPicker) agPicker.style.display = s.charEditFields?.alternate_greetings ? '' : 'none';
     refreshProfilesDropdown(); buildThemeEditor();
@@ -770,6 +788,7 @@ export function syncSPFromSettings() {
     if (ovPg) ovPg.style.display = eff.connectionSource === 'profile' ? '' : 'none';
     if (ovCus) ovCus.style.display = eff.connectionSource === 'custom' ? '' : 'none';
     g('scp-sp-ov-conn-profile', eff.connectionProfileId ?? '');
+    g('scp-sp-ov-reasoning-effort', eff.reasoningEffort || 'follow_st');
 
     const ovi = (id, key) => { const el = document.getElementById(id); if (el) el.value = key in ov ? (ov[key] ?? '') : ''; };
     ovi('scp-sp-ov-custom-url', 'customUrl'); ovi('scp-sp-ov-custom-key', 'customKey'); ovi('scp-sp-ov-custom-model', 'customModel');
@@ -801,9 +820,9 @@ export function syncSPFromSettings() {
         import('../features/feature-character-ui.js').then(m => m.refreshAltGreetingsPickers());
     }
     updateSPOverrideIndicators();
+    _syncReasoningQuickSelector();
     buildThemeEditor(document.getElementById('scp-sp-theme-section'));
     buildBackgroundSettingsUI(document.getElementById('scp-sp-bg-settings'));
-    import('./ui-window.js').then(m => m._setupBgUpload('scp-sp-bg-upload-btn', 'scp-sp-bg-url', () => _syncBgToOverlay()));
     import('../features/feature-memory.js').then(m => m.updateMemoryDot());
 }
 
@@ -821,6 +840,7 @@ export function updateSessionOverrideIndicator() {
     const gearDot = document.getElementById('scp-gear-ov-dot'); if (gearDot) gearDot.style.display = has ? '' : 'none';
     document.getElementById('scp-ext-settings-btn')?.classList.toggle('scp-has-overrides', has);
     updateSPOverrideIndicators();
+    _syncReasoningQuickSelector();
     const info = document.getElementById('scp-sp-footer-info');
     if (info) { const count = Object.keys(getSessionOverrides()).length; info.textContent = count ? `${count} session override${count !== 1 ? 's' : ''} active` : ''; }
     const ov = getSessionOverrides(); const hasDepthOv = 'contextDepth' in ov;
@@ -1189,6 +1209,7 @@ export function setupSettingsPanelListeners() {
     });
     bindOv('scp-sp-ov-custom-url', 'customUrl'); bindOv('scp-sp-ov-custom-key', 'customKey'); bindOv('scp-sp-ov-custom-model', 'customModel');
     bindOvSel('scp-sp-ov-conn-profile', 'connectionProfileId');
+    bindOvSel('scp-sp-ov-reasoning-effort', 'reasoningEffort');
     bindOv('scp-sp-ov-max-tokens', 'maxTokens', false, Number); bindOv('scp-sp-ov-history-limit', 'localHistoryLimit', false, Number);
     bindOv('scp-sp-ov-reasoning-trim', 'reasoningTrimStrings'); bindOv('scp-sp-ov-char-edit-prompt', 'charEditPrompt');
     bindOv('scp-sp-ov-lb-manage-prompt', 'lorebookManagePrompt'); bindOv('scp-sp-ov-chat-edit-prompt', 'chatEditPrompt');
@@ -1277,9 +1298,29 @@ export function buildBackgroundSettingsUI(container) {
             const file = inp.files?.[0]; if (!file) return;
             if (file.size > 25 * 1024 * 1024) { toastr.warning('File too large (>25MB).', EXT_DISPLAY); return; }
             const dataUrl = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(null); r.readAsDataURL(file); });
-            if (!dataUrl) return;
+            if (!dataUrl || typeof dataUrl !== 'string') return;
             const s2 = getSettings(); const id = 'bg_' + Date.now();
-            s2.customBackgrounds[id] = { name: file.name, dataUrl, isVideo: file.type.startsWith('video/'), fit: 'cover' }; s2.windowBg = id; saveSettings(); rebuildAll();
+            const isVideo = file.type.startsWith('video/');
+            const ext = (file.name.split('.').pop() || (isVideo ? 'mp4' : 'png')).replace(/[^a-z0-9]/gi, '').slice(0, 8) || 'bin';
+            const fileName = `copilot_${id}.${ext}`;
+            const commaIdx = dataUrl.indexOf(',');
+            const rawB64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+            let uploaded = false;
+            try {
+                const ctx = SillyTavern.getContext();
+                const res = await fetch('/api/files/upload', {
+                    method: 'POST',
+                    headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name: fileName, data: rawB64 }),
+                });
+                uploaded = res.ok;
+            } catch (_) {}
+            if (uploaded) {
+                s2.customBackgrounds[id] = { name: file.name, fileName, fileUrl: `/user/files/${fileName}`, isVideo, fit: 'cover' };
+            } else {
+                s2.customBackgrounds[id] = { name: file.name, dataUrl, isVideo, fit: 'cover' };
+            }
+            s2.windowBg = id; saveSettings(); rebuildAll();
         };
         inp.click();
     }));
@@ -1298,7 +1339,12 @@ export function buildBackgroundSettingsUI(container) {
     actWrap.appendChild(mkBtn('trash', 'Delete', isSP ? 'scp-sp-danger-btn' : '', async () => {
         const val = typeSel.value; if (val === 'none') return;
         const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Background', message: 'Delete this background?' }); if (!ok) return;
-        const s2 = getSettings(); delete s2.customBackgrounds[val]; s2.windowBg = 'none'; saveSettings(); rebuildAll();
+        const s2 = getSettings();
+        const removed = s2.customBackgrounds[val];
+        if (removed?.fileName) {
+            import('../session.js').then(m => m.deleteSessionFile(removed.fileName)).catch(() => {});
+        }
+        delete s2.customBackgrounds[val]; s2.windowBg = 'none'; saveSettings(); rebuildAll();
     }));
     container.appendChild(actWrap);
 

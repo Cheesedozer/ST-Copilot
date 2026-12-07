@@ -9,6 +9,7 @@ const STUBBED = [
     /\/src\/index\.js$/,
     /\/src\/utils\/util-(debug|diff|colorpicker)\.js$/,
     /\/src\/features\/feature-(lorebook-ui|chatedit-ui|tools-ui|character-manager-ui|stats|preset-ui)\.js$/,
+    /\/src\/features\/persona-ui\.js$/,
 ];
 
 function stubSource(url) {

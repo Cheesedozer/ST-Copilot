@@ -1,5 +1,5 @@
 import { EXT_DISPLAY, DEFAULT_MEMORY_PROMPT, MEMORY_FORMAT_BLOCK } from '../constants.js';
-import { getSettings, saveSettings, getCurrentSession, getBindingKey } from '../session.js';
+import { getSettings, saveSettings, getCurrentSession, getActiveSession, getBindingKey } from '../session.js';
 import { _dbgAdd } from '../utils/util-debug.js';
 import { escHtml, showCustomDialog } from '../utils/util-dom.js';
 import { _ensureWrapped } from '../utils/util-text.js';
@@ -16,7 +16,7 @@ export function getMemories() {
 
 export function getVisibleMemories() {
     const { charId, chatId } = getBindingKey();
-    const sessionId = getCurrentSession()?.id;
+    const sessionId = getActiveSession(false)?.id || null;
     const all = Object.values(getMemories());
     
     const debugDump = {
@@ -38,7 +38,14 @@ export function getVisibleMemories() {
 export function addMemory(key, value, scope = 'character') {
     const { charId, chatId } = getBindingKey();
     const ctx = SillyTavern.getContext();
-    const charName = ctx.characters?.[charId]?.name || charId || 'Unknown Character';
+    let charName = charId || 'Unknown Character';
+    if (charId.startsWith('group:')) {
+        const gid = charId.slice(6);
+        charName = ctx.groups?.find(g => String(g.id) === gid)?.name || charId;
+    } else {
+        const ch = ctx.characters?.find(c => c?.avatar === charId) || ctx.characters?.[ctx.characterId];
+        if (ch?.name) charName = ch.name;
+    }
     const chatName = chatId || 'Unknown Chat';
     const sessionObj = getCurrentSession();
     const sessionId = sessionObj?.id;
@@ -111,7 +118,7 @@ export function buildMemoryAIInstructions(settings) {
             grouped[m.scope].push(`"${m.key}"`);
         }
         memsText = Object.entries(grouped)
-            .map(([scope, keys]) => `- ${scope.toUpperCase()}: "${keys.join('", ')}`)
+            .map(([scope, keys]) => `- ${scope.toUpperCase()}: ${keys.join(', ')}`)
             .join('\n');
     }
     
@@ -450,15 +457,26 @@ ${scopeHtml}
     else { 
         const m = getMemories()[id];
         updateMemory(id, result.key, result.value);
-        m.scope = result.scope; 
-        const { charId, chatId } = getBindingKey();
-        const ctx = SillyTavern.getContext();
-        m.charId = charId;
-        m.charName = ctx.characters?.[charId]?.name || charId;
-        m.chatId = chatId;
-        m.chatName = chatId;
-        m.sessionId = getCurrentSession()?.id;
-        m.sessionName = getCurrentSession()?.name;
+        const scopeChanged = m.scope !== result.scope;
+        m.scope = result.scope;
+        if (scopeChanged) {
+            const { charId, chatId } = getBindingKey();
+            const ctx = SillyTavern.getContext();
+            if (!m.charId && result.scope !== 'global') {
+                m.charId = charId;
+                const ch = ctx.characters?.find(c => c?.avatar === charId) || ctx.characters?.[ctx.characterId];
+                m.charName = ch?.name || charId;
+            }
+            if (!m.chatId && (result.scope === 'chat' || result.scope === 'session')) {
+                m.chatId = chatId;
+                m.chatName = chatId;
+            }
+            if (!m.sessionId && result.scope === 'session') {
+                const sess = getCurrentSession();
+                m.sessionId = sess?.id;
+                m.sessionName = sess?.name;
+            }
+        }
         saveSettings();
     }
     renderMemoryList();

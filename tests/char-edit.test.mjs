@@ -1,7 +1,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseCharChangesFromText, parseCharCreationFromText, stripCharChangesBlock, parseAnchorPatches, groupChangesByCharacter } from '../src/features/feature-character-engine.js';
+import {
+    parseCharChangesFromText,
+    parseCharCreationFromText,
+    stripCharChangesBlock,
+    parseAnchorPatches,
+    groupChangesByCharacter,
+    validateCharacterCard,
+    applyCardOpsEngine,
+    undoCardEdit,
+    createCharacterAPI,
+} from '../src/features/feature-character-engine.js';
 import { reconstructCharChangesBlock } from '../src/features/feature-character-ui.js';
+import { executeTool } from '../src/features/feature-tools-engine.js';
 
 const fence = (name, body) => 'Here you go.\n```' + name + '\n' + body + '\n```';
 
@@ -94,3 +105,192 @@ test('group chat: unknown names are skipped instead of hitting the first member'
         delete globalThis.__stContext;
     }
 });
+
+test('structured JSON character-changes parser handles all greeting, tag, field, and rename ops', () => {
+    const text = fence('character-changes', JSON.stringify({
+        character: 'Lyra',
+        ops: [
+            { op: 'set_field', field: 'scenario', value: 'Castle siege' },
+            { op: 'patch_field', field: 'description', patches: [{ anchor: 'old || line', replace: 'new line' }] },
+            { op: 'add_greeting', text: 'Alt greeting 3' },
+            { op: 'replace_greeting', index: 1, text: 'Updated greeting 1' },
+            { op: 'patch_greeting', index: 2, patches: [{ anchor: 'hello || world', replace: 'greetings earth' }] },
+            { op: 'remove_greeting', index: 3 },
+            { op: 'reorder_greetings', order: [2, 1] },
+            { op: 'add_tags', tags: ['Fantasy', 'Knight'] },
+            { op: 'remove_tags', tags: ['Draft'] },
+            { op: 'rename_character', name: 'Lady Lyra' },
+        ],
+    }));
+    const ops = parseCharChangesFromText(text);
+    assert.equal(ops.length, 10);
+    assert.ok(ops.every(o => o.char === 'Lyra'));
+    assert.equal(ops[2].action, 'add_greeting');
+    assert.equal(ops[3].action, 'replace_greeting');
+    assert.equal(ops[4].action, 'patch_greeting');
+    assert.equal(ops[5].action, 'remove_greeting');
+    assert.equal(ops[6].action, 'reorder_greetings');
+    assert.deepEqual(ops[6].order, [2, 1]);
+    assert.equal(ops[7].action, 'add_tags');
+    assert.equal(ops[9].action, 'rename_character');
+});
+
+test('validateCharacterCard rejects non-array alternate_greetings and V1/V2 mismatches', () => {
+    const badGreetings = { name: 'A', data: { alternate_greetings: 'not-an-array' } };
+    const r1 = validateCharacterCard(badGreetings);
+    assert.equal(r1.ok, false);
+    assert.ok(r1.errors.some(e => e.includes('alternate_greetings')));
+
+    const mismatch = { name: 'A', description: 'v1', data: { description: 'v2' } };
+    const r2 = validateCharacterCard(mismatch);
+    assert.equal(r2.ok, false);
+    assert.ok(r2.errors.some(e => e.includes('mismatch')));
+
+    const good = { name: 'A', description: 'same', data: { description: 'same', alternate_greetings: ['hi'], tags: ['t1'] } };
+    assert.equal(validateCharacterCard(good).ok, true);
+});
+
+test('applyCardOpsEngine commits atomically in 1 merge-attributes call, preserves character_book & unknown extensions, and undoCardEdit restores', async () => {
+    const fetchCalls = [];
+    const char = {
+        name: 'Lyra',
+        avatar: 'lyra.png',
+        description: 'Original desc.',
+        personality: 'Brave',
+        scenario: 'Tavern',
+        first_mes: 'Hello.',
+        mes_example: '',
+        creatorcomment: 'v1 note',
+        tags: ['Draft', 'RPG'],
+        data: {
+            name: 'Lyra',
+            description: 'Original desc.',
+            personality: 'Brave',
+            scenario: 'Tavern',
+            first_mes: 'Hello.',
+            mes_example: '',
+            creator_notes: 'v1 note',
+            tags: ['Draft', 'RPG'],
+            alternate_greetings: ['First alt greeting.', 'Second alt greeting.'],
+            character_book: { name: 'EmbeddedBook', entries: [{ id: 1, content: 'Keep me!' }] },
+            extensions: { custom_plugin: { keep: true } },
+        },
+    };
+    globalThis.__stContext = {
+        characters: [char],
+        characterId: 0,
+        name1: 'User',
+        getRequestHeaders: () => ({}),
+        getOneCharacter: async () => {},
+        importTags: async () => {},
+    };
+    globalThis.fetch = async (url, opts) => {
+        fetchCalls.push({ url, body: opts?.body ? JSON.parse(opts.body) : null });
+        return { ok: true, status: 200, text: async () => '' };
+    };
+
+    try {
+        const res = await applyCardOpsEngine(char, [
+            { field: 'description', action: 'overwrite', value: 'Updated desc.' },
+            { field: 'creator_notes', action: 'overwrite', value: 'Updated note' },
+            { field: 'alternate_greetings', action: 'add_greeting', value: 'Third alt greeting.' },
+            { field: 'alternate_greetings', action: 'replace_greeting', index: 1, value: 'Rewritten first alt.' },
+            { field: 'alternate_greetings', action: 'reorder_greetings', order: [3, 1, 2] },
+            { field: 'tags', action: 'add_tags', tags: ['Hero'] },
+            { field: 'tags', action: 'remove_tags', tags: ['Draft'] },
+        ]);
+
+        assert.equal(res.failed.length, 0);
+        assert.equal(res.applied.length, 7);
+        const mergeCalls = fetchCalls.filter(c => c.url === '/api/characters/merge-attributes');
+        assert.equal(mergeCalls.length, 1, 'All card edits must commit in ONE atomic merge-attributes call');
+
+        // Verify V1 & V2 synced, alternate_greetings is a clean array, and embedded data survived
+        assert.equal(char.description, 'Updated desc.');
+        assert.equal(char.data.description, 'Updated desc.');
+        assert.equal(char.creatorcomment, 'Updated note');
+        assert.equal(char.data.creator_notes, 'Updated note');
+        assert.deepEqual(char.data.alternate_greetings, ['Third alt greeting.', 'Rewritten first alt.', 'Second alt greeting.']);
+        assert.deepEqual(char.data.tags, ['RPG', 'Hero']);
+        assert.deepEqual(char.data.character_book, { name: 'EmbeddedBook', entries: [{ id: 1, content: 'Keep me!' }] });
+        assert.deepEqual(char.data.extensions.custom_plugin, { keep: true });
+
+        // Undo restores exact pre-edit state
+        assert.ok(res.backupId);
+        const undone = await undoCardEdit(char, res.backupId);
+        assert.equal(undone, true);
+        assert.equal(char.description, 'Original desc.');
+        assert.deepEqual(char.data.alternate_greetings, ['First alt greeting.', 'Second alt greeting.']);
+        assert.deepEqual(char.data.tags, ['Draft', 'RPG']);
+    } finally {
+        delete globalThis.__stContext;
+    }
+});
+
+test('createCharacterAPI writes full V2 fields via follow-up merge-attributes and get_card_fields reads them', async () => {
+    const calls = [];
+    const createdChar = {
+        name: 'Kaelen',
+        avatar: 'Kaelen.png',
+        description: 'A scout.',
+        data: {
+            name: 'Kaelen',
+            description: 'A scout.',
+            alternate_greetings: ['Alt 1', 'Alt 2'],
+            system_prompt: 'Stay concise.',
+            creator_notes: 'Design note',
+            creator: 'Author',
+            character_version: '2.0',
+            extensions: { depth_prompt: { prompt: 'Watch the door', depth: 4, role: 'system' } },
+        },
+    };
+    globalThis.__stContext = {
+        characters: [createdChar],
+        characterId: 0,
+        name1: 'User',
+        getRequestHeaders: () => ({ 'X-CSRF': '1' }),
+        getCharacters: async () => {},
+        importTags: async () => {},
+    };
+    globalThis.fetch = async (url, opts) => {
+        calls.push({ url, body: opts?.body });
+        if (url === '/api/characters/create') return { ok: true, status: 200, text: async () => 'Kaelen.png' };
+        return { ok: true, status: 200, text: async () => '' };
+    };
+
+    try {
+        const avatar = await createCharacterAPI({
+            name: 'Kaelen',
+            description: 'A scout.',
+            alternate_greetings: ['Alt 1', 'Alt 2'],
+            system_prompt: 'Stay concise.',
+            creator_notes: 'Design note',
+            creator: 'Author',
+            character_version: '2.0',
+            tags: ['Scout', 'Fantasy'],
+        });
+        assert.equal(avatar, 'Kaelen.png');
+        const mergeCall = calls.find(c => c.url === '/api/characters/merge-attributes');
+        assert.ok(mergeCall, 'V2 merge-attributes follow-up must be called');
+        const body = JSON.parse(mergeCall.body);
+        assert.equal(body.avatar, 'Kaelen.png');
+        assert.deepEqual(body.data.alternate_greetings, ['Alt 1', 'Alt 2']);
+        assert.equal(body.data.system_prompt, 'Stay concise.');
+        assert.equal(body.creatorcomment, 'Design note');
+
+        const fields = await executeTool('get_card_fields', {
+            character: 'Kaelen',
+            fields: ['alternate_greetings', 'system_prompt', 'creator_notes', 'creator', 'character_version', 'depth_prompt'],
+        });
+        assert.equal(fields.alternate_greetings.length, 2);
+        assert.equal(fields.alternate_greetings[0].index, 1);
+        assert.equal(fields.system_prompt, 'Stay concise.');
+        assert.equal(fields.creator_notes, 'Design note');
+        assert.equal(fields.creator, 'Author');
+        assert.equal(fields.character_version, '2.0');
+        assert.equal(fields.depth_prompt.prompt, 'Watch the door');
+    } finally {
+        delete globalThis.__stContext;
+    }
+});
+

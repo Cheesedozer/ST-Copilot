@@ -3,8 +3,12 @@ import { getSettings, saveSettings, getCurrentSession, addMessage, saveSessionsT
 import { escHtml } from '../utils/util-dom.js';
 import { bringWindowToFront } from '../ui/ui-window.js';
 import { applySearchReplaceToField } from '../utils/util-text.js';
-import { getCharFieldValue, saveCharacterField, stripCharCreationBlock, stripCharChangesBlock, createCharacterAPI, groupChangesByCharacter } from './feature-character-engine.js';
+import {
+    getCharFieldValue, stripCharCreationBlock, stripCharChangesBlock,
+    createCharacterAPI, groupChangesByCharacter, applyCardOpsEngine, undoCardEdit,
+} from './feature-character-engine.js';
 import { openTextDiffModal } from '../utils/util-diff.js';
+import { createGroupedProposalCard } from '../ui/proposal-card.js';
 
 import { addHistoryToSwipe, _renderMsgBodyContent } from '../ui/ui-chat.js';
 import { appendLBHistoryEl } from './feature-lorebook-ui.js';
@@ -125,107 +129,67 @@ export function refreshAltGreetingsPickers() {
     buildAltGreetingsPicker(document.getElementById('scp-sp-ov-ce-alt-greetings-picker'), true);
 }
 
+export async function applyCharChangesDetailed(changes, char, afterMsgId = null) {
+    if (!char) {
+        toastr.error('[CharEdit] No active character.', EXT_DISPLAY);
+        return { applied: [], failed: changes.map(op => ({ op, error: 'No active character' })), backupId: null };
+    }
+    const res = await applyCardOpsEngine(char, changes);
+    if (res.applied.length > 0) {
+        logCharEditHistory(res.applied, 'Applied', afterMsgId, char.name);
+        toastr.success(`[CharEdit] ${res.applied.length} change(s) applied to ${char.name}.`, EXT_DISPLAY);
+    }
+    if (res.failed.length > 0) {
+        for (const f of res.failed.slice(0, 3)) {
+            toastr.warning(`[CharEdit] ${f.error}`, EXT_DISPLAY, { timeOut: 8000 });
+        }
+        toastr.warning(`[CharEdit] ${res.failed.length} change(s) failed and were kept as pending.`, EXT_DISPLAY, { timeOut: 8000 });
+    }
+    return res;
+}
+
 // Returns the changes that failed, so callers can keep them pending.
 export async function applyCharChanges(changes, char, afterMsgId = null) {
-    if (!char) { toastr.error('[CharEdit] No active character.', EXT_DISPLAY); return [...changes]; }
-    const successLog = [];
-    const failed = [];
+    const res = await applyCharChangesDetailed(changes, char, afterMsgId);
+    return res.failed.map(f => f.op);
+}
 
-    // Rename last: it renames the card file, and the other edits are addressed by file name.
-    const ordered = [...changes.filter(c => c.field !== 'name'), ...changes.filter(c => c.field === 'name')];
+const CHAR_FIELD_LABELS = {
+    name: 'Name',
+    tags: 'Tags',
+    description: 'Description',
+    personality: 'Personality',
+    scenario: 'Scenario',
+    first_mes: 'First Message',
+    mes_example: 'Example Dialogue',
+    authors_note: "Author's Note",
+    user_persona: 'User Persona',
+    alternate_greetings: 'Alternate Greetings',
+    system_prompt: 'Main Prompt Override',
+    post_history_instructions: 'Post-History Instructions',
+    creator_notes: 'Creator Notes',
+    creator: 'Creator',
+    character_version: 'Version',
+    depth_prompt: 'Depth Prompt',
+};
 
-    for (const change of ordered) {
-        const { field, action } = change;
-        if (!field) continue;
-        try {
-            if (field === 'alternate_greetings') {
-                const greetings = [...(char.data?.alternate_greetings || [])];
-                if (action === 'append') {
-                    greetings.push(change.value || '');
-                    await saveCharacterField(char, 'alternate_greetings', greetings);
-                    successLog.push(change);
-                } else {
-                    const idx = (change.index || 1) - 1;
-                    if (idx < 0 || idx >= greetings.length) { toastr.warning(`[CharEdit] Greeting index ${change.index} out of range.`, EXT_DISPLAY); failed.push(change); continue; }
-
-                    if (action === 'overwrite') {
-                        greetings[idx] = change.value || '';
-                    } else if (action === 'prepend') {
-                        greetings[idx] = (change.value || '') + (greetings[idx] ? '\n\n' + greetings[idx] : '');
-                    } else if (action === 'append_text') {
-                        greetings[idx] = (greetings[idx] ? greetings[idx] + '\n\n' : '') + (change.value || '');
-                    } else if (action === 'replace') {
-                        let current = greetings[idx];
-                        let allMatched = true;
-                        for (const patch of (change.patches || [])) {
-                            const { result, matched } = applySearchReplaceToField(current, patch.search || '', patch.replace || '');
-                            if (!matched) { toastr.warning(`[CharEdit] SEARCH not found in greeting #${change.index}.`, EXT_DISPLAY); allMatched = false; break; }
-                            current = result;
-                        }
-                        if (!allMatched) { failed.push(change); continue; }
-                        greetings[idx] = current;
-                    }
-
-                    await saveCharacterField(char, 'alternate_greetings', greetings);
-                    successLog.push(change);
-                }
-            } else if (action === 'overwrite') {
-                await saveCharacterField(char, field, change.value || '');
-                successLog.push(change);
-            } else if (action === 'prepend') {
-                const current = String(getCharFieldValue(char, field));
-                await saveCharacterField(char, field, change.value + (current ? '\n\n' + current : ''));
-                successLog.push(change);
-            } else if (action === 'append_text') {
-                const current = String(getCharFieldValue(char, field));
-                await saveCharacterField(char, field, (current ? current + '\n\n' : '') + change.value);
-                successLog.push(change);
-            } else if (action === 'replace') {
-                let current = String(getCharFieldValue(char, field));
-                let allMatched = true;
-                for (const patch of (change.patches || [])) {
-                    const { result, matched } = applySearchReplaceToField(current, patch.search || '', patch.replace || '');
-                    if (!matched) { toastr.warning(`[CharEdit] SEARCH not found in field "${field}": "${(patch.search || '').slice(0, 60)}…"`, EXT_DISPLAY, { timeOut: 8000 }); allMatched = false; break; }
-                    current = result;
-                }
-                if (!allMatched) { failed.push(change); continue; }
-                await saveCharacterField(char, field, current);
-                successLog.push(change);
-            }
-        } catch (e) {
-            console.error(`[ST-Copilot-Debug] Failed on char field "${field}":`, e);
-            toastr.error(`[CharEdit] Failed on "${field}": ${e.message}`, EXT_DISPLAY, { timeOut: 10000 });
-            failed.push(change);
-        }
-    }
-
-    if (successLog.length > 0) {
-        logCharEditHistory(successLog, 'Applied', afterMsgId, char.name);
-        toastr.success(`[CharEdit] ${successLog.length} change(s) applied to ${char.name}.`, EXT_DISPLAY);
-    }
-    if (failed.length > 0) {
-        toastr.warning(`[CharEdit] ${failed.length} change(s) failed and were kept as pending.`, EXT_DISPLAY, { timeOut: 8000 });
-    }
-    return failed;
+function _getCharFieldLabel(f) {
+    if (CHAR_FIELD_LABELS[f]) return CHAR_FIELD_LABELS[f];
+    if (f && f.startsWith('evolutia_char:')) return `Aspect (Char): ${f.split('evolutia_char:')[1]}`;
+    if (f && f.startsWith('evolutia_user:')) return `Aspect (User): ${f.split('evolutia_user:')[1]}`;
+    return f || '?';
 }
 
 export function logCharEditHistory(changes, statusStr, afterMsgId = null, charName = null) {
     if (!changes?.length) return;
     try {
-        const getFieldLabel = (f) => {
-            const LBLS = { name:'Name', tags:'Tags', description:'Description', personality:'Personality', scenario:'Scenario', first_mes:'First Message', mes_example:'Example Dialogue', authors_note:"Author's Note", user_persona:"User Persona", alternate_greetings:'Alternate Greetings', system_prompt:'Main Prompt Override', post_history_instructions:'Post-History Instructions', creator_notes:'Creator Notes' };
-            if (LBLS[f]) return LBLS[f];
-            if (f && f.startsWith('evolutia_char:')) return `Aspect (Char): ${f.split('evolutia_char:')[1]}`;
-            if (f && f.startsWith('evolutia_user:')) return `Aspect (User): ${f.split('evolutia_user:')[1]}`;
-            return f || '?';
-        };
         const session = getCurrentSession();
         const icon = statusStr === 'Applied' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
         const actionText = statusStr === 'Applied' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED (ignored)');
 
         const newLines = changes.map(c => {
             const patches = c.patches ? ` (${c.patches.length} patch${c.patches.length !== 1 ? 'es' : ''})` : '';
-            return `${icon} **${actionText}**: \`${escHtml(getFieldLabel(c.field))}\` — ${escHtml(c.action || '?')}${c.index ? ` #${c.index}` : ''}${patches}`;
+            return `${icon} **${actionText}**: \`${escHtml(_getCharFieldLabel(c.field))}\` — ${escHtml(c.action || '?')}${c.index ? ` #${c.index}` : ''}${patches}`;
         });
 
         if (afterMsgId && addHistoryToSwipe(afterMsgId, newLines, charName)) return;
@@ -241,8 +205,8 @@ export function logCharCreationHistory(creationData, statusStr, afterMsgId = nul
         const session = getCurrentSession();
         const icon = statusStr === 'Applied' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
         const actionText = statusStr === 'Applied' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED (ignored)');
-        const newLines = [`${icon} **${actionText}**: Character Creation Proposal for "${escHtml(creationData.name_suggestion || 'New Character')}"`];
-        
+        const newLines = [`${icon} **${actionText}**: Character Creation Proposal for "${escHtml(creationData.name || creationData.name_suggestion || 'New Character')}"`];
+
         if (afterMsgId && addHistoryToSwipe(afterMsgId, newLines)) return;
 
         const histText = `**System Notification** — Character card edits:\n${newLines.join('\n')}`;
@@ -251,44 +215,48 @@ export function logCharCreationHistory(creationData, statusStr, afterMsgId = nul
     } catch (_) {}
 }
 
+function _changeToStructuredOp(c) {
+    const base = c.char ? { char: c.char } : {};
+    if (c.field === 'alternate_greetings') {
+        if (c.action === 'append' || c.action === 'add_greeting') return { ...base, op: 'add_greeting', text: c.value ?? '' };
+        if (c.action === 'overwrite' || c.action === 'replace_greeting') return { ...base, op: 'replace_greeting', index: c.index || 1, text: c.value ?? '' };
+        if (c.action === 'replace' || c.action === 'patch_greeting') return { ...base, op: 'patch_greeting', index: c.index || 1, patches: (c.patches || []).map(p => ({ anchor: p.search || p.anchor, replace: p.replace ?? '' })) };
+        if (c.action === 'remove_greeting') return { ...base, op: 'remove_greeting', index: c.index };
+        if (c.action === 'reorder_greetings') return { ...base, op: 'reorder_greetings', order: c.order };
+    }
+    if (c.field === 'tags' && ['add_tags', 'remove_tags', 'set_tags'].includes(c.action)) {
+        return { ...base, op: c.action, tags: c.tags || [] };
+    }
+    if (c.action === 'rename_character') return { ...base, op: 'rename_character', name: c.value ?? '' };
+    if (c.action === 'replace') return { ...base, op: 'patch_field', field: c.field, ...(c.index ? { index: c.index } : {}), patches: (c.patches || []).map(p => ({ anchor: p.search || p.anchor, replace: p.replace ?? '' })) };
+    if (c.action === 'prepend') return { ...base, op: 'prepend_field', field: c.field, ...(c.index ? { index: c.index } : {}), value: c.value ?? '' };
+    if (c.action === 'append_text') return { ...base, op: 'append_field', field: c.field, ...(c.index ? { index: c.index } : {}), value: c.value ?? '' };
+    return { ...base, op: 'set_field', field: c.field, ...(c.index ? { index: c.index } : {}), value: c.value ?? '' };
+}
+
 export function reconstructCharChangesBlock(pendingChanges) {
     if (!pendingChanges.length) return '';
-    let xml = '```character-changes\n';
-    for (const c of pendingChanges) {
-        // Keep the routing attribute, or group-chat edits lose their target after a reload.
-        const ch = c.char ? ` char="${String(c.char).replace(/"/g, "'")}"` : '';
-        if (c.action === 'replace') {
-            xml += `<replace${ch} field="${c.field}"${c.index ? ` index="${c.index}"` : ''}>\n`;
-            for (const p of c.patches) {
-                xml += `<<<<<<< SEARCH\n${p.search}\n=======\n${p.replace}\n>>>>>>> REPLACE\n`;
-            }
-            xml += `</replace>\n`;
-        } else if (c.action === 'overwrite') {
-            xml += `<overwrite${ch} field="${c.field}"${c.index ? ` index="${c.index}"` : ''}>${c.value}</overwrite>\n`;
-        } else if (c.action === 'append') {
-            xml += `<append${ch} field="${c.field}">${c.value}</append>\n`;
-        } else if (c.action === 'prepend') {
-            xml += `<prepend${ch} field="${c.field}"${c.index ? ` index="${c.index}"` : ''}>${c.value}</prepend>\n`;
-        } else if (c.action === 'append_text') {
-            xml += `<append_text${ch} field="${c.field}"${c.index ? ` index="${c.index}"` : ''}>${c.value}</append_text>\n`;
-        }
-    }
-    xml += '```';
-    return xml;
+    const ops = pendingChanges.map(_changeToStructuredOp);
+    return '```character-changes\n' + JSON.stringify({ ops }, null, 2) + '\n```';
 }
 
 export function renderCharCreationCard(creationData, msgEl) {
     document.querySelector(`.scp-char-creation-card[data-for="${msgEl.dataset.id}"]`)?.remove();
 
     const editableData = {
-        name: creationData.name_suggestion || '',
+        name: creationData.name || creationData.name_suggestion || '',
         description: creationData.description || '',
         personality: creationData.personality || '',
         scenario: creationData.scenario || '',
         first_mes: creationData.first_mes || '',
         mes_example: creationData.mes_example || '',
         tags: Array.isArray(creationData.tags) ? creationData.tags.join(', ') : (creationData.tags || ''),
+        alternate_greetings: Array.isArray(creationData.alternate_greetings) ? [...creationData.alternate_greetings] : [],
+        system_prompt: creationData.system_prompt || '',
+        post_history_instructions: creationData.post_history_instructions || '',
         creator_notes: creationData.creator_notes || '',
+        creator: creationData.creator || '',
+        character_version: creationData.character_version || '',
     };
 
     const FIELDS = [
@@ -299,7 +267,11 @@ export function renderCharCreationCard(creationData, msgEl) {
         { key: 'scenario',    label: 'Scenario',         multiline: true, rows: 3 },
         { key: 'first_mes',   label: 'First Message',    multiline: true, rows: 3 },
         { key: 'mes_example', label: 'Example Dialogue', multiline: true, rows: 3 },
-        { key: 'creator_notes', label: 'Creator Notes',  multiline: true, rows: 3, hint: 'not sent to the roleplay AI' },
+        { key: 'system_prompt', label: 'System Prompt Override', multiline: true, rows: 2 },
+        { key: 'post_history_instructions', label: 'Post-History Instructions', multiline: true, rows: 2 },
+        { key: 'creator_notes', label: 'Creator Notes',  multiline: true, rows: 2, hint: 'not sent to the roleplay AI' },
+        { key: 'creator',     label: 'Creator',          multiline: false },
+        { key: 'character_version', label: 'Version',    multiline: false },
     ];
 
     const card = document.createElement('div');
@@ -309,10 +281,10 @@ export function renderCharCreationCard(creationData, msgEl) {
     const stripAndRemove = () => {
         const session = getCurrentSession();
         const msg = session.messages.find(m => m.id === card.dataset.for);
-        if (msg) { 
-            msg.content = stripCharCreationBlock(msg.content); 
+        if (msg) {
+            msg.content = stripCharCreationBlock(msg.content);
             if (msg.swipes) msg.swipes[msg.swipeIndex || 0].content = msg.content;
-            saveSessionsToMetadata(); 
+            saveSessionsToMetadata();
         }
         card.remove();
     };
@@ -333,13 +305,17 @@ export function renderCharCreationCard(creationData, msgEl) {
 
     const hint = document.createElement('div');
     hint.style.cssText = 'font-size:11px;color:var(--scp-text-muted);padding:6px 2px 4px;font-style:italic';
-    hint.textContent = 'Review and edit the proposed character. Name is required.';
+    hint.textContent = 'Review and edit the proposed V2 character card. Name is required.';
     card.appendChild(hint);
 
     const fieldsWrap = document.createElement('div');
     fieldsWrap.style.cssText = 'display:flex;flex-direction:column;gap:8px;margin-top:4px';
     const inputs = {};
     for (const f of FIELDS) {
+        // Hide optional empty advanced fields unless populated or core
+        const isOptionalAdv = ['system_prompt', 'post_history_instructions', 'creator', 'character_version'].includes(f.key);
+        if (isOptionalAdv && !editableData[f.key]) continue;
+
         const row = document.createElement('div');
         row.className = 'scp-lb-pe-row';
         const lbl = document.createElement('label');
@@ -362,6 +338,28 @@ export function renderCharCreationCard(creationData, msgEl) {
         row.appendChild(lbl); row.appendChild(inp);
         fieldsWrap.appendChild(row);
     }
+
+    if (editableData.alternate_greetings.length) {
+        const agRow = document.createElement('div');
+        agRow.className = 'scp-lb-pe-row';
+        const lbl = document.createElement('label');
+        lbl.className = 'scp-lb-pe-label';
+        lbl.textContent = `Alternate Greetings (${editableData.alternate_greetings.length})`;
+        const agList = document.createElement('div');
+        agList.style.cssText = 'display:flex;flex-direction:column;gap:6px;width:100%';
+        editableData.alternate_greetings.forEach((g, idx) => {
+            const ta = document.createElement('textarea');
+            ta.rows = 2;
+            ta.className = 'scp-lb-pe-textarea';
+            ta.value = g;
+            ta.placeholder = `Alternate greeting #${idx + 1}`;
+            ta.addEventListener('input', () => { editableData.alternate_greetings[idx] = ta.value; });
+            agList.appendChild(ta);
+        });
+        agRow.append(lbl, agList);
+        fieldsWrap.appendChild(agRow);
+    }
+
     card.appendChild(fieldsWrap);
 
     const footer = document.createElement('div');
@@ -379,23 +377,17 @@ export function renderCharCreationCard(creationData, msgEl) {
     createBtn.addEventListener('click', async () => {
         if (!editableData.name?.trim()) {
             toastr.warning('Character name is required.', EXT_DISPLAY);
-            inputs.name.focus();
+            inputs.name?.focus();
             return;
         }
         createBtn.disabled = true;
         createBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Creating…';
-        const session = getCurrentSession();
-        const msgForStrip = session.messages.find(m => m.id === card.dataset.for);
-        if (msgForStrip) { 
-            msgForStrip.content = stripCharCreationBlock(msgForStrip.content); 
-            if (msgForStrip.swipes) msgForStrip.swipes[msgForStrip.swipeIndex || 0].content = msgForStrip.content;
-            saveSessionsToMetadata(); 
-        }
         try {
             await createCharacterAPI(editableData);
+            // Strip block ONLY after character creation succeeds so failures never lose the draft.
             logCharCreationHistory(editableData, 'Applied', card.dataset.for);
             toastr.success(`Character "${escHtml(editableData.name)}" created!`, EXT_DISPLAY);
-            card.remove();
+            stripAndRemove();
         } catch (e) {
             console.error('[ST-Copilot-Debug] Character creation UI error:', e);
             toastr.error(`Failed: ${e.message}`, EXT_DISPLAY, { timeOut: 10000 });
@@ -417,402 +409,196 @@ export function renderCharCreationCard(creationData, msgEl) {
     bringWindowToFront();
 }
 
-// `extraCard` is included even when it is no longer in the DOM (a rename can re-render the chat).
-function _syncAllCardsToMessage(msgId, extraCard = null) {
+function _syncAllCharCardsToMessage(msgId) {
     const session = getCurrentSession();
     const msg = session.messages.find(m => m.id === msgId);
-    if (!msg) return null;
+    if (!msg) return;
     const cards = [...document.querySelectorAll(`.scp-char-proposal-card[data-for="${msgId}"]`)];
-    if (extraCard && !cards.includes(extraCard)) cards.push(extraCard);
     const pendingAll = [];
-    cards.forEach(c => {
-        const ec = c._editableChanges || [];
-        const states = c._itemStates || [];
-        ec.forEach((change, i) => {
-            if (states[i] !== 'pending') return;
-            if (c._char?.name) change.char = c._char.name;
-            pendingAll.push(change);
-        });
-    });
+    for (const c of cards) {
+        if (typeof c._getPendingChanges === 'function') {
+            pendingAll.push(...c._getPendingChanges());
+        }
+    }
     const stripped = stripCharChangesBlock(msg.content);
     msg.content = pendingAll.length ? stripped + '\n\n' + reconstructCharChangesBlock(pendingAll) : stripped;
     if (msg.swipes) msg.swipes[msg.swipeIndex || 0].content = msg.content;
     saveSessionsToMetadata();
-    return msg;
 }
 
-// After a batch that included a rename: the card may have been re-rendered or removed,
-// so write the failed edits back as pending and redraw the message from storage.
-function _restoreFailedAfterRename(msgId, card) {
-    const msg = _syncAllCardsToMessage(msgId, card);
-    if (!msg) return;
-    const msgEl = document.querySelector(`.scp-msg[data-id="${msgId}"]`) || card.closest?.('[data-id]');
-    if (msgEl) _renderMsgBodyContent(msgEl, msg);
+function _computeCharChangePreview(c, char) {
+    if (c.action === 'remove_greeting') return `Remove alternate greeting #${c.index}`;
+    if (c.action === 'reorder_greetings') return `Reorder greetings to [${(c.order || []).join(', ')}]`;
+    if (c.action === 'add_tags') return `+ ${(c.tags || []).join(', ')}`;
+    if (c.action === 'remove_tags') return `− ${(c.tags || []).join(', ')}`;
+    if (c.action === 'set_tags') return (c.tags || []).join(', ');
+    if (c.action === 'replace' || c.action === 'patch_greeting') {
+        return (c.patches || []).map((p, i) => `Patch ${i + 1}: "${(p.search || '').slice(0, 60)}" → "${(p.replace || '').slice(0, 60)}"`).join('\n');
+    }
+    const val = String(c.value ?? '');
+    return val.length > 160 ? val.slice(0, 160) + '…' : val;
+}
+
+function _computeCharDiff(c, char) {
+    if (c.field === 'alternate_greetings') {
+        const arr = Array.isArray(char.data?.alternate_greetings) ? char.data.alternate_greetings : [];
+        if (c.action === 'append' || c.action === 'add_greeting') return { original: '', next: String(c.value ?? '') };
+        const idx = (c.index || 1) - 1;
+        const orig = arr[idx] || '';
+        if (c.action === 'remove_greeting') return { original: orig, next: '' };
+        if (c.action === 'overwrite' || c.action === 'replace_greeting') return { original: orig, next: String(c.value ?? '') };
+        if (c.action === 'prepend') return { original: orig, next: String(c.value ?? '') + (orig ? '\n\n' + orig : '') };
+        if (c.action === 'append_text') return { original: orig, next: (orig ? orig + '\n\n' : '') + String(c.value ?? '') };
+        let cur = orig;
+        for (const p of (c.patches || [])) cur = applySearchReplaceToField(cur, p.search || p.anchor || '', p.replace ?? '').result;
+        return { original: orig, next: cur };
+    }
+    const orig = String(getCharFieldValue(char, c.field) || '');
+    if (c.action === 'overwrite' || c.action === 'rename_character') return { original: orig, next: String(c.value ?? '') };
+    if (c.action === 'prepend') return { original: orig, next: String(c.value ?? '') + (orig ? '\n\n' + orig : '') };
+    if (c.action === 'append_text') return { original: orig, next: (orig ? orig + '\n\n' : '') + String(c.value ?? '') };
+    if (c.action === 'set_tags') return { original: orig, next: (c.tags || []).join(', ') };
+    if (c.action === 'add_tags') return { original: orig, next: [...new Set([...orig.split(',').map(s => s.trim()).filter(Boolean), ...(c.tags || [])])].join(', ') };
+    if (c.action === 'remove_tags') {
+        const rm = new Set((c.tags || []).map(t => t.toLowerCase()));
+        return { original: orig, next: orig.split(',').map(s => s.trim()).filter(s => s && !rm.has(s.toLowerCase())).join(', ') };
+    }
+    let cur = orig;
+    for (const p of (c.patches || [])) cur = applySearchReplaceToField(cur, p.search || p.anchor || '', p.replace ?? '').result;
+    return { original: orig, next: cur };
 }
 
 function _buildCharProposalCardForCharacter(changes, msgEl, char) {
     const msgId = msgEl.dataset.id;
-    const editableChanges = changes.map(c => JSON.parse(JSON.stringify(c)));
-    editableChanges.forEach(c => { c.char = char.name; });
-    const itemStates = editableChanges.map(() => 'pending');
-
-    const getFieldLabel = (f) => {
-        const LBLS = { name:'Name', tags:'Tags', description:'Description', personality:'Personality', scenario:'Scenario', first_mes:'First Message', mes_example:'Example Dialogue', authors_note:"Author's Note", user_persona:"User Persona", alternate_greetings:'Alternate Greetings', system_prompt:'Main Prompt Override', post_history_instructions:'Post-History Instructions', creator_notes:'Creator Notes' };
-        if (LBLS[f]) return LBLS[f];
-        if (f && f.startsWith('evolutia_char:')) return `Aspect (Char): ${f.split('evolutia_char:')[1]}`;
-        if (f && f.startsWith('evolutia_user:')) return `Aspect (User): ${f.split('evolutia_user:')[1]}`;
-        return f || '?';
+    const actionBadges = {
+        overwrite: 'Set',
+        replace: 'Patch',
+        prepend: 'Prepend',
+        append_text: 'Append',
+        append: '+ Greeting',
+        add_greeting: '+ Greeting',
+        replace_greeting: 'Set Greeting',
+        patch_greeting: 'Patch Greeting',
+        remove_greeting: '− Greeting',
+        reorder_greetings: 'Reorder',
+        add_tags: '+ Tags',
+        remove_tags: '− Tags',
+        set_tags: 'Set Tags',
+        rename_character: 'Rename',
     };
 
-    const card = document.createElement('div');
-    card.className = 'scp-lb-proposal-card scp-char-proposal-card';
-    card.dataset.for = msgId;
-    card.style.margin = '8px 0 0 0';
-    card._editableChanges = editableChanges;
-    card._itemStates = itemStates;
-    card._char = char;
-
-    const getPending = () => itemStates.filter(s => s === 'pending').length;
-    const checkAllResolved = () => {
-        if (getPending() > 0) return;
-        card.remove();
-        const remaining = document.querySelectorAll(`.scp-char-proposal-card[data-for="${msgId}"]`);
-        if (!remaining.length) {
-            const msg = getCurrentSession().messages.find(m => m.id === msgId);
-            if (msg) _renderMsgBodyContent(msgEl, msg);
-        }
-    };
-
-    const validateReplaceChange = (change) => {
-        let current;
-        if (change.field === 'alternate_greetings') {
-            const idx = (change.index || 1) - 1;
-            current = (char.data?.alternate_greetings || [])[idx] || '';
-        } else {
-            current = String(getCharFieldValue(char, change.field));
-        }
-        for (const patch of (change.patches || [])) {
-            const { matched, result } = applySearchReplaceToField(current, patch.search || '', patch.replace || '');
-            if (!matched) return { valid: false, reason: `SEARCH not found: "${(patch.search || '').slice(0, 50)}"` };
-            current = result;
-        }
-        return { valid: true };
-    };
-
-    const getAppliedResult = (change) => {
-        if (change.action === 'overwrite') return change.value || '';
-        if (change.action === 'append' && change.field === 'alternate_greetings') return change.value || '';
-        let current;
-        if (change.field === 'alternate_greetings') {
-            const idx = (change.index || 1) - 1;
-            current = (char.data?.alternate_greetings || [])[idx] || '';
-        } else {
-            current = String(getCharFieldValue(char, change.field));
-        }
-        // Must mirror applyCharChanges.
-        if (change.action === 'prepend') return (change.value || '') + (current ? '\n\n' + current : '');
-        if (change.action === 'append_text') return (current ? current + '\n\n' : '') + (change.value || '');
-        for (const patch of (change.patches || [])) {
-            const { result } = applySearchReplaceToField(current, patch.search || patch.anchor || '', patch.replace || '');
-            current = result;
-        }
-        return current;
-    };
-
-    const header = document.createElement('div');
-    header.className = 'scp-lb-proposal-header';
-    const headerLeft = document.createElement('div');
-    headerLeft.style.cssText = 'display:flex;align-items:center;gap:8px;flex:1;min-width:0';
-    const countBadge = document.createElement('span');
-    countBadge.className = 'scp-lb-proposal-count';
-    countBadge.textContent = `${editableChanges.length} pending`;
-    headerLeft.innerHTML = `<span class="scp-lb-proposal-icon" style="color:var(--scp-accent);display:flex"><i class="fa-solid fa-user-pen"></i></span><span class="scp-lb-proposal-title">Proposed Edits: ${escHtml(char.name)}</span>`;
-    headerLeft.appendChild(countBadge);
-    const dismissBtn = document.createElement('button');
-    dismissBtn.className = 'scp-lb-proposal-dismiss'; dismissBtn.innerHTML = I.x; dismissBtn.title = 'Dismiss';
-    dismissBtn.addEventListener('click', () => {
-        const pending = editableChanges.filter((_, i) => itemStates[i] === 'pending');
-        if (pending.length > 0) logCharEditHistory(pending, 'Dismissed', msgId, char.name);
-        itemStates.forEach((s, i) => { if (s === 'pending') itemStates[i] = 'dismissed'; });
-        _syncAllCardsToMessage(msgId);
-        card.remove();
+    const items = changes.map((raw, idx) => {
+        const c = JSON.parse(JSON.stringify(raw));
+        c.char = char.name;
+        const label = _getCharFieldLabel(c.field) + (c.index ? ` #${c.index}` : '');
+        return {
+            id: `char_${char.avatar}_${idx}`,
+            action: c.action || 'edit',
+            actionLabel: actionBadges[c.action] || (c.action || 'edit'),
+            title: label,
+            subtitle: c.patches?.length ? `${c.patches.length} patch(es)` : '',
+            preview: _computeCharChangePreview(c, char),
+            selected: true,
+            hasDiff: c.action !== 'reorder_greetings',
+            data: c,
+        };
     });
-    header.appendChild(headerLeft); header.appendChild(dismissBtn);
 
-    const list = document.createElement('div');
-    list.className = 'scp-lb-proposal-list';
+    const pendingIds = new Set(items.map(it => it.id));
 
-    const itemEls = editableChanges.map((c, ci) => {
-        const item = document.createElement('div');
-        item.className = `scp-lb-proposal-item ${c.action === 'append' ? 'scp-lb-proposal-add' : 'scp-lb-proposal-edit'}`;
-
-        const hdr = document.createElement('div');
-        hdr.className = 'scp-lb-proposal-item-header';
-
-        const meta = document.createElement('div');
-        meta.style.cssText = 'display:flex;align-items:center;gap:8px;flex:1;flex-wrap:wrap;min-width:0';
-        const patchCount = c.patches?.length > 1 ? ` (${c.patches.length})` : '';
-        const actionLabel = c.action === 'append' ? '+ Append'
-            : c.action === 'overwrite' ? '↺ Overwrite'
-            : c.action === 'prepend' ? '⬆ Prepend'
-            : c.action === 'append_text' ? '⬇ Append'
-            : `✎ Replace${patchCount}`;
-        meta.innerHTML = `<span class="scp-lb-proposal-action">${escHtml(actionLabel)}</span><span class="scp-lb-proposal-name">${escHtml(getFieldLabel(c.field))}${c.index?` #${c.index}`:''}</span>`;
-
-        const btns = document.createElement('div');
-        btns.className = 'scp-lb-proposal-item-btns';
-
-        if (c.action === 'replace' || c.action === 'overwrite') {
-            const diffBtn = document.createElement('button');
-            diffBtn.className = 'scp-lb-proposal-diff-btn'; diffBtn.title = 'View diff'; diffBtn.innerHTML = I.diff;
-            diffBtn.addEventListener('click', e => {
-                e.stopPropagation();
-                const change = editableChanges[ci];
-                let original;
-                if (change.field === 'alternate_greetings') {
-                    const idx = (change.index || 1) - 1;
-                    original = (char.data?.alternate_greetings || [])[idx] || '';
-                } else {
-                    original = String(getCharFieldValue(char, change.field));
-                }
-                const result = getAppliedResult(change);
-                const title = `Diff: ${getFieldLabel(c.field)}${c.index?` #${c.index}`:''} (${char.name})`;
-                openTextDiffModal(title, original, result);
-            });
-            btns.appendChild(diffBtn);
-        }
-
-        const editToggleBtn = document.createElement('button');
-        editToggleBtn.className = 'scp-lb-proposal-edit-toggle'; editToggleBtn.title = 'Edit before applying'; editToggleBtn.textContent = '✎';
-        btns.appendChild(editToggleBtn);
-
-        const applyBtn = document.createElement('button');
-        applyBtn.className = 'scp-lb-proposal-item-apply'; applyBtn.title = 'Apply'; applyBtn.textContent = '✓';
-
-        if (c.action === 'replace') {
-            const { valid, reason } = validateReplaceChange(editableChanges[ci]);
-            if (!valid) {
-                applyBtn.disabled = true;
-                applyBtn.title = reason || 'Cannot apply';
-                item.style.borderLeftColor = 'var(--scp-danger)';
-                const warn = document.createElement('div');
-                warn.style.cssText = 'font-size:10px;color:var(--scp-danger);margin-top:4px';
-                warn.textContent = `\u26A0 ${reason || 'SEARCH text not found — this edit may be outdated.'}`;
-                meta.appendChild(warn);
+    const card = createGroupedProposalCard({
+        cardClass: 'scp-char-proposal-card',
+        msgId,
+        iconHtml: '<i class="fa-solid fa-user-pen"></i>',
+        title: `Proposed Card Edits: ${char.name}`,
+        items,
+        onDiff: (item) => {
+            const { original, next } = _computeCharDiff(item.data, char);
+            openTextDiffModal(`Diff: ${item.title} (${char.name})`, original, next);
+        },
+        renderEditPanel: (item, container) => {
+            const c = item.data;
+            const mkRow = (lblText, el) => {
+                const row = document.createElement('div');
+                row.className = 'scp-lb-pe-row';
+                const lbl = document.createElement('label');
+                lbl.className = 'scp-lb-pe-label';
+                lbl.textContent = lblText;
+                row.append(lbl, el);
+                return row;
+            };
+            if (c.action === 'remove_greeting' || c.action === 'reorder_greetings') {
+                container.textContent = _computeCharChangePreview(c, char);
+                return;
             }
-        }
-
-        applyBtn.addEventListener('click', async e => {
-            e.stopPropagation();
-            if (itemStates[ci] !== 'pending' || applyBtn.disabled) return;
-            applyBtn.disabled = true; applyBtn.textContent = '\u2026';
-
-            const isNameField = editableChanges[ci].field === 'name';
-            if (isNameField) { itemStates[ci] = 'applied'; _syncAllCardsToMessage(msgId); }
-
-            try {
-                const failed = await applyCharChanges([editableChanges[ci]], char, msgId);
-                if (failed.length) {
-                    itemStates[ci] = 'pending';
-                    if (isNameField) _restoreFailedAfterRename(msgId, card);
-                    applyBtn.disabled = false; applyBtn.textContent = '\u2713';
-                    return;
-                }
-                if (!isNameField) { itemStates[ci] = 'applied'; _syncAllCardsToMessage(msgId); }
-
-                item.classList.add('scp-lb-item-applied');
-                btns.querySelectorAll('button').forEach(b => { b.disabled = true; });
-                countBadge.textContent = `${getPending()} pending`; updateFooter();
-                checkAllResolved();
-            } catch (err) {
-                toastr.error(`Failed: ${err.message}`, EXT_DISPLAY);
-                applyBtn.disabled = false; applyBtn.textContent = '\u2713';
-                if (isNameField) { itemStates[ci] = 'pending'; _syncAllCardsToMessage(msgId); }
-            }
-        });
-
-        const rejectBtn = document.createElement('button');
-        rejectBtn.className = 'scp-lb-proposal-item-reject'; rejectBtn.title = 'Reject'; rejectBtn.textContent = '\u2715';
-        rejectBtn.addEventListener('click', e => {
-            e.stopPropagation();
-            if (itemStates[ci] !== 'pending') return;
-            itemStates[ci] = 'rejected';
-            item.classList.add('scp-lb-item-rejected');
-            btns.querySelectorAll('button').forEach(b => { b.disabled = true; });
-            logCharEditHistory([editableChanges[ci]], 'Rejected', msgId, char.name);
-            countBadge.textContent = `${getPending()} pending`; updateFooter();
-            _syncAllCardsToMessage(msgId);
-            checkAllResolved();
-        });
-
-        btns.appendChild(applyBtn); btns.appendChild(rejectBtn);
-        hdr.appendChild(meta); hdr.appendChild(btns);
-        item.appendChild(hdr);
-
-        const buildPreviewText = () => {
-            const change = editableChanges[ci];
-            if (change.action === 'replace' && change.patches?.length) {
-                return change.patches.map((p, pi) => {
-                    const s = (p.search || '').replace(/\n/g, '\u21B5').slice(0, 80);
-                    const r = (p.replace || '').replace(/\n/g, '\u21B5').slice(0, 80);
-                    return `Patch ${pi+1}: "${s}" \u2192 "${r}"`;
-                }).join('\n');
-            }
-            return change.value || '';
-        };
-
-        const previewEl = document.createElement('div');
-        previewEl.className = 'scp-lb-proposal-preview';
-        previewEl.style.whiteSpace = 'pre-wrap';
-        let _expanded = false;
-        const refreshPreview = () => {
-            const raw = buildPreviewText();
-            previewEl.textContent = (!_expanded && raw.length > 140) ? raw.slice(0, 140) + '\u2026' : raw;
-        };
-        refreshPreview();
-        previewEl.style.cursor = 'pointer';
-        previewEl.title = 'Click to expand/collapse';
-        previewEl.addEventListener('click', e => {
-            if (window.getSelection()?.toString().length > 0) return;
-            e.stopPropagation();
-            _expanded = !_expanded;
-            refreshPreview();
-        });
-        item.appendChild(previewEl);
-
-        const editPanel = document.createElement('div');
-        editPanel.className = 'scp-lb-proposal-edit-panel';
-        editPanel.style.display = 'none';
-
-        const mkRow = (labelHtml, el) => {
-            const row = document.createElement('div');
-            row.className = 'scp-lb-pe-row';
-            const lbl = document.createElement('label');
-            lbl.className = 'scp-lb-pe-label'; lbl.innerHTML = labelHtml;
-            row.appendChild(lbl); row.appendChild(el); return row;
-        };
-
-        const rebuildEditPanel = () => {
-            editPanel.innerHTML = '';
-            const change = editableChanges[ci];
-            if (change.action === 'replace') {
-                (change.patches || []).forEach((patch, pi) => {
-                    const pHdr = document.createElement('div');
-                    pHdr.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:4px';
-                    pHdr.innerHTML = `<span style="font-size:10px;font-weight:700;color:var(--scp-accent);text-transform:uppercase;letter-spacing:.04em">Patch ${pi+1}</span>`;
-                    if (change.patches.length > 1) {
-                        const delP = document.createElement('button');
-                        delP.style.cssText = 'background:none;border:none;color:var(--scp-danger);cursor:pointer;font-size:11px;padding:0;font-family:var(--scp-font)';
-                        delP.textContent = '\u2715 Remove';
-                        delP.addEventListener('click', () => {
-                            change.patches.splice(pi, 1);
-                            rebuildEditPanel();
-                            const { valid } = validateReplaceChange(change); applyBtn.disabled = !valid;
-                            refreshPreview();
-                        });
-                        pHdr.appendChild(delP);
-                    }
-                    editPanel.appendChild(pHdr);
-
-                    const searchTa = document.createElement('textarea');
-                    searchTa.className = 'scp-lb-pe-textarea'; searchTa.rows = 2; searchTa.value = patch.search || '';
-                    searchTa.placeholder = 'first unique words || last unique words';
-                    searchTa.addEventListener('input', () => { editableChanges[ci].patches[pi].search = searchTa.value; });
-                    editPanel.appendChild(mkRow('Anchor', searchTa));
-
-                    const replaceTa = document.createElement('textarea');
-                    replaceTa.className = 'scp-lb-pe-textarea'; replaceTa.rows = 3; replaceTa.value = patch.replace || '';
-                    replaceTa.addEventListener('input', () => { change.patches[pi].replace = replaceTa.value; refreshPreview(); });
-                    editPanel.appendChild(mkRow('Replace', replaceTa));
-
-                    if (pi < change.patches.length - 1) {
-                        const sep = document.createElement('div');
-                        sep.style.cssText = 'height:1px;background:rgba(255,255,255,.07);margin:8px 0';
-                        editPanel.appendChild(sep);
-                    }
+            if (['add_tags', 'remove_tags', 'set_tags'].includes(c.action)) {
+                const inp = document.createElement('input');
+                inp.type = 'text';
+                inp.className = 'scp-lb-pe-input';
+                inp.value = (c.tags || []).join(', ');
+                inp.addEventListener('input', () => {
+                    c.tags = inp.value.split(',').map(s => s.trim()).filter(Boolean);
                 });
-
-                const addPatchBtn = document.createElement('button');
-                addPatchBtn.className = 'scp-action-btn'; addPatchBtn.style.marginTop = '8px';
-                addPatchBtn.innerHTML = `${I.plus}<span>Add Patch</span>`;
-                addPatchBtn.addEventListener('click', () => { change.patches.push({ search: '', replace: '' }); rebuildEditPanel(); });
-                editPanel.appendChild(addPatchBtn);
-            } else {
-                const valueTa = document.createElement('textarea');
-                valueTa.className = 'scp-lb-pe-textarea'; valueTa.rows = 5; valueTa.value = change.value || '';
-                valueTa.addEventListener('input', () => { change.value = valueTa.value; refreshPreview(); });
-                editPanel.appendChild(mkRow('Value', valueTa));
+                container.appendChild(mkRow('Tags', inp));
+                return;
             }
-        };
-        rebuildEditPanel();
-        item.appendChild(editPanel);
-
-        editToggleBtn.addEventListener('click', e => {
-            e.stopPropagation();
-            const isOpen = editPanel.style.display !== 'none';
-            editPanel.style.display = isOpen ? 'none' : 'flex';
-            previewEl.style.display = isOpen ? '' : 'none';
-            editToggleBtn.classList.toggle('active', !isOpen);
-            if (!isOpen) rebuildEditPanel();
-        });
-
-        list.appendChild(item);
-        return item;
+            if (c.action === 'replace' || c.action === 'patch_greeting') {
+                (c.patches || []).forEach((p, pi) => {
+                    const sTa = document.createElement('textarea');
+                    sTa.className = 'scp-lb-pe-textarea'; sTa.rows = 2; sTa.value = p.search || '';
+                    sTa.addEventListener('input', () => { p.search = sTa.value; });
+                    const rTa = document.createElement('textarea');
+                    rTa.className = 'scp-lb-pe-textarea'; rTa.rows = 3; rTa.value = p.replace || '';
+                    rTa.addEventListener('input', () => { p.replace = rTa.value; });
+                    container.appendChild(mkRow(`Anchor ${pi + 1}`, sTa));
+                    container.appendChild(mkRow(`Replace ${pi + 1}`, rTa));
+                });
+                return;
+            }
+            const ta = document.createElement('textarea');
+            ta.className = 'scp-lb-pe-textarea';
+            ta.rows = 5;
+            ta.value = String(c.value ?? '');
+            ta.addEventListener('input', () => { c.value = ta.value; });
+            container.appendChild(mkRow('Value', ta));
+        },
+        onApply: async (selectedItems) => {
+            const ops = selectedItems.map(it => it.data);
+            const res = await applyCharChangesDetailed(ops, char, msgId);
+            const appliedSet = new Set(res.applied);
+            const appliedOut = [];
+            const failedOut = [];
+            for (const it of selectedItems) {
+                if (appliedSet.has(it.data)) {
+                    appliedOut.push({ item: it, summary: it.title });
+                    pendingIds.delete(it.id);
+                } else {
+                    const fRec = res.failed.find(f => f.op === it.data);
+                    failedOut.push({ item: it, error: fRec?.error || 'Failed to apply' });
+                }
+            }
+            _syncAllCharCardsToMessage(msgId);
+            return {
+                applied: appliedOut,
+                failed: failedOut,
+                backupId: res.backupId,
+            };
+        },
+        onUndo: async (backupId) => {
+            const ok = await undoCardEdit(char, backupId);
+            if (ok) toastr.info(`[CharEdit] Restored "${escHtml(char.name)}" from pre-edit backup.`, EXT_DISPLAY);
+            return ok;
+        },
+        onDismiss: () => {
+            const dismissed = items.filter(it => pendingIds.has(it.id)).map(it => it.data);
+            if (dismissed.length) logCharEditHistory(dismissed, 'Dismissed', msgId, char.name);
+            pendingIds.clear();
+            _syncAllCharCardsToMessage(msgId);
+        },
     });
 
-    const footer = document.createElement('div');
-    footer.className = 'scp-lb-proposal-footer';
-    const applyAllBtn = document.createElement('button');
-    applyAllBtn.className = 'scp-lb-proposal-apply'; applyAllBtn.textContent = 'Apply All';
-    const rejectAllBtn = document.createElement('button');
-    rejectAllBtn.className = 'scp-lb-proposal-reject'; rejectAllBtn.textContent = 'Reject All';
-
-    function updateFooter() {
-        const p = getPending();
-        applyAllBtn.style.display = p > 0 ? '' : 'none';
-        rejectAllBtn.style.display = p > 0 ? '' : 'none';
-    }
-    updateFooter();
-
-    applyAllBtn.addEventListener('click', async () => {
-        const pendingIndices = [];
-        editableChanges.forEach((_, i) => { if (itemStates[i] === 'pending') pendingIndices.push(i); });
-        const pending = pendingIndices.map(i => editableChanges[i]);
-        if (!pending.length) return;
-        applyAllBtn.disabled = true; applyAllBtn.textContent = 'Applying\u2026';
-
-        const hasNameField = pending.some(c => c.field === 'name');
-        if (hasNameField) { pendingIndices.forEach(i => { itemStates[i] = 'applied'; }); _syncAllCardsToMessage(msgId); }
-
-        try {
-            const failed = new Set(await applyCharChanges(pending, char, msgId));
-            const okIndices = pendingIndices.filter(i => !failed.has(editableChanges[i]));
-            pendingIndices.forEach(i => { itemStates[i] = failed.has(editableChanges[i]) ? 'pending' : 'applied'; });
-            if (hasNameField && failed.size) _restoreFailedAfterRename(msgId, card);
-            else _syncAllCardsToMessage(msgId);
-            okIndices.forEach(i => {
-                if (itemEls[i]) { itemEls[i].classList.add('scp-lb-item-applied'); itemEls[i].querySelectorAll('button').forEach(b => { b.disabled = true; }); }
-            });
-            applyAllBtn.disabled = false; applyAllBtn.textContent = 'Apply All';
-            countBadge.textContent = `${getPending()} pending`; updateFooter();
-            checkAllResolved();
-        } catch (e) {
-            toastr.error(`Failed: ${e.message}`, EXT_DISPLAY);
-            applyAllBtn.disabled = false; applyAllBtn.textContent = 'Apply All';
-            if (hasNameField) { pendingIndices.forEach(i => { itemStates[i] = 'pending'; }); _syncAllCardsToMessage(msgId); }
-        }
-    });
-    rejectAllBtn.addEventListener('click', () => {
-        const pending = editableChanges.filter((_, i) => itemStates[i] === 'pending');
-        itemStates.forEach((s, i) => { if (s === 'pending') { itemStates[i] = 'rejected'; itemEls[i]?.classList.add('scp-lb-item-rejected'); itemEls[i]?.querySelectorAll('button').forEach(b => { b.disabled = true; }); } });
-        logCharEditHistory(pending, 'Rejected', msgId, char.name);
-        countBadge.textContent = `${getPending()} pending`; updateFooter();
-        _syncAllCardsToMessage(msgId);
-        checkAllResolved();
-    });
-
-    footer.appendChild(applyAllBtn); footer.appendChild(rejectAllBtn);
-    card.appendChild(header); card.appendChild(list); card.appendChild(footer);
+    card._getPendingChanges = () => items.filter(it => pendingIds.has(it.id)).map(it => ({ ...it.data, char: char.name }));
+    card.style.margin = '8px 0 0 0';
     return card;
 }
 

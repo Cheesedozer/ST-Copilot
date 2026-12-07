@@ -138,6 +138,22 @@
               <button class="scp-action-btn scp-stream-btn" data-stream="off" id="scp-sp-stream-off">Force Off</button>
             </div>
           </div>
+          <div class="scp-sp-field" style="margin-top:6px">
+            <label class="scp-sp-label">Thinking Effort</label>
+            <select class="scp-sp-select" id="scp-sp-reasoning-effort">
+              <option value="follow_st">Follow SillyTavern</option>
+              <option value="off">Off</option>
+              <option value="min">Minimal</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+              <option value="max">Max</option>
+            </select>
+          </div>
+          <div class="scp-sp-field" id="scp-sp-reasoning-budget-group" style="display:none; margin-top:4px">
+            <label class="scp-sp-label">Thinking Token Budget <span class="scp-sp-hint">(Custom endpoint only, 0 = auto)</span></label>
+            <input type="number" class="scp-sp-input" id="scp-sp-reasoning-budget" placeholder="0" min="0" max="65536" step="256">
+          </div>
         </div>
 
         <div class="scp-sp-group">
@@ -195,12 +211,20 @@
         <div class="scp-sp-group">
           <div class="scp-sp-group-title"><i class="fa-solid fa-user-pen"></i> Character Card AI Edits</div>
           <label class="scp-sp-check"><input type="checkbox" id="scp-sp-char-edit-enabled"><span>Enable AI character card editing</span></label>
+          <label class="scp-sp-check"><input type="checkbox" id="scp-sp-persona-edit-enabled"><span>Enable AI persona creation &amp; editing</span></label>
           <div class="scp-sp-field" style="margin-top:6px">
             <label class="scp-sp-label">AI Edit Prompt <span class="scp-sp-hint">macros: {{char_edit_fields}}, {{char_edit_format}}, {{char_create_format}}</span></label>
             <textarea class="scp-sp-textarea" id="scp-sp-char-edit-prompt" rows="5" style="font-family:monospace;font-size:11px"></textarea>
             <button class="scp-action-btn" id="scp-sp-reset-char-edit-prompt" style="margin-top:4px">${I.refresh}<span>Reset to Default</span></button>
           </div>
-          <label class="scp-sp-check" style="margin-top:8px" title="Teaches Copilot how to write and review cards. Sent only while character editing is on."><input type="checkbox" id="scp-sp-card-guide-enabled"><span>Use Card Craft Guide <span class="scp-sp-hint">(~1,500 tokens)</span></span></label>
+          <div class="scp-sp-field" style="margin-top:8px" title="Controls when the Card Craft Guide (~1,500 tokens) is loaded. On-demand lets Copilot fetch it via tool only when working on cards.">
+            <label class="scp-sp-label">Card Craft Guide Mode</label>
+            <select class="scp-sp-select" id="scp-sp-card-guide-mode">
+              <option value="on_demand">On demand via tool (Recommended)</option>
+              <option value="always">Always in system prompt</option>
+              <option value="off">Off</option>
+            </select>
+          </div>
           <div class="scp-sp-field" style="margin-top:6px">
             <label class="scp-sp-label">Card Craft Guide <span class="scp-sp-hint">how cards should be written and reviewed; edit freely</span></label>
             <textarea class="scp-sp-textarea" id="scp-sp-card-guide-prompt" rows="6" style="font-family:monospace;font-size:11px"></textarea>
@@ -366,6 +390,21 @@
                 <button class="scp-action-btn scp-stream-btn scp-ov-stream-btn" data-stream="off" id="scp-sp-ov-stream-off">Force Off</button>
               </div>
               <button class="scp-sp-ov-clear" data-ovkey="forceStreaming" title="Clear override" disabled>↺</button>
+            </div>
+          </div>
+          <div class="scp-sp-field">
+            <label class="scp-sp-ov-label scp-sp-label" data-ovkey="reasoningEffort">Thinking Effort</label>
+            <div class="scp-sp-ov-wrap">
+              <select class="scp-sp-select" id="scp-sp-ov-reasoning-effort">
+                <option value="follow_st">Follow SillyTavern</option>
+                <option value="off">Off</option>
+                <option value="min">Minimal</option>
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+                <option value="max">Max</option>
+              </select>
+              <button class="scp-sp-ov-clear" data-ovkey="reasoningEffort" title="Clear override" disabled>↺</button>
             </div>
           </div>
         </div>

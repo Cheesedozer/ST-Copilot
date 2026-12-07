@@ -1,9 +1,11 @@
 import { DEFAULT_TOOLS_PROMPT, TOOL_CALL_FORMAT_BLOCK, TOOL_DEFINITIONS } from '../constants.js';
-import { getSettings, getCurrentSession } from '../session.js';
+import { getSettings, getCurrentSession, getEffectiveSettings } from '../session.js';
 import { getSessionPreset, readPresetItems } from './feature-preset-engine.js';
 import { _ensureWrapped } from '../utils/util-text.js';
 import { getCharInfo, getTagsForCharacter } from '../utils/util-st.js';
-import { fetchWorldInfoBook, getDisplayName, getActiveLorebookNames, wiEntriesToArray } from './feature-lorebook-engine.js';
+import { fetchWorldInfoBook, getDisplayName, getActiveLorebookNames, wiEntriesToArray, isEntryOutlet, getEntryOutletName, getBookSourceType } from './feature-lorebook-engine.js';
+import { getEffectiveCardGuideMode, getCardCraftGuideText, resolveCharacterByName, getCharFieldValue } from './feature-character-engine.js';
+import { listPersonas, getPersona } from './persona-engine.js';
 
 // Always available while the Copilot session has an attached preset, even with tools off:
 // large presets are only outlined in context, so this is how the model reads exact text.
@@ -24,23 +26,26 @@ export const READ_PRESET_TOOL = {
     },
 };
 
+export const GET_CARD_CRAFT_GUIDE_TOOL = {
+    id: 'get_card_craft_guide',
+    name: 'get_card_craft_guide',
+    label: 'Get Card Craft Guide',
+    icon: 'fa-book-bookmark',
+    description: 'Load the user\'s Card Craft Guide before creating, reviewing, or heavily rewriting a character card.',
+    schema: { type: 'object', properties: {} },
+};
+
 function _sessionHasPreset() {
     try { return !!getSessionPreset(getCurrentSession()); } catch (_) { return false; }
 }
 
 export function getEnabledTools() {
     const s = getSettings();
+    const eff = getEffectiveSettings();
     const tools = s.toolsEnabled ? TOOL_DEFINITIONS.filter(t => s[t.settingKey] !== false) : [];
     if (_sessionHasPreset()) tools.push(READ_PRESET_TOOL);
+    if (getEffectiveCardGuideMode(eff) === 'on_demand') tools.push(GET_CARD_CRAFT_GUIDE_TOOL);
     return tools;
-}
-
-export function buildAnthropicToolsPayload() {
-    return getEnabledTools().map(t => ({
-        name: t.name,
-        description: t.label + ': ' + t.description,
-        input_schema: t.schema,
-    }));
 }
 
 export async function executeTool(toolName, toolInput) {
@@ -48,6 +53,8 @@ export async function executeTool(toolName, toolInput) {
     switch (toolName) {
         case 'read_preset':
             return readPresetItems(getSessionPreset(getCurrentSession()), toolInput || {});
+        case 'get_card_craft_guide':
+            return { guide: getCardCraftGuideText(getEffectiveSettings()) };
         case 'search_chat': {
             const msgs = ctx.chat || [];
             let rawQueries = Array.isArray(toolInput.queries) ? toolInput.queries : (Array.isArray(toolInput.query) ? toolInput.query : [toolInput.query || '']);
@@ -93,131 +100,294 @@ export async function executeTool(toolName, toolInput) {
             }
             return { found: results.length, results, note: `Use 'index' values in chat-changes proposals. Total messages searched: ${Math.min(msgs.length - 1, toIdx) - Math.max(0, fromIdx) + 1}` };
         }
+        case 'list_lorebooks':
+        case 'get_lorebooks': {
+            const activeBooks = getActiveLorebookNames();
+            const books = [];
+            for (const name of activeBooks) {
+                const data = await fetchWorldInfoBook(name).catch(() => null);
+                const entries = data ? wiEntriesToArray(data) : [];
+                let enabledCount = 0, disabledCount = 0, constantCount = 0, outletCount = 0;
+                for (const e of entries) {
+                    if (e.disable) disabledCount++;
+                    else enabledCount++;
+                    if (e.constant && !e.disable) constantCount++;
+                    if (isEntryOutlet(e)) outletCount++;
+                }
+                books.push({
+                    name,
+                    displayName: getDisplayName(name),
+                    source: getBookSourceType(name),
+                    entryCount: entries.length,
+                    enabledCount,
+                    disabledCount,
+                    constantCount,
+                    outletCount,
+                });
+            }
+            return {
+                books,
+                total: books.length,
+                note: 'Use list_lorebook_entries or search_lorebook_entries to inspect entries without loading raw JSON.',
+            };
+        }
+        case 'list_lorebook_entries': {
+            const activeBooks = getActiveLorebookNames();
+            const requested = String(toolInput?.book_name || '').trim();
+            const bookName = activeBooks.find(n => n === requested || getDisplayName(n) === requested)
+                || activeBooks.find(n => n.toLowerCase() === requested.toLowerCase() || getDisplayName(n).toLowerCase() === requested.toLowerCase())
+                || requested;
+            if (!bookName) return { error: 'book_name is required. Call list_lorebooks first.' };
+            const data = await fetchWorldInfoBook(bookName).catch(() => null);
+            if (!data) return { error: `Lorebook "${requested}" not found.` };
+
+            const allEntries = wiEntriesToArray(data);
+            const filter = String(toolInput?.filter || 'all').toLowerCase();
+            let filtered = allEntries.filter(e => {
+                if (filter === 'enabled') return !e.disable;
+                if (filter === 'disabled') return !!e.disable;
+                if (filter === 'constant') return !!e.constant;
+                if (filter === 'outlet') return isEntryOutlet(e);
+                return true;
+            });
+
+            const sort = String(toolInput?.sort || 'order').toLowerCase();
+            if (sort === 'uid') {
+                filtered = [...filtered].sort((a, b) => Number(a.uid) - Number(b.uid));
+            } else if (sort === 'name') {
+                filtered = [...filtered].sort((a, b) => String(a.comment || '').localeCompare(String(b.comment || '')));
+            } else {
+                filtered = [...filtered].sort((a, b) => (Number(a.order ?? 100) - Number(b.order ?? 100)) || (Number(a.uid) - Number(b.uid)));
+            }
+
+            const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
+            const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 50)));
+            const previewChars = Math.min(300, Math.max(0, Math.floor(toolInput?.preview_chars ?? 100)));
+            const page = filtered.slice(offset, offset + limit);
+
+            return {
+                bookName,
+                displayName: getDisplayName(bookName),
+                total: allEntries.length,
+                filteredTotal: filtered.length,
+                offset,
+                limit,
+                hasMore: offset + page.length < filtered.length,
+                entries: page.map(e => {
+                    const content = String(e.content || '');
+                    const outlet = isEntryOutlet(e);
+                    return {
+                        uid: e.uid,
+                        name: e.comment || `Entry #${e.uid}`,
+                        keys: Array.isArray(e.key) ? e.key : [],
+                        secondaryKeys: Array.isArray(e.keysecondary) ? e.keysecondary : [],
+                        enabled: !e.disable,
+                        constant: !!e.constant,
+                        outlet,
+                        outletName: outlet ? (getEntryOutletName(e) || null) : null,
+                        order: e.order ?? 100,
+                        position: e.position ?? 0,
+                        depth: e.depth ?? 4,
+                        probability: e.probability ?? 100,
+                        preview: previewChars > 0
+                            ? (content.length > previewChars ? content.slice(0, previewChars) + '…' : content)
+                            : '',
+                        charCount: content.length,
+                    };
+                }),
+            };
+        }
+        case 'search_lorebook_entries':
         case 'search_lorebook_entry': {
             const activeBooks = getActiveLorebookNames();
-            let rawQueries = Array.isArray(toolInput.queries) ? toolInput.queries : (Array.isArray(toolInput.query) ? toolInput.query : [toolInput.query || '']);
-            const parsedQueries = rawQueries.map(q => {
-                const s = String(q);
-                const regexMatch = s.match(/^\/(.+)\/([gimsuy]*)$/);
-                if (regexMatch) {
-                    try { return { type: 'regex', re: new RegExp(regexMatch[1], regexMatch[2]) }; } catch(_) {}
-                }
-                return { type: 'text', lq: s.toLowerCase() };
-            });
-            
-            const targetBook = toolInput.book_name;
-            const searchIn = toolInput.search_in || 'all';
-            const onlyConstant = !!toolInput.only_constant;
-            const onlyOutlet = !!toolInput.only_outlet;
-            const results = [];
+            const rawQueries = Array.isArray(toolInput?.queries)
+                ? toolInput.queries
+                : (Array.isArray(toolInput?.query) ? toolInput.query : [toolInput?.query || '']);
+            const parsedQueries = rawQueries
+                .map(q => String(q || '').trim())
+                .filter(Boolean)
+                .map(s => {
+                    const regexMatch = s.match(/^\/(.+)\/([gimsuy]*)$/);
+                    if (regexMatch) {
+                        try { return { type: 'regex', re: new RegExp(regexMatch[1], regexMatch[2]) }; } catch (_) {}
+                    }
+                    return { type: 'text', lq: s.toLowerCase() };
+                });
+
+            const targetBook = toolInput?.book_name;
+            const searchIn = toolInput?.search_in || 'all';
+            const filter = String(toolInput?.filter || 'all').toLowerCase();
+            const onlyConstant = !!toolInput?.only_constant || filter === 'constant';
+            const onlyOutlet = !!toolInput?.only_outlet || filter === 'outlet';
+            const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
+            const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 25)));
+            const snippetChars = Math.min(400, Math.max(40, Math.floor(Number(toolInput?.snippet_chars) || 160)));
+
+            const matches = [];
             for (const bookName of activeBooks) {
-                if (targetBook && !bookName.toLowerCase().includes(targetBook.toLowerCase())) continue;
+                if (targetBook && !bookName.toLowerCase().includes(String(targetBook).toLowerCase()) && !getDisplayName(bookName).toLowerCase().includes(String(targetBook).toLowerCase())) continue;
                 const data = await fetchWorldInfoBook(bookName).catch(() => null);
                 if (!data) continue;
                 for (const entry of wiEntriesToArray(data)) {
-                    const outletField = (entry.outlet || entry.outlet_name || entry.outletName || entry.automation_id || entry.automationId || '').trim();
-                    const isOutletPos = String(entry.position) === '5' || String(entry.position).toLowerCase() === 'outlet';
-                    const isEntryOutlet = isOutletPos || outletField !== '';
+                    const entryOutlet = isEntryOutlet(entry);
                     if (onlyConstant && !entry.constant) continue;
-                    if (onlyOutlet && !isEntryOutlet) continue;
-                    
-                    const name = (entry.comment || '');
-                    const keys = (entry.key || []).join(' ');
-                    const text = (entry.content || '');
-                    
-                    let matched = false;
+                    if (onlyOutlet && !entryOutlet) continue;
+                    if (filter === 'enabled' && entry.disable) continue;
+                    if (filter === 'disabled' && !entry.disable) continue;
+
+                    const name = String(entry.comment || '');
+                    const keys = (Array.isArray(entry.key) ? entry.key : []).join(' ');
+                    const secKeys = (Array.isArray(entry.keysecondary) ? entry.keysecondary : []).join(' ');
+                    const allKeys = secKeys ? `${keys} ${secKeys}` : keys;
+                    const text = String(entry.content || '');
+
+                    let matched = parsedQueries.length === 0;
                     for (const pq of parsedQueries) {
                         if (pq.type === 'regex' && pq.re) {
                             pq.re.lastIndex = 0;
-                            if (searchIn === 'all') {
-                                matched = pq.re.test(name) || pq.re.test(keys) || pq.re.test(text);
-                            } else if (searchIn === 'name') {
-                                matched = pq.re.test(name);
-                            } else if (searchIn === 'keys') {
-                                matched = pq.re.test(keys);
-                            } else if (searchIn === 'content') {
-                                matched = pq.re.test(text);
-                            }
+                            if (searchIn === 'all') matched = pq.re.test(name) || pq.re.test(allKeys) || pq.re.test(text);
+                            else if (searchIn === 'name') matched = pq.re.test(name);
+                            else if (searchIn === 'keys') matched = pq.re.test(allKeys);
+                            else if (searchIn === 'content') matched = pq.re.test(text);
                         } else {
                             const lq = pq.lq;
-                            const lname = name.toLowerCase();
-                            const lkeys = keys.toLowerCase();
-                            const ltext = text.toLowerCase();
-                            if (searchIn === 'all') {
-                                matched = lname.includes(lq) || lkeys.includes(lq) || ltext.includes(lq);
-                            } else if (searchIn === 'name') {
-                                matched = lname.includes(lq);
-                            } else if (searchIn === 'keys') {
-                                matched = lkeys.includes(lq);
-                            } else if (searchIn === 'content') {
-                                matched = ltext.includes(lq);
-                            }
+                            if (searchIn === 'all') matched = name.toLowerCase().includes(lq) || allKeys.toLowerCase().includes(lq) || text.toLowerCase().includes(lq);
+                            else if (searchIn === 'name') matched = name.toLowerCase().includes(lq);
+                            else if (searchIn === 'keys') matched = allKeys.toLowerCase().includes(lq);
+                            else if (searchIn === 'content') matched = text.toLowerCase().includes(lq);
                         }
                         if (matched) break;
                     }
-                    
-                    if (matched) results.push({
-                        book: getDisplayName(bookName),
-                        uid: entry.uid,
-                        name: entry.comment || `Entry #${entry.uid}`,
-                        keys: entry.key || [],
-                        content_preview: (entry.content || '').slice(0, 200) + ((entry.content || '').length > 200 ? '...' : ''),
-                        is_constant: !!entry.constant,
-                        is_outlet: isEntryOutlet,
-                        outlet_name: outletField || null,
-                        disabled: !!entry.disable,
-                    });
-                    if (results.length >= 20) break;
+
+                    if (matched) {
+                        matches.push({
+                            book: getDisplayName(bookName),
+                            worldName: bookName,
+                            uid: entry.uid,
+                            name: name || `Entry #${entry.uid}`,
+                            keys: Array.isArray(entry.key) ? entry.key : [],
+                            enabled: !entry.disable,
+                            disabled: !!entry.disable,
+                            constant: !!entry.constant,
+                            is_constant: !!entry.constant,
+                            outlet: entryOutlet,
+                            is_outlet: entryOutlet,
+                            outlet_name: entryOutlet ? (getEntryOutletName(entry) || null) : null,
+                            order: entry.order ?? 100,
+                            position: entry.position ?? 0,
+                            depth: entry.depth ?? 4,
+                            probability: entry.probability ?? 100,
+                            content_preview: text.length > snippetChars ? text.slice(0, snippetChars) + '…' : text,
+                            charCount: text.length,
+                        });
+                    }
                 }
-                if (results.length >= 20) break;
             }
-            return { found: results.length, results };
+
+            const page = matches.slice(offset, offset + limit);
+            return {
+                found: page.length,
+                totalMatches: matches.length,
+                offset,
+                limit,
+                hasMore: offset + page.length < matches.length,
+                results: page,
+            };
         }
-        case 'get_lorebooks': {
+        case 'get_lorebook_entries': {
             const activeBooks = getActiveLorebookNames();
-            const includeEntries = !!toolInput.include_entries;
-            const specificBook = toolInput.book_name;
-            if (!includeEntries) {
-                return {
-                    lorebooks: activeBooks.map(name => ({ name: getDisplayName(name), internal_name: name })),
-                    total: activeBooks.length,
-                };
-            }
-            const booksToProcess = specificBook
-                ? activeBooks.filter(n => n === specificBook || getDisplayName(n) === specificBook)
-                : activeBooks;
-            const result = {};
-            for (const name of booksToProcess) {
-                const data = await fetchWorldInfoBook(name).catch(() => null);
-                if (!data) { result[getDisplayName(name)] = []; continue; }
-                result[getDisplayName(name)] = wiEntriesToArray(data).map(e => {
-                    const outletField = (e.outlet || e.outlet_name || e.outletName || e.automation_id || e.automationId || '').trim();
-                    const isOutletPos = String(e.position) === '5' || String(e.position).toLowerCase() === 'outlet';
-                    return {
-                        name: e.comment || `#${e.uid}`,
-                        uid: e.uid,
-                        is_constant: !!e.constant,
-                        is_outlet: isOutletPos || outletField !== '',
-                        outlet_name: outletField || null,
-                        disabled: !!e.disable,
-                    };
+            const requested = String(toolInput?.book_name || '').trim();
+            const bookName = activeBooks.find(n => n === requested || getDisplayName(n) === requested)
+                || activeBooks.find(n => n.toLowerCase() === requested.toLowerCase() || getDisplayName(n).toLowerCase() === requested.toLowerCase())
+                || requested;
+            if (!bookName) return { error: 'book_name is required.' };
+            const rawUids = Array.isArray(toolInput?.uids) ? toolInput.uids : (toolInput?.uid !== undefined ? [toolInput.uid] : []);
+            if (!rawUids.length) return { error: 'uids array is required (max 20).' };
+            const cappedUids = rawUids.slice(0, 20);
+            const data = await fetchWorldInfoBook(bookName).catch(() => null);
+            if (!data) return { error: `Lorebook "${requested}" not found.` };
+
+            const allEntries = wiEntriesToArray(data);
+            const byUid = new Map(allEntries.map(e => [String(e.uid), e]));
+            const entries = [];
+            const notFound = [];
+            for (const u of cappedUids) {
+                const e = byUid.get(String(u));
+                if (!e) { notFound.push(u); continue; }
+                const outlet = isEntryOutlet(e);
+                entries.push({
+                    uid: e.uid,
+                    name: e.comment || `Entry #${e.uid}`,
+                    keys: Array.isArray(e.key) ? e.key : [],
+                    secondaryKeys: Array.isArray(e.keysecondary) ? e.keysecondary : [],
+                    content: e.content || '',
+                    enabled: !e.disable,
+                    disable: !!e.disable,
+                    constant: !!e.constant,
+                    selective: e.selective !== false,
+                    selectiveLogic: e.selectiveLogic ?? 0,
+                    order: e.order ?? 100,
+                    position: e.position ?? 0,
+                    depth: e.depth ?? 4,
+                    role: e.role ?? null,
+                    probability: e.probability ?? 100,
+                    useProbability: e.useProbability !== false,
+                    sticky: e.sticky ?? 0,
+                    cooldown: e.cooldown ?? 0,
+                    delay: e.delay ?? 0,
+                    group: e.group || '',
+                    outlet,
+                    outletName: outlet ? (getEntryOutletName(e) || null) : null,
                 });
             }
-            return { lorebooks: result };
+            return {
+                bookName,
+                displayName: getDisplayName(bookName),
+                entries,
+                notFound,
+                truncated: rawUids.length > 20,
+            };
         }
         case 'ask_user': {
             return { __ask_user: true, question: toolInput.question, context: toolInput.context };
         }
+        case 'get_card_fields':
         case 'get_char_info': {
-            const charInfoFull = getCharInfo();
-            if (!charInfoFull) return { error: 'No active character.' };
-            const charCtx = ctx.characters?.[ctx.characterId];
-            const requestedFields = toolInput.fields || ['description', 'personality', 'scenario'];
-            const result = { name: charInfoFull.name };
+            let charCtx = null;
+            if (toolInput?.character) {
+                charCtx = resolveCharacterByName(toolInput.character);
+            }
+            if (!charCtx) {
+                charCtx = ctx.characters?.[ctx.characterId] || null;
+            }
+            if (!charCtx) return { error: 'No matching active character.' };
+
+            const requestedFields = Array.isArray(toolInput?.fields) && toolInput.fields.length
+                ? toolInput.fields
+                : ['description', 'personality', 'scenario'];
+            const result = {
+                name: charCtx.name || '',
+                avatar: charCtx.avatar || '',
+            };
+            const d = charCtx.data || {};
             for (const f of requestedFields) {
                 if (f === 'tags') result.tags = getTagsForCharacter(charCtx);
-                else if (f === 'alternate_greetings') result.alternate_greetings = (charCtx?.data?.alternate_greetings || []);
-                else result[f] = (charInfoFull[f] || charCtx?.data?.[f] || '');
+                else if (f === 'alternate_greetings') {
+                    const arr = Array.isArray(d.alternate_greetings) ? d.alternate_greetings : [];
+                    result.alternate_greetings = arr.map((text, idx) => ({ index: idx + 1, text }));
+                } else if (f === 'authors_note') {
+                    result.authors_note = getCharFieldValue(charCtx, 'authors_note');
+                } else if (f === 'creator_notes') {
+                    result.creator_notes = d.creator_notes || charCtx.creator_notes || charCtx.creatorcomment || '';
+                } else if (f === 'creator') {
+                    result.creator = d.creator || charCtx.creator || '';
+                } else if (f === 'character_version') {
+                    result.character_version = d.character_version || charCtx.character_version || '';
+                } else if (f === 'depth_prompt') {
+                    result.depth_prompt = d.extensions?.depth_prompt || null;
+                } else {
+                    result[f] = d[f] ?? charCtx[f] ?? '';
+                }
             }
             return result;
         }
@@ -256,6 +426,12 @@ export async function executeTool(toolName, toolInput) {
                 })),
                 note: 'Use "index" values in chat-changes proposals for precise targeting.',
             };
+        }
+        case 'list_personas': {
+            return listPersonas();
+        }
+        case 'get_persona': {
+            return getPersona(toolInput?.persona || toolInput?.name || toolInput?.avatarId || null);
         }
         default: return { error: `Unknown tool: ${toolName}` };
     }
@@ -322,7 +498,14 @@ export function parseToolCallsFromText(text) {
 // with a Python-style call, Hermes/Qwen-style models use <tool_call> tags, and some put JSON
 // with "arguments" in a ```json block. These are only accepted for known tool names.
 
-const KNOWN_TOOL_NAMES = () => new Set([...TOOL_DEFINITIONS.map(t => t.name), READ_PRESET_TOOL.name]);
+const KNOWN_TOOL_NAMES = () => new Set([
+    ...TOOL_DEFINITIONS.map(t => t.name),
+    'get_lorebooks',
+    'search_lorebook_entry',
+    'get_char_info',
+    READ_PRESET_TOOL.name,
+    GET_CARD_CRAFT_GUIDE_TOOL.name,
+]);
 
 function _normalizeCall(obj, known) {
     if (!obj || typeof obj !== 'object') return null;
@@ -423,20 +606,26 @@ export function buildToolCallsSystemBlock() {
     const tools = getEnabledTools();
     if (!tools.length) return '';
     const s = getSettings();
-    
-    const formatSchemaProps = (properties) => {
-        if (!properties || Object.keys(properties).length === 0) return '{}';
-        const lines = [];
-        for (const [key, prop] of Object.entries(properties)) {
-            lines.push(`"${key}": ${JSON.stringify(prop)}`);
-        }
-        return `{${lines.join(',\n    ')}}`;
+
+    const fmtType = (prop) => {
+        if (!prop) return 'any';
+        if (Array.isArray(prop.enum)) return prop.enum.map(v => JSON.stringify(v)).join('|');
+        if (prop.type === 'array') return `${prop.items?.type || 'any'}[]`;
+        return prop.type || 'any';
+    };
+
+    const formatSignature = (schema) => {
+        const props = schema?.properties;
+        if (!props || Object.keys(props).length === 0) return '()';
+        const req = new Set(schema?.required || []);
+        const parts = Object.entries(props).map(([k, p]) => `${k}${req.has(k) ? '' : '?'}: ${fmtType(p)}`);
+        return `(${parts.join(', ')})`;
     };
 
     const toolsList = tools.map(t =>
-        `- **${t.name}**: ${t.description} | Params: ${formatSchemaProps(t.schema.properties)}`
-    ).join("\n");
-    
+        `- **${t.name}**${formatSignature(t.schema)} — ${t.description}`
+    ).join('\n');
+
     let prompt = s.toolsSystemPrompt || DEFAULT_TOOLS_PROMPT;
     if (!prompt.includes('{{tools_list}}')) {
         prompt += '\n\nTools available:\n{{tools_list}}';
@@ -444,10 +633,10 @@ export function buildToolCallsSystemBlock() {
     if (!prompt.includes('{{tool_call_format}}')) {
         prompt = prompt.replace('Format requirement:', 'Format requirement:\n{{tool_call_format}}');
     }
-    
+
     const finalPrompt = prompt
         .replace('{{tools_list}}', toolsList)
         .replace('{{tool_call_format}}', TOOL_CALL_FORMAT_BLOCK);
-        
+
     return '\n\n' + _ensureWrapped(finalPrompt, 'tool_calls_system');
 }

@@ -154,6 +154,22 @@
                                 <button class="scp-action-btn scp-stream-btn" data-stream="off" id="scp-st-stream-off">Force Off</button>
                             </div>
                         </div>
+                        <div style="margin-top:10px">
+                            <label style="font-size:11px; color:#888; display:block; margin-bottom:4px">Thinking Effort</label>
+                            <select id="scp-reasoning-effort" class="text_pole">
+                                <option value="follow_st">Follow SillyTavern</option>
+                                <option value="off">Off</option>
+                                <option value="min">Minimal</option>
+                                <option value="low">Low</option>
+                                <option value="medium">Medium</option>
+                                <option value="high">High</option>
+                                <option value="max">Max</option>
+                            </select>
+                        </div>
+                        <div id="scp-reasoning-budget-group" style="display:none; margin-top:8px">
+                            <label style="font-size:11px; color:#888; display:block; margin-bottom:4px">Thinking Token Budget <span style="opacity:.65">(Custom endpoint only, 0 = auto)</span></label>
+                            <input id="scp-reasoning-budget" type="number" class="text_pole" placeholder="0" min="0" max="65536" step="256" />
+                        </div>
                     </div>
                 </div>
 
@@ -240,6 +256,10 @@
                             <input id="scp-char-edit-enabled" type="checkbox" />
                             <span>Enable AI character card editing</span>
                         </label>
+                        <label class="checkbox_label" style="margin-top:6px">
+                            <input id="scp-persona-edit-enabled" type="checkbox" />
+                            <span>Enable AI persona creation &amp; editing</span>
+                        </label>
                         <div style="margin-top:10px">
                             <label style="font-size:11px; color:#888; display:block; margin-bottom:4px">
                                 AI Edit Prompt
@@ -250,10 +270,14 @@
                                 <i class="fa-solid fa-arrow-rotate-left"></i> Reset to Default
                             </button>
                         </div>
-                        <label class="checkbox_label" style="margin-top:10px" title="Teaches Copilot how to write and review cards. Sent only while character editing is on.">
-                            <input id="scp-card-guide-enabled" type="checkbox" />
-                            <span>Use Card Craft Guide <span style="font-size:10px;opacity:.6">(~1,500 tokens)</span></span>
-                        </label>
+                        <div style="margin-top:10px" title="Controls when the Card Craft Guide (~1,500 tokens) is loaded. On-demand saves tokens by letting Copilot fetch it via tool only when working on a card.">
+                            <label style="font-size:11px; color:#888; display:block; margin-bottom:4px">Card Craft Guide Mode</label>
+                            <select id="scp-card-guide-mode" class="text_pole">
+                                <option value="on_demand">On demand via tool (Recommended — saves ~1,500 tokens/turn)</option>
+                                <option value="always">Always in system prompt</option>
+                                <option value="off">Off</option>
+                            </select>
+                        </div>
                         <div style="margin-top:10px">
                             <label style="font-size:11px; color:#888; display:block; margin-bottom:4px">
                                 Card Craft Guide

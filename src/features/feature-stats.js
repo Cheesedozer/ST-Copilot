@@ -388,52 +388,57 @@ export function renderSVGChart(container, buckets, metricIdx, meta) {
         svgEl2.appendChild(hlDot);
     }
 
-    let _lastI = -1;
-    let _rafTt = null;
-    
-    svgEl2.addEventListener('pointermove', e => {
-        if (_rafTt) return;
-        _rafTt = requestAnimationFrame(() => {
-            _rafTt = null;
-            const r = svgEl2.getBoundingClientRect();
-            const svgX = (e.clientX - r.left) / r.width * W;
-            
-            let closestIdx = 0;
-            let minDist = Infinity;
-            for (let i = 0; i < buckets.length; i++) {
-                const dist = Math.abs(px(i) - svgX);
-                if (dist < minDist) { minDist = dist; closestIdx = i; }
-            }
-            const idx = closestIdx;
+    svgEl2._chartState = { buckets, vals, px, py, meta, W, H, tt, hlDot, lastI: -1, rafTt: null };
 
-            if (idx === _lastI) return;
-            _lastI = idx;
-            
-            const val = vals[idx];
-            tt.style.display = '';
-            tt.innerHTML = `<span class="scp-stats-tt-label">${escHtml(buckets[idx].label)}</span><span class="scp-stats-tt-val" style="color:${meta.color}">${_fmtNum(val)}</span>`;
-            
-            const dotPxX = px(idx) / W * r.width;
-            const dotPxY = py(val) / H * r.height;
-            const ttW = 90;
-            let left = dotPxX - ttW / 2;
-            left = Math.max(0, Math.min(left, r.width - ttW));
-            
-            tt.style.left = `${left}px`;
-            tt.style.top = `${Math.max(0, dotPxY - 42)}px`;
+    if (!svgEl2._chartListenersBound) {
+        svgEl2._chartListenersBound = true;
+        svgEl2.addEventListener('pointermove', e => {
+            const cs = svgEl2._chartState;
+            if (!cs || cs.rafTt) return;
+            cs.rafTt = requestAnimationFrame(() => {
+                cs.rafTt = null;
+                const r = svgEl2.getBoundingClientRect();
+                const svgX = (e.clientX - r.left) / r.width * cs.W;
+                
+                let closestIdx = 0;
+                let minDist = Infinity;
+                for (let i = 0; i < cs.buckets.length; i++) {
+                    const dist = Math.abs(cs.px(i) - svgX);
+                    if (dist < minDist) { minDist = dist; closestIdx = i; }
+                }
+                const idx = closestIdx;
 
-            hlDot.setAttribute('cx', px(idx).toFixed(2));
-            hlDot.setAttribute('cy', py(val).toFixed(2));
-            hlDot.setAttribute('fill', meta.color);
-            hlDot.style.display = '';
+                if (idx === cs.lastI) return;
+                cs.lastI = idx;
+                
+                const val = cs.vals[idx];
+                cs.tt.style.display = '';
+                cs.tt.innerHTML = `<span class="scp-stats-tt-label">${escHtml(cs.buckets[idx].label)}</span><span class="scp-stats-tt-val" style="color:${cs.meta.color}">${_fmtNum(val)}</span>`;
+                
+                const dotPxX = cs.px(idx) / cs.W * r.width;
+                const dotPxY = cs.py(val) / cs.H * r.height;
+                const ttW = 90;
+                let left = dotPxX - ttW / 2;
+                left = Math.max(0, Math.min(left, r.width - ttW));
+                
+                cs.tt.style.left = `${left}px`;
+                cs.tt.style.top = `${Math.max(0, dotPxY - 42)}px`;
+
+                cs.hlDot.setAttribute('cx', cs.px(idx).toFixed(2));
+                cs.hlDot.setAttribute('cy', cs.py(val).toFixed(2));
+                cs.hlDot.setAttribute('fill', cs.meta.color);
+                cs.hlDot.style.display = '';
+            });
         });
-    });
-    
-    svgEl2.addEventListener('pointerleave', () => {
-        tt.style.display = 'none';
-        if (hlDot) hlDot.style.display = 'none';
-        _lastI = -1;
-    });
+        
+        svgEl2.addEventListener('pointerleave', () => {
+            const cs = svgEl2._chartState;
+            if (!cs) return;
+            cs.tt.style.display = 'none';
+            if (cs.hlDot) cs.hlDot.style.display = 'none';
+            cs.lastI = -1;
+        });
+    }
 
     if ('ontouchstart' in window || window.innerWidth <= 900) {
         requestAnimationFrame(() => {

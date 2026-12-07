@@ -3,9 +3,16 @@ import { state } from '../state.js';
 import { getSettings, saveSettings, getCurrentSession, addMessage, deleteMsg, saveSessionsToMetadata } from '../session.js';
 import { _dbgAdd } from '../utils/util-debug.js';
 import { escHtml, showCustomDialog, copyText } from '../utils/util-dom.js';
-import { fetchWorldInfoBook, saveWorldInfoBook, wiEntriesToArray, getDisplayName, getActiveLorebookNames, getEntryOverrideKey, buildLorebookContextBlock, stripLBChangesBlock, resolveLBChangeTarget, bindNewLorebookToCharacter, wiCache, lastActiveEntries } from './feature-lorebook-engine.js';
+import {
+    fetchWorldInfoBook, saveWorldInfoBook, wiEntriesToArray, getDisplayName,
+    getActiveLorebookNames, getEntryOverrideKey, buildLorebookContextBlock,
+    stripLBChangesBlock, resolveLBChangeTarget, applyLBChangesEngine,
+    undoLorebookEdit, wiCache, lastActiveEntries,
+} from './feature-lorebook-engine.js';
+import { getActivePersonaId, getHostWorldInfoModule, getHostUtilsModule } from '../core/st-bridge.js';
 import { applySearchReplaceToField } from '../utils/util-text.js';
 import { openTextDiffModal } from '../utils/util-diff.js';
+import { createGroupedProposalCard } from '../ui/proposal-card.js';
 
 import { applyCustomTheme, bringWindowToFront } from '../ui/ui-window.js';
 import { updateMsgCount, scrollToBottom, _renderMsgBodyContent, addHistoryToSwipe } from '../ui/ui-chat.js';
@@ -101,6 +108,8 @@ export function appendLBHistoryEl(msg, afterMsgId = null) {
     
     if (msg.isCharEditHistory) {
         avatar.innerHTML = '<i class="fa-solid fa-user-pen" style="font-size:14px; padding-left:1px;"></i>';
+    } else if (msg.isPersonaEditHistory) {
+        avatar.innerHTML = '<i class="fa-solid fa-id-card" style="font-size:14px; padding-left:1px;"></i>';
     } else if (msg.isChatEditHistory) {
         avatar.innerHTML = '<i class="fa-solid fa-comments" style="font-size:14px; padding-left:1px;"></i>';
     } else {
@@ -147,13 +156,16 @@ export function logLBHistoryChanges(changes, statusStr, afterMsgId = null) {
     if (!changes || !changes.length) return;
     try {
         const session = getCurrentSession();
-        const icons = { add: '✚', edit: '✎', patch: '✂', delete: '✕' };
+        const icons = { add: '✚', edit: '✎', update: '⚙', bulk_update: '⚙', patch: '✂', prepend: '⬆', append: '⬇', delete: '✕' };
         const statusIcon = statusStr === 'Accepted' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
         const actionText = statusStr === 'Accepted' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED (ignored)');
 
         const newLines = changes.map(c => {
             const act = (c.action || 'edit').toUpperCase();
-            return `${statusIcon} **${actionText}**: ${icons[c.action] || '·'} ${act} "${escHtml(c.name || c.originalName || `Entry #${c.uid || '?'}`)}" in \`${escHtml(c.worldName || '?')}\``;
+            const label = c.action === 'bulk_update'
+                ? `${(c.uids || []).length} entries`
+                : `"${escHtml(c.name || c.originalName || `Entry #${c.uid ?? '?'}`)}"`;
+            return `${statusIcon} **${actionText}**: ${icons[c.action] || '·'} ${act} ${label} in \`${escHtml(c.worldName || '?')}\``;
         });
 
         if (afterMsgId && addHistoryToSwipe(afterMsgId, newLines)) return;
@@ -165,656 +177,321 @@ export function logLBHistoryChanges(changes, statusStr, afterMsgId = null) {
 }
 
 export async function applyLBChanges(changes, afterMsgId = null) {
-    console.log(`[${EXT_DISPLAY}] applyLBChanges: processing ${changes.length} change(s)`, JSON.parse(JSON.stringify(changes)));
-    const bookCache = {};
-    const successfulChanges =[];
-
-    for (const change of changes) {
-        let { bookName, data, origEntry } = await resolveLBChangeTarget(change);
-
-        if (change.worldName && change.action !== 'delete') {
-            const activeBooks = getActiveLorebookNames();
-            
-            if (!activeBooks.includes(change.worldName)) {
-                await bindNewLorebookToCharacter(change.worldName);
-                
-                const resolved = await resolveLBChangeTarget(change);
-                bookName = resolved.bookName;
-                data = resolved.data;
-                origEntry = resolved.origEntry;
-            }
-        }
-
-        if (!data) {
-            const msg = `Lorebook not found: "${change.worldName || '(empty)'}" — is it active in this chat?`;
-            toastr.error(`[LB] ${msg}`, EXT_DISPLAY, { timeOut: 10000 });
-            console.error(`[${EXT_DISPLAY}] applyLBChanges: ${msg}`, change);
-            continue;
-        }
-        if (!bookName) {
-            toastr.error(`[LB] Could not resolve book name for change: "${change.name || change.uid || '?'}"`, EXT_DISPLAY, { timeOut: 10000 });
-            continue;
-        }
-
-        if (change.action === 'add' && data) {
-            const exists = Object.values(data.entries).find(e => e.comment && e.comment.toLowerCase() === (change.name || '').toLowerCase());
-            if (exists) {
-                _dbgAdd('LB_ADD_CONVERTED_TO_EDIT', { bookName, change, originalUid: exists.uid });
-                change.action = 'edit';
-                change.uid = exists.uid;
-                origEntry = exists;
-            }
-        }
-
-        if (change.action === 'add') {
-            const uids = Object.keys(data.entries).map(Number);
-            const newUid = uids.length ? Math.max(...uids) + 1 : 1;
-            const isOutlet = !!(change.outlet || change.outlet_name);
-            const outletName = (change.outlet_name || '').trim();
-            const addTriggers = isOutlet ? [] : (Array.isArray(change.triggers) ? change.triggers : []);
-            const autoConstant = !isOutlet && (addTriggers.length === 0) && change.constant !== false;
-            data.entries[newUid] = {
-                uid: newUid,
-                key: addTriggers,
-                keysecondary: [],
-                content: change.content || '',
-                comment: change.name || '',
-                disable: false,
-                selective: false,
-                constant: !isOutlet && (change.constant === true || autoConstant),
-                position: isOutlet ? 7 : (change.position ?? 0),
-                displayIndex: newUid,
-                automation_id: outletName,
-                outletName: outletName,
-                group: change.group || (isOutlet ? outletName : ''),
-                role: null,
-                extensions: {
-                    outlet_name: outletName
-                }
-            };
-            bookCache[bookName] = data;
-            wiCache[bookName] = data;
-            successfulChanges.push(change);
-        } else if (change.action === 'edit') {
-            if (!origEntry) {
-                toastr.error(`[LB] Entry not found for edit: "${change.name || change.uid || '?'}" in "${bookName}"`, EXT_DISPLAY, { timeOut: 10000 });
-                continue;
-            }
-            if (change.name !== undefined) origEntry.comment = change.name;
-            if (change.triggers !== null && change.triggers !== undefined) {
-                origEntry.key = change.triggers;
-                if (change.triggers.length === 0 && origEntry.key.length === 0 && change.constant !== false) origEntry.constant = true;
-            }
-            if (change.content !== undefined) origEntry.content = change.content;
-            if (change.constant !== undefined) origEntry.constant = !!change.constant;
-            if (change.outlet !== undefined || change.outlet_name !== undefined) {
-                const oName = (change.outlet_name || '').trim();
-                if (!origEntry.extensions) origEntry.extensions = {};
-                if (change.outlet || oName) {
-                    origEntry.position = 7;
-                    origEntry.automation_id = oName;
-                    origEntry.outletName = oName;
-                    origEntry.group = oName;
-                    origEntry.constant = false;
-                    origEntry.extensions.outlet_name = oName;
-                } else {
-                    origEntry.position = change.position ?? 0;
-                    origEntry.automation_id = '';
-                    origEntry.outletName = '';
-                    origEntry.group = '';
-                    origEntry.extensions.outlet_name = '';
-                }
-            }
-            bookCache[bookName] = data;
-            wiCache[bookName] = data;
-            successfulChanges.push(change);
-        } else if (change.action === 'patch') {
-            if (!origEntry) {
-                toastr.error(`[LB] Entry not found for patch: "${change.name || change.uid || '?'}" in "${bookName}"`, EXT_DISPLAY, { timeOut: 10000 });
-                continue;
-            }
-            let current = origEntry.content || '';
-            let allMatched = true;
-            for (const patch of (change.patches || [])) {
-                const { result, matched } = applySearchReplaceToField(current, patch.search || '', patch.replace || '');
-                if (!matched) {
-                    toastr.warning(`[LB] SEARCH not found in "${origEntry.comment}": "${(patch.search || '').slice(0, 60)}"`, EXT_DISPLAY, { timeOut: 8000 });
-                    allMatched = false;
-                    break;
-                }
-                current = result;
-            }
-            if (!allMatched) continue;
-            origEntry.content = current;
-            if (change.name !== undefined) origEntry.comment = change.name;
-            if (change.triggers !== null && change.triggers !== undefined) {
-                origEntry.key = change.triggers;
-                if (change.triggers.length === 0 && change.constant !== false) origEntry.constant = true;
-            }
-            if (change.constant !== undefined) origEntry.constant = !!change.constant;
-            bookCache[bookName] = data;
-            wiCache[bookName] = data;
-            successfulChanges.push(change);
-        } else if (change.action === 'prepend' || change.action === 'append') {
-            if (!origEntry) continue;
-            let current = origEntry.content || '';
-            origEntry.content = change.action === 'prepend' ? (change.content || '') + current : current + (change.content || '');
-            if (change.name !== undefined) origEntry.comment = change.name;
-            if (change.triggers !== null && change.triggers !== undefined) {
-                origEntry.key = change.triggers;
-                if (change.triggers.length === 0 && change.constant !== false) origEntry.constant = true;
-            }
-            if (change.constant !== undefined) origEntry.constant = !!change.constant;
-            bookCache[bookName] = data;
-            wiCache[bookName] = data;
-            successfulChanges.push(change);
-        } else if (change.action === 'delete') {
-            if (!origEntry) continue;
-            delete data.entries[origEntry.uid];
-            bookCache[bookName] = data;
-            wiCache[bookName] = data;
-            successfulChanges.push(change);
+    const result = await applyLBChangesEngine(changes, { createMissingBook: true });
+    if (result.failed.length > 0) {
+        for (const f of result.failed.slice(0, 3)) {
+            toastr.warning(`[LB] ${f.error}`, EXT_DISPLAY, { timeOut: 8000 });
         }
     }
-
-    if (changes.length > 0 && !Object.keys(bookCache).length) {
-        toastr.warning('[LB] No changes were applied — see browser console (F12) for details', EXT_DISPLAY, { timeOut: 10000 });
-        return;
+    if (result.applied.length > 0) {
+        recordStat(SM.lb, result.applied.length);
+        logLBHistoryChanges(result.applied.map(a => a.change), 'Accepted', afterMsgId);
     }
+    return result;
+}
 
-    for (const [name, data] of Object.entries(bookCache)) {
-        try {
-            await saveWorldInfoBook(name, data);
-        } catch (e) {
-            toastr.error(`[LB] Save failed for "${name}": ${e.message}`, EXT_DISPLAY, { timeOut: 12000 });
-        }
+function _summarizeLBChange(c) {
+    const parts = [];
+    if (c.worldName) parts.push(`in ${getDisplayName(c.worldName)}`);
+    if (c.action === 'bulk_update') {
+        parts.push(`UIDs: ${(c.uids || []).slice(0, 8).join(', ')}${(c.uids || []).length > 8 ? ` (+${c.uids.length - 8})` : ''}`);
+        const setKeys = Object.entries(c.set || {}).map(([k, v]) => `${k}=${JSON.stringify(v)}`);
+        if (setKeys.length) parts.push(setKeys.join(', '));
+    } else {
+        if (c.uid != null) parts.push(`uid #${c.uid}`);
+        if (Array.isArray(c.triggers) && c.triggers.length) parts.push(`keys: ${c.triggers.slice(0, 4).join(', ')}`);
+        if (c.constant) parts.push('constant');
+        if (c.disable) parts.push('disabled');
+        if (c.outlet || c.outlet_name) parts.push(`outlet: ${c.outlet_name || '(auto)'}`);
+        if (c.order !== undefined) parts.push(`order ${c.order}`);
+        if (c.position !== undefined) parts.push(`pos ${c.position}`);
+        if (c.depth !== undefined) parts.push(`depth ${c.depth}`);
+        if (c.probability !== undefined) parts.push(`prob ${c.probability}%`);
     }
+    return parts.join(' · ');
+}
 
-    if (successfulChanges.length > 0) {
-        recordStat(SM.lb, successfulChanges.length);
-        logLBHistoryChanges(successfulChanges, 'Accepted', afterMsgId);
+function _previewLBChange(c) {
+    if (c.action === 'bulk_update') {
+        const setStr = Object.entries(c.set || {}).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join(', ');
+        return `Apply to ${(c.uids || []).length} entries: ${setStr}`;
     }
+    if (c.action === 'patch' && Array.isArray(c.patches) && c.patches.length) {
+        const first = c.patches[0];
+        return `${c.patches.length} patch(es): "${(first.search || first.anchor || '').slice(0, 60)}" → "${(first.replace || '').slice(0, 60)}"`;
+    }
+    if (c.content) {
+        const s = String(c.content);
+        return s.length > 160 ? s.slice(0, 160) + '…' : s;
+    }
+    return '';
 }
 
 export function renderProposalCard(changes, msgEl) {
     if (!changes?.length) return;
-    _dbgAdd('LB_PROPOSAL_CARD_RENDER', { msgId: msgEl.dataset.id, changesCount: changes.length });
+    const msgId = msgEl.dataset.id;
+    _dbgAdd('LB_PROPOSAL_CARD_RENDER', { msgId, changesCount: changes.length });
 
-    document.querySelector(`.scp-lb-proposal-card[data-for="${msgEl.dataset.id}"]`)?.remove();
+    document.querySelector(`.scp-lb-proposal-card[data-for="${msgId}"]`)?.remove();
 
-    const editableChanges = changes.map(c => ({ ...c }));
-    const itemStates = editableChanges.map(() => 'pending');
-    const actionLabels = { add: '+ Add', edit: '✎ Edit', patch: '✂ Patch', prepend: '⬆ Prepend', append: '⬇ Append', delete: '✕ Remove' };
+    const actionLabels = {
+        add: '+ Add',
+        edit: '✎ Edit',
+        update: '⚙ Update',
+        bulk_update: '⚙ Bulk',
+        patch: '✂ Patch',
+        prepend: '⬆ Prepend',
+        append: '⬇ Append',
+        delete: '✕ Delete',
+    };
 
-    const card = document.createElement('div');
-    card.className = 'scp-lb-proposal-card';
-    card.dataset.for = msgEl.dataset.id;
-    card.style.margin = '8px 0 0 0';
+    const items = changes.map((c, idx) => {
+        const copy = { ...c };
+        const title = copy.action === 'bulk_update'
+            ? `Bulk update (${(copy.uids || []).length} entries)`
+            : (copy.name || copy.originalName || `Entry #${copy.uid ?? '?'}`);
+        return {
+            id: `lb_${idx}`,
+            action: copy.action || 'edit',
+            actionLabel: actionLabels[copy.action] || (copy.action || 'edit').toUpperCase(),
+            title,
+            subtitle: _summarizeLBChange(copy),
+            preview: _previewLBChange(copy),
+            selected: true,
+            hasDiff: ['edit', 'update', 'patch', 'prepend', 'append'].includes(copy.action),
+            data: copy,
+        };
+    });
 
-    const syncBlockToMessage = () => {
+    const syncPendingToMessage = (remainingChanges) => {
         const session = getCurrentSession();
-        const msg = session.messages.find(m => m.id === card.dataset.for);
+        const msg = session.messages.find(m => m.id === msgId);
         if (!msg) return;
-        const pending = editableChanges.filter((_, i) => itemStates[i] === 'pending');
         const stripped = stripLBChangesBlock(msg.content);
-        if (pending.length === 0) {
-            msg.content = stripped;
-        } else {
-            msg.content = stripped + '\n\n' + reconstructLBChangesBlock(pending);
-        }
+        msg.content = remainingChanges.length === 0
+            ? stripped
+            : stripped + '\n\n' + reconstructLBChangesBlock(remainingChanges);
         if (msg.swipes) msg.swipes[msg.swipeIndex || 0].content = msg.content;
         saveSessionsToMetadata();
     };
 
-    const getPendingCount = () => itemStates.filter(s => s === 'pending').length;
-    const getAppliedCount = () => itemStates.filter(s => s === 'applied').length;
-    const checkAllResolved = () => { if (getPendingCount() === 0) { syncBlockToMessage(); card.remove(); } };
+    // Track remaining pending changes & book backups for 1-click Undo.
+    let pendingSet = new Set(items.map(it => it.id));
+    let lastBackupsByBook = {};
 
-    const header = document.createElement('div');
-    header.className = 'scp-lb-proposal-header';
-    const headerLeft = document.createElement('div');
-    headerLeft.style.cssText = 'display:flex;align-items:center;gap:8px;flex:1;min-width:0';
-    headerLeft.innerHTML = `<span class="scp-lb-proposal-icon">${I.book}</span><span class="scp-lb-proposal-title">Proposed Lorebook Changes</span>`;
-
-    const countBadge = document.createElement('span');
-    countBadge.className = 'scp-lb-proposal-count';
-    countBadge.textContent = `${editableChanges.length} pending`;
-    headerLeft.appendChild(countBadge);
-
-    const dismissBtn = document.createElement('button');
-    dismissBtn.className = 'scp-lb-proposal-dismiss';
-    dismissBtn.innerHTML = I.x; dismissBtn.title = 'Dismiss';
-    dismissBtn.addEventListener('click', () => {
-        const dismissedChanges = editableChanges.filter((_, i) => itemStates[i] === 'pending');
-        _dbgAdd('LB_PROPOSAL_ACTION', { action: 'dismissed', msgId: card.dataset.for, dismissedCount: dismissedChanges.length });
-        if (dismissedChanges.length > 0) logLBHistoryChanges(dismissedChanges, 'Dismissed', card.dataset.for);
-        itemStates.forEach((s, i) => { if (s === 'pending') itemStates[i] = 'dismissed'; });
-        syncBlockToMessage(); card.remove();
-    });
-
-    header.appendChild(headerLeft); header.appendChild(dismissBtn);
-
-    const list = document.createElement('div');
-    list.className = 'scp-lb-proposal-list';
-    const itemEls = [];
-
-    editableChanges.forEach((c, ci) => {
-        const item = document.createElement('div');
-        item.className = `scp-lb-proposal-item scp-lb-proposal-${c.action || 'edit'}`;
-
-        const itemHeader = document.createElement('div');
-        itemHeader.className = 'scp-lb-proposal-item-header';
-
-        const itemMeta = document.createElement('div');
-        itemMeta.style.cssText = 'display:flex;align-items:center;gap:8px;flex:1;min-width:0;flex-wrap:wrap';
-        itemMeta.innerHTML = `<span class="scp-lb-proposal-action">${escHtml(actionLabels[c.action] || c.action || '?')}</span><span class="scp-lb-proposal-name scp-lb-pn-target">${escHtml(c.name || c.originalName || `Entry #${c.uid || '?'}`)}</span>${c.constant ? '<span class="scp-lb-src-badge scp-lb-src-global" style="font-size:9px;padding:1px 5px" title="Constant entry">★</span>' : ''}`;
-
-        const warnEl = document.createElement('div');
-        warnEl.style.cssText = 'font-size:10px;color:var(--scp-danger);margin-top:4px;width:100%;display:none;cursor:pointer;';
-        warnEl.title = 'Click to open the edit panel and fix manually';
-        itemMeta.appendChild(warnEl);
-
-        const _activeBooks = getActiveLorebookNames();
-        const _currentBook = editableChanges[ci].worldName || '';
-
-        const worldDd = document.createElement('div');
-        worldDd.className = 'scp-lb-proposal-world-dd';
-
-        const worldTrigger = document.createElement('button');
-        worldTrigger.className = 'scp-lb-proposal-world-trigger';
-        worldTrigger.type = 'button';
-
-        const worldTriggerText = document.createElement('span');
-        worldTriggerText.className = 'scp-lb-proposal-world-trigger-text';
-        worldTriggerText.textContent = `in ${getDisplayName(_currentBook) || '?'}`;
-
-        const worldChevronEl = document.createElement('span');
-        worldChevronEl.className = 'scp-lb-proposal-world-chevron';
-        worldChevronEl.innerHTML = I.chevron;
-
-        worldTrigger.appendChild(worldTriggerText);
-        worldTrigger.appendChild(worldChevronEl);
-
-        const worldPanel = document.createElement('div');
-        worldPanel.className = 'scp-lb-proposal-world-panel';
-
-        let _selectedBook = _currentBook;
-
-        const buildWorldPanelItems = (items) => {
-            worldPanel.innerHTML = '';
-            if (!items.length) {
-                const empty = document.createElement('div');
-                empty.className = 'scp-lb-proposal-world-empty';
-                empty.textContent = 'No active lorebooks';
-                worldPanel.appendChild(empty);
+    const card = createGroupedProposalCard({
+        cardClass: 'scp-lb-proposal-card',
+        msgId,
+        iconHtml: I.book,
+        title: 'Proposed Lorebook Changes',
+        items,
+        onDiff: async (item) => {
+            const c = item.data;
+            const { origEntry } = await resolveLBChangeTarget(c);
+            if (!origEntry) {
+                toastr.warning('Could not find original entry to compare against.', EXT_DISPLAY);
+                return;
             }
-            items.forEach(name => {
-                const item2 = document.createElement('div');
-                item2.className = `scp-lb-proposal-world-item${name === _selectedBook ? ' active' : ''}`;
-                item2.dataset.value = name;
-                item2.innerHTML = `<span class="scp-lb-proposal-world-item-dot"></span><span>${getDisplayName(name)}</span>`;
-                item2.addEventListener('click', () => selectBook(name));
-                worldPanel.appendChild(item2);
-            });
-            if (c.action === 'add') {
-                const sep = document.createElement('div'); sep.className = 'scp-lb-proposal-world-sep';
-                worldPanel.appendChild(sep);
-                const newItem = document.createElement('div');
-                newItem.className = 'scp-lb-proposal-world-item scp-lb-proposal-world-new';
-                newItem.innerHTML = `<span>${I.plus}</span><span>Create new lorebook…</span>`;
-                newItem.addEventListener('click', async () => {
-                    worldPanel.classList.remove('open'); worldTrigger.classList.remove('open');
-                    const name = await showCustomDialog({ type: 'prompt', title: 'New Lorebook Name', message: 'Enter name for the new lorebook:', placeholder: 'My Lorebook' });
-                    if (name?.trim()) {
-                        const n = name.trim();
-                        if (!_activeBooks.includes(n)) _activeBooks.push(n);
-                        buildWorldPanelItems(_activeBooks);
-                        selectBook(n);
-                    }
-                });
-                worldPanel.appendChild(newItem);
+            openDiffModal(c, origEntry);
+        },
+        renderEditPanel: (item, container) => {
+            const c = item.data;
+            if (c.action === 'delete') {
+                container.textContent = 'This item will delete the target entry (pre-write backup is saved for 1-click Undo).';
+                return;
             }
-        };
-
-        const _validateBookEntry = async (bookName) => {
-            worldTrigger.classList.add('loading');
-            const checkChange = { ...editableChanges[ci], worldName: bookName };
-            if (bookName !== editableChanges[ci].worldName) delete checkChange.uid;
-            
-            const resolved = await resolveLBChangeTarget(checkChange, true);
-            worldTrigger.classList.remove('loading');
-
-            const found = !!resolved.origEntry;
-            if (found) {
-                const orig = resolved.origEntry;
-                const n = orig.comment || `Entry #${orig.uid}`;
-                editableChanges[ci].originalName = n;
-                if (!editableChanges[ci].name) editableChanges[ci].name = n;
-                
-                const nameEl = item.querySelector('.scp-lb-pn-target');
-                if (nameEl) nameEl.textContent = n;
-
-                const nameInput = item.querySelector('.scp-lb-name-input');
-                if (nameInput && !nameInput.value) nameInput.value = n;
-
-                if (editableChanges[ci].triggers === null) {
-                    const origKeys = orig.key || [];
-                    editableChanges[ci].triggers = [...origKeys];
-                    const tEl = item.querySelector('.scp-lb-proposal-triggers');
-                    if (tEl) tEl.textContent = origKeys.length ? `Keys: ${origKeys.join(', ')}` : 'Keys: none';
-                    const tInput = item.querySelector('.scp-lb-trig-input');
-                    if (tInput && !tInput.value) { tInput.value = origKeys.join(', '); tInput.placeholder = ''; }
-                }
-            }
-
-            if (found && resolved.bookName && resolved.bookName !== bookName) {
-                editableChanges[ci].worldName = resolved.bookName;
-                _selectedBook = resolved.bookName;
-                worldPanel.querySelectorAll('.scp-lb-proposal-world-item').forEach(el => el.classList.toggle('active', el.dataset.value === resolved.bookName));
-                worldTriggerText.textContent = `in ${getDisplayName(resolved.bookName)}`;
-                toastr.info(`Entry found in "<b>${escHtml(getDisplayName(resolved.bookName))}</b>" instead — lorebook switched automatically.`, EXT_DISPLAY, { escapeHtml: false });
-            } else {
-                worldTriggerText.textContent = found ? `in ${getDisplayName(bookName)}` : `in ${getDisplayName(bookName)} ⚠`;
-            }
-
-            let isValid = found;
-            let reason = found ? '' : 'Entry not found in selected lorebook';
-            if (found && editableChanges[ci].action === 'patch') {
-                const orig = resolved.origEntry;
-                let current = orig?.content || '';
-                for (const patch of (editableChanges[ci].patches || [])) {
-                    const { result, matched } = applySearchReplaceToField(current, patch.search || patch.anchor || '', patch.replace || '');
-                    if (!matched) { isValid = false; reason = `ANCHOR not found: "${(patch.search || patch.anchor || '').slice(0, 40)}..."`; break; }
-                    current = result;
-                }
-            }
-
-            if (!isValid) {
-                applyItemBtn.disabled = true; applyItemBtn.title = reason;
-                item.style.borderLeftColor = 'var(--scp-danger)';
-                warnEl.textContent = `⚠ ${reason}`; warnEl.style.display = 'block';
-            } else {
-                applyItemBtn.disabled = false; applyItemBtn.title = 'Apply this change';
-                item.style.borderLeftColor = ''; warnEl.style.display = 'none';
-            }
-            worldTrigger.classList.toggle('warn', !found);
-        };
-
-        const selectBook = async (name) => {
-            _selectedBook = name;
-            editableChanges[ci].worldName = name;
-            worldTriggerText.textContent = `in ${getDisplayName(name)}`;
-            worldTrigger.classList.remove('warn');
-            worldPanel.querySelectorAll('.scp-lb-proposal-world-item').forEach(el => el.classList.toggle('active', el.dataset.value === name));
-            worldPanel.classList.remove('open'); worldTrigger.classList.remove('open');
-            if (c.action !== 'add') await _validateBookEntry(name);
-        };
-
-        worldTrigger.addEventListener('click', e => {
-            e.stopPropagation();
-            const isOpen = worldPanel.classList.contains('open');
-            document.querySelectorAll('.scp-lb-proposal-world-panel.open').forEach(p => { p.classList.remove('open'); p.previousElementSibling?.classList.remove('open'); });
-            if (!isOpen) {
-                const rect = worldTrigger.getBoundingClientRect();
-                worldPanel.style.top = `${rect.bottom + 4}px`; worldPanel.style.left = `${rect.left}px`;
-                worldPanel.classList.add('open'); worldTrigger.classList.add('open');
-            }
-        });
-
-        const _allBooks = [..._activeBooks];
-        if (_currentBook && !_activeBooks.includes(_currentBook)) _allBooks.unshift(_currentBook);
-        buildWorldPanelItems(_allBooks);
-        worldDd.appendChild(worldTrigger); worldDd.appendChild(worldPanel);
-
-        const itemBtns = document.createElement('div');
-        itemBtns.className = 'scp-lb-proposal-item-btns';
-
-        let editToggleBtn = null;
-        if (c.action !== 'delete') {
-            editToggleBtn = document.createElement('button');
-            editToggleBtn.className = 'scp-lb-proposal-edit-toggle';
-            editToggleBtn.title = 'Edit before applying'; editToggleBtn.textContent = '✎';
-            itemBtns.appendChild(editToggleBtn);
-        }
-
-        if (['edit', 'patch', 'prepend', 'append'].includes(c.action)) {
-            const diffBtn = document.createElement('button');
-            diffBtn.className = 'scp-lb-proposal-diff-btn';
-            diffBtn.title = 'View diff'; diffBtn.innerHTML = I.diff;
-            diffBtn.addEventListener('click', async e => {
-                e.stopPropagation();
-                const change = editableChanges[ci];
-                const { origEntry } = await resolveLBChangeTarget(change);
-                if (!origEntry) { toastr.warning('Could not find original entry to compare against.', EXT_DISPLAY); return; }
-                openDiffModal(change, origEntry);
-            });
-            itemBtns.appendChild(diffBtn);
-        }
-
-        const closeEditPanel = () => {
-            const editPanel = item.querySelector('.scp-lb-proposal-edit-panel');
-            if (editPanel && editPanel.style.display !== 'none') {
-                editPanel.style.display = 'none';
-                if (previewEl) previewEl.style.display = '';
-                if (triggersEl) triggersEl.style.display = '';
-                if (editToggleBtn) editToggleBtn.classList.remove('active');
-            }
-        };
-
-        const applyItemBtn = document.createElement('button');
-        applyItemBtn.className = 'scp-lb-proposal-item-apply';
-        applyItemBtn.title = 'Apply this change'; applyItemBtn.textContent = '✓';
-        applyItemBtn.addEventListener('click', async e => {
-            e.stopPropagation();
-            if (itemStates[ci] !== 'pending') return;
-            closeEditPanel();
-            applyItemBtn.disabled = true; applyItemBtn.textContent = '…';
-            try {
-                await applyLBChanges([editableChanges[ci]], card.dataset.for);
-                itemStates[ci] = 'applied'; item.classList.add('scp-lb-item-applied');
-                itemBtns.querySelectorAll('button').forEach(b => { b.disabled = true; });
-                updateCountBadge(); updateFooterBtns(); syncBlockToMessage(); checkAllResolved();
-                toastr.success('[LB] Change applied.', EXT_DISPLAY);
-            } catch (err) {
-                toastr.error(`Failed: ${err.message}`, EXT_DISPLAY);
-                applyItemBtn.disabled = false; applyItemBtn.textContent = '✓';
-            }
-        });
-
-        const rejectItemBtn = document.createElement('button');
-        rejectItemBtn.className = 'scp-lb-proposal-item-reject';
-        rejectItemBtn.title = 'Reject this change'; rejectItemBtn.textContent = '✕';
-        rejectItemBtn.addEventListener('click', e => {
-            e.stopPropagation();
-            if (itemStates[ci] !== 'pending') return;
-            closeEditPanel(); itemStates[ci] = 'rejected';
-            item.classList.add('scp-lb-item-rejected');
-            itemBtns.querySelectorAll('button').forEach(b => { b.disabled = true; });
-            logLBHistoryChanges([editableChanges[ci]], 'Rejected', card.dataset.for);
-            updateCountBadge(); updateFooterBtns(); syncBlockToMessage(); checkAllResolved();
-        });
-
-        itemBtns.appendChild(applyItemBtn); itemBtns.appendChild(rejectItemBtn);
-        itemHeader.appendChild(itemMeta); itemHeader.appendChild(itemBtns);
-        item.appendChild(itemHeader); item.appendChild(worldDd);
-
-        let previewEl = null, triggersEl = null;
-        if (c.content) {
-            previewEl = document.createElement('div');
-            previewEl.className = 'scp-lb-proposal-preview';
-            const isLong = c.content.length > 120;
-            previewEl.textContent = isLong ? c.content.slice(0, 120) + '…' : c.content;
-            if (isLong) {
-                let _expanded = false;
-                previewEl.title = 'Click to expand'; previewEl.style.cursor = 'pointer';
-                previewEl.addEventListener('click', e => {
-                    e.stopPropagation();
-                    if (window.getSelection()?.toString()) return;
-                    _expanded = !_expanded;
-                    previewEl.textContent = _expanded ? c.content : c.content.slice(0, 120) + '…';
-                    previewEl.style.whiteSpace = _expanded ? 'pre-wrap' : '';
-                });
-            }
-            item.appendChild(previewEl);
-        }
-        if (c.triggers !== null && c.triggers?.length) {
-            triggersEl = document.createElement('div'); triggersEl.className = 'scp-lb-proposal-triggers';
-            triggersEl.textContent = 'Keys: ' + c.triggers.join(', '); item.appendChild(triggersEl);
-        } else if (c.triggers === null) {
-            triggersEl = document.createElement('div'); triggersEl.className = 'scp-lb-proposal-triggers';
-            triggersEl.style.opacity = '0.5'; triggersEl.textContent = 'Keys: keep original'; item.appendChild(triggersEl);
-        }
-
-        if (c.action !== 'delete') {
-            const editPanel = document.createElement('div');
-            editPanel.className = 'scp-lb-proposal-edit-panel';
-            editPanel.style.display = 'none';
-
-            const mkRow = (labelHtml, el) => {
-                const row = document.createElement('div'); row.className = 'scp-lb-pe-row';
-                const lbl = document.createElement('label'); lbl.className = 'scp-lb-pe-label'; lbl.innerHTML = labelHtml;
-                row.appendChild(lbl); row.appendChild(el); return row;
+            const mkRow = (labelText, el) => {
+                const row = document.createElement('div');
+                row.className = 'scp-lb-pe-row';
+                const lbl = document.createElement('label');
+                lbl.className = 'scp-lb-pe-label';
+                lbl.textContent = labelText;
+                row.append(lbl, el);
+                return row;
             };
 
+            const activeBooks = getActiveLorebookNames();
+            const bookSelect = document.createElement('select');
+            bookSelect.className = 'scp-lb-pe-input';
+            const opts = [...new Set([c.worldName, ...activeBooks].filter(Boolean))];
+            for (const b of opts) {
+                const o = document.createElement('option');
+                o.value = b;
+                o.textContent = getDisplayName(b);
+                if (b === c.worldName) o.selected = true;
+                bookSelect.appendChild(o);
+            }
+            bookSelect.addEventListener('change', () => { c.worldName = bookSelect.value; });
+            container.appendChild(mkRow('Lorebook', bookSelect));
+
+            if (c.action === 'bulk_update') {
+                const uidsInp = document.createElement('input');
+                uidsInp.type = 'text';
+                uidsInp.className = 'scp-lb-pe-input';
+                uidsInp.value = (c.uids || []).join(', ');
+                uidsInp.addEventListener('input', () => {
+                    c.uids = uidsInp.value.split(',').map(s => Number(s.trim())).filter(Number.isFinite);
+                });
+                container.appendChild(mkRow('UIDs', uidsInp));
+
+                const setTa = document.createElement('textarea');
+                setTa.className = 'scp-lb-pe-textarea';
+                setTa.rows = 3;
+                setTa.value = JSON.stringify(c.set || {}, null, 2);
+                setTa.addEventListener('input', () => {
+                    try { c.set = JSON.parse(setTa.value); } catch (_) {}
+                });
+                container.appendChild(mkRow('Fields (JSON)', setTa));
+                return;
+            }
+
             const nameInput = document.createElement('input');
-            nameInput.type = 'text'; nameInput.className = 'scp-lb-pe-input scp-lb-name-input';
+            nameInput.type = 'text';
+            nameInput.className = 'scp-lb-pe-input';
             nameInput.value = c.name || '';
-            nameInput.addEventListener('input', () => { editableChanges[ci].name = nameInput.value; });
-            editPanel.appendChild(mkRow('Name', nameInput));
+            nameInput.addEventListener('input', () => { c.name = nameInput.value; });
+            container.appendChild(mkRow('Name', nameInput));
 
             const trigInput = document.createElement('input');
-            trigInput.type = 'text'; trigInput.className = 'scp-lb-pe-input scp-lb-trig-input';
+            trigInput.type = 'text';
+            trigInput.className = 'scp-lb-pe-input';
             trigInput.value = Array.isArray(c.triggers) ? c.triggers.join(', ') : '';
+            trigInput.placeholder = c.triggers === null ? '(keep existing)' : 'comma-separated keywords';
             trigInput.addEventListener('input', () => {
-                const val = trigInput.value.trim();
-                editableChanges[ci].triggers = val === '' ? [] : val.split(',').map(t => t.trim()).filter(Boolean);
+                const v = trigInput.value.trim();
+                c.triggers = v === '' ? null : v.split(',').map(s => s.trim()).filter(Boolean);
             });
-            editPanel.appendChild(mkRow('Keys', trigInput));
+            container.appendChild(mkRow('Keys', trigInput));
 
             if (c.action === 'patch') {
-                const rebuildPatches = () => {
-                    const existing = editPanel.querySelector('.scp-lb-patches-wrap');
-                    if (existing) existing.remove();
-                    const patchWrap = document.createElement('div');
-                    patchWrap.className = 'scp-lb-patches-wrap';
-                    patchWrap.style.cssText = 'display:flex;flex-direction:column;gap:8px;margin-top:4px';
-                    (editableChanges[ci].patches || []).forEach((patch, pi) => {
-                        const searchTa = document.createElement('textarea');
-                        searchTa.className = 'scp-lb-pe-textarea'; searchTa.rows = 2; searchTa.value = patch.search || '';
-                        searchTa.addEventListener('input', () => { editableChanges[ci].patches[pi].search = searchTa.value; });
-                        const replaceTa = document.createElement('textarea');
-                        replaceTa.className = 'scp-lb-pe-textarea'; replaceTa.rows = 3; replaceTa.value = patch.replace || '';
-                        replaceTa.addEventListener('input', () => { editableChanges[ci].patches[pi].replace = replaceTa.value; });
-                        patchWrap.appendChild(mkRow('Anchor (range)', searchTa));
-                        patchWrap.appendChild(mkRow('Replace', replaceTa));
-                    });
-                    editPanel.appendChild(patchWrap);
-                };
-                rebuildPatches();
+                (c.patches || []).forEach((patch) => {
+                    const searchTa = document.createElement('textarea');
+                    searchTa.className = 'scp-lb-pe-textarea';
+                    searchTa.rows = 2;
+                    searchTa.value = patch.search || patch.anchor || '';
+                    searchTa.addEventListener('input', () => { patch.search = searchTa.value; });
+                    const replaceTa = document.createElement('textarea');
+                    replaceTa.className = 'scp-lb-pe-textarea';
+                    replaceTa.rows = 3;
+                    replaceTa.value = patch.replace || '';
+                    replaceTa.addEventListener('input', () => { patch.replace = replaceTa.value; });
+                    container.appendChild(mkRow('Anchor', searchTa));
+                    container.appendChild(mkRow('Replace', replaceTa));
+                });
             } else {
                 const contentTa = document.createElement('textarea');
-                contentTa.className = 'scp-lb-pe-textarea'; contentTa.value = c.content || '';
-                contentTa.addEventListener('input', () => { editableChanges[ci].content = contentTa.value; });
-                editPanel.appendChild(mkRow('Content', contentTa));
+                contentTa.className = 'scp-lb-pe-textarea';
+                contentTa.rows = 4;
+                contentTa.value = c.content || '';
+                contentTa.addEventListener('input', () => { c.content = contentTa.value; });
+                container.appendChild(mkRow('Content', contentTa));
             }
 
-            const constWrap = document.createElement('label');
-            constWrap.className = 'scp-sp-check'; constWrap.style.marginTop = '6px';
-            const constCb = document.createElement('input');
-            constCb.type = 'checkbox'; constCb.checked = !!c.constant;
-            constCb.addEventListener('change', () => { editableChanges[ci].constant = constCb.checked; });
-            constWrap.appendChild(constCb); constWrap.appendChild(Object.assign(document.createElement('span'), { textContent: 'Constant (always inject)' }));
-            
-            const outletWrap = document.createElement('label');
-            outletWrap.className = 'scp-sp-check'; outletWrap.style.marginTop = '6px';
-            const outletCb = document.createElement('input');
-            outletCb.type = 'checkbox'; outletCb.checked = !!c.outlet;
-            outletWrap.appendChild(outletCb); outletWrap.appendChild(Object.assign(document.createElement('span'), { textContent: 'Outlet Entry' }));
+            // Compact row for Order / Depth / Position / Probability
+            const settingsRow = document.createElement('div');
+            settingsRow.style.cssText = 'display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:4px;';
+            const mkNum = (ph, key) => {
+                const inp = document.createElement('input');
+                inp.type = 'number';
+                inp.className = 'scp-lb-pe-input';
+                inp.placeholder = ph;
+                if (c[key] !== undefined && c[key] !== null) inp.value = String(c[key]);
+                inp.addEventListener('input', () => {
+                    if (inp.value === '') delete c[key];
+                    else c[key] = Number(inp.value);
+                });
+                return inp;
+            };
+            settingsRow.append(
+                mkNum('Order', 'order'),
+                mkNum('Depth', 'depth'),
+                mkNum('Pos 0-7', 'position'),
+                mkNum('Prob %', 'probability'),
+            );
+            container.appendChild(mkRow('Settings', settingsRow));
 
-            const outletNameRow = document.createElement('div');
-            outletNameRow.className = 'scp-lb-pe-row';
-            outletNameRow.style.display = c.outlet ? 'flex' : 'none';
-            const oNameInp = document.createElement('input');
-            oNameInp.type = 'text'; oNameInp.className = 'scp-lb-pe-input';
-            oNameInp.value = c.outlet_name || '';
-            oNameInp.placeholder = 'Outlet macro name...';
-            oNameInp.addEventListener('input', () => { editableChanges[ci].outlet_name = oNameInp.value; });
-            outletNameRow.innerHTML = '<label class="scp-lb-pe-label">Outlet Name</label>';
-            outletNameRow.appendChild(oNameInp);
+            const flagsWrap = document.createElement('div');
+            flagsWrap.style.cssText = 'display:flex;gap:12px;flex-wrap:wrap;margin-top:4px;';
+            const mkCb = (lbl, checked, onChange) => {
+                const w = document.createElement('label');
+                w.className = 'scp-sp-check';
+                const cb = document.createElement('input');
+                cb.type = 'checkbox';
+                cb.checked = !!checked;
+                cb.addEventListener('change', () => onChange(cb.checked));
+                w.append(cb, Object.assign(document.createElement('span'), { textContent: lbl }));
+                return w;
+            };
+            flagsWrap.append(
+                mkCb('Constant', c.constant, v => { c.constant = v; }),
+                mkCb('Disabled', c.disable, v => { c.disable = v; }),
+                mkCb('Outlet', c.outlet || !!c.outlet_name, v => { c.outlet = v; }),
+            );
+            container.appendChild(flagsWrap);
+        },
+        onApply: async (selectedItems) => {
+            const selectedChanges = selectedItems.map(it => it.data);
+            const res = await applyLBChanges(selectedChanges, msgId);
 
-            outletCb.addEventListener('change', () => { 
-                editableChanges[ci].outlet = outletCb.checked; 
-                outletNameRow.style.display = outletCb.checked ? 'flex' : 'none';
-            });
+            // Map results back to their exact card item instances.
+            const changeToItem = new Map(selectedItems.map(it => [it.data, it]));
+            const appliedItems = [];
+            const failedItems = [];
+            const appliedDataSet = new Set();
 
-            editPanel.appendChild(constWrap);
-            editPanel.appendChild(outletWrap);
-            editPanel.appendChild(outletNameRow);
-
-            item.appendChild(editPanel);
-
-            if (editToggleBtn) {
-                const toggleEditPanel = (e) => {
-                    e.stopPropagation();
-                    const isOpen = editPanel.style.display !== 'none';
-                    editPanel.style.display = isOpen ? 'none' : 'flex';
-                    if (previewEl) previewEl.style.display = isOpen ? '' : 'none';
-                    if (triggersEl) triggersEl.style.display = isOpen ? '' : 'none';
-                    editToggleBtn.classList.toggle('active', !isOpen);
-                };
-                editToggleBtn.addEventListener('click', toggleEditPanel);
-                warnEl.addEventListener('click', (e) => { if (editPanel.style.display === 'none') toggleEditPanel(e); });
+            for (const a of res.applied) {
+                const origItem = selectedItems.find(it => it.data === a.change)
+                    || selectedItems.find(it => it.data.action === a.change.action && it.data.name === a.change.name && it.data.worldName === a.change.worldName);
+                if (origItem) {
+                    appliedItems.push({ item: origItem, summary: a.summary });
+                    appliedDataSet.add(origItem.id);
+                    pendingSet.delete(origItem.id);
+                }
             }
-        }
-
-        list.appendChild(item);
-        itemEls.push(item);
-        if (c.action !== 'add' && itemStates[ci] === 'pending') _validateBookEntry(_selectedBook).catch(() => {});
-    });
-
-    const footer = document.createElement('div');
-    footer.className = 'scp-lb-proposal-footer';
-    const applyAllBtn = document.createElement('button');
-    applyAllBtn.className = 'scp-lb-proposal-apply'; applyAllBtn.textContent = 'Apply All';
-    const rejectAllBtn = document.createElement('button');
-    rejectAllBtn.className = 'scp-lb-proposal-reject'; rejectAllBtn.textContent = 'Reject All';
-
-    const updateCountBadge = () => { countBadge.textContent = getPendingCount() > 0 ? `${getPendingCount()} pending` : `${getAppliedCount()} applied`; };
-    const updateFooterBtns = () => {
-        applyAllBtn.style.display = getPendingCount() > 0 ? '' : 'none';
-        rejectAllBtn.style.display = getPendingCount() > 0 ? '' : 'none';
-    };
-
-    applyAllBtn.addEventListener('click', async () => {
-        const pending = editableChanges.filter((_, i) => itemStates[i] === 'pending');
-        if (!pending.length) return;
-        applyAllBtn.disabled = true; applyAllBtn.textContent = 'Applying…';
-        try {
-            await applyLBChanges(pending, card.dataset.for);
-            itemStates.forEach((s, i) => { if (s === 'pending') { itemStates[i] = 'applied'; itemEls[i].classList.add('scp-lb-item-applied'); itemEls[i].querySelectorAll('button').forEach(b => { b.disabled = true; }); } });
-            updateCountBadge(); updateFooterBtns(); checkAllResolved();
-            toastr.success(`[LB] ${pending.length} changes applied.`, EXT_DISPLAY);
-        } catch (e) {
-            toastr.error(`Failed: ${e.message}`, EXT_DISPLAY);
-            applyAllBtn.disabled = false; applyAllBtn.textContent = 'Apply All';
-        }
-    });
-
-    rejectAllBtn.addEventListener('click', () => {
-        const rejectedChanges = [];
-        itemStates.forEach((s, i) => {
-            if (s === 'pending') {
-                itemStates[i] = 'rejected'; itemEls[i].classList.add('scp-lb-item-rejected');
-                itemEls[i].querySelectorAll('button').forEach(b => { b.disabled = true; });
-                rejectedChanges.push(editableChanges[i]);
+            for (const f of res.failed) {
+                const origItem = changeToItem.get(f.change)
+                    || selectedItems.find(it => !appliedDataSet.has(it.id) && it.data.worldName === f.bookName);
+                if (origItem) failedItems.push({ item: origItem, error: f.error });
             }
-        });
-        if (rejectedChanges.length > 0) logLBHistoryChanges(rejectedChanges, 'Rejected', card.dataset.for);
-        updateCountBadge(); updateFooterBtns(); checkAllResolved();
+
+            const remaining = items.filter(it => pendingSet.has(it.id)).map(it => it.data);
+            syncPendingToMessage(remaining);
+
+            lastBackupsByBook = { ...lastBackupsByBook, ...(res.backupsByBook || {}) };
+            const backupKeys = Object.keys(lastBackupsByBook);
+            if (appliedItems.length > 0) {
+                toastr.success(`[LB] Applied ${appliedItems.length} change${appliedItems.length === 1 ? '' : 's'}.`, EXT_DISPLAY);
+            }
+
+            return {
+                applied: appliedItems,
+                failed: failedItems,
+                backupId: backupKeys.length ? JSON.stringify(lastBackupsByBook) : null,
+            };
+        },
+        onUndo: async (backupToken) => {
+            let map = {};
+            try { map = JSON.parse(backupToken); } catch (_) { return false; }
+            let allOk = true;
+            for (const [bookName, bId] of Object.entries(map)) {
+                const ok = await undoLorebookEdit(bookName, bId);
+                if (!ok) allOk = false;
+            }
+            if (allOk) {
+                toastr.info('[LB] Reverted lorebook changes from backup.', EXT_DISPLAY);
+            }
+            return allOk;
+        },
+        onDismiss: () => {
+            const dismissed = items.filter(it => pendingSet.has(it.id)).map(it => it.data);
+            _dbgAdd('LB_PROPOSAL_ACTION', { action: 'dismissed', msgId, dismissedCount: dismissed.length });
+            if (dismissed.length > 0) logLBHistoryChanges(dismissed, 'Dismissed', msgId);
+            pendingSet.clear();
+            syncPendingToMessage([]);
+        },
     });
 
-    footer.appendChild(applyAllBtn); footer.appendChild(rejectAllBtn);
-    card.appendChild(header); card.appendChild(list); card.appendChild(footer);
+    card.style.margin = '8px 0 0 0';
     const body = msgEl.querySelector('.scp-msg-body');
     if (body) body.insertBefore(card, body.querySelector('.scp-swipe-bar'));
     else msgEl.after(card);
@@ -878,11 +555,12 @@ export async function refreshLorebookList() {
     
     await Promise.all(activeNamesArray.map(name => fetchWorldInfoBook(name)));
     
-    const { ST_WorldInfo, ST_Utils } = await import('../index.js');
-    
+    const ST_WorldInfo = getHostWorldInfoModule();
+    const ST_Utils = getHostUtilsModule();
+
     // (G)
     const globalBooks = ST_WorldInfo?.selected_world_info || (ctx.worldInfoSettings?.globalSelect || []);
-        
+
     // (Ch)
     const chatMetadata = window.chat_metadata || ctx.chatMetadata || {};
     const chatBook = chatMetadata.world_info || null;
@@ -891,36 +569,39 @@ export async function refreshLorebookList() {
     const pu = window.power_user || ctx.powerUserSettings || {};
     let personaBook = pu.persona_description_lorebook || null;
     if (!personaBook) {
-        let personaId = window.user_avatar || ctx.user_avatar || ctx.userAvatar || ctx.personaId || ctx.activePersonaId || ctx.active_persona_id;
-        if (typeof personaId === 'object' && personaId !== null) personaId = personaId.avatarId || personaId.id;
+        const personaId = getActivePersonaId();
         if (personaId && pu.persona_descriptions?.[personaId]?.lorebook) {
             personaBook = pu.persona_descriptions[personaId].lorebook;
         }
     }
 
-    //(C) - Primary + Additional
+    // (C) - Active character (or active group members) only, avoiding O(all characters) scans
     const charBooks = new Set();
     const chars = window.characters || ctx.characters || [];
-    
-    chars.forEach((char, idx) => {
-        if (!char) return;
-        
-        if (char.data?.extensions?.world) {
-            charBooks.add(char.data.extensions.world);
-        }
-        
+    const targetIndices = [];
+    if (ctx.groupId && Array.isArray(ctx.groups)) {
+        const grp = ctx.groups.find(g => g.id === ctx.groupId);
+        const members = new Set(grp?.members || []);
+        chars.forEach((c, idx) => { if (c && members.has(c.avatar)) targetIndices.push(idx); });
+    } else if (ctx.characterId !== undefined && ctx.characterId !== null && chars[ctx.characterId]) {
+        targetIndices.push(ctx.characterId);
+    }
+
+    for (const idx of targetIndices) {
+        const char = chars[idx];
+        if (!char) continue;
+        if (char.data?.extensions?.world) charBooks.add(char.data.extensions.world);
         if (ST_WorldInfo?.world_info?.charLore && Array.isArray(ST_WorldInfo.world_info.charLore)) {
             let fileName = char.avatar ? char.avatar.replace(/\.[^/.]+$/, '') : null;
             if (ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
                 fileName = ST_Utils.getCharaFilename(idx);
             }
-            
             const charLore = ST_WorldInfo.world_info.charLore.find(e => e.name === fileName);
             if (charLore && Array.isArray(charLore.extraBooks)) {
                 charLore.extraBooks.forEach(b => charBooks.add(b));
             }
         }
-    });
+    }
 
     const getSourceInfo = (name) => {
         if (name === EMBEDDED_BOOK_KEY) return { cls: 'scp-lb-src-character', label: 'C', title: 'Embedded Character Lorebook' };

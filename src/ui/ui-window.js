@@ -475,7 +475,8 @@ export function applyWindowBackground() {
     }
 
     mediaEl.className = `scp-bg-media bg-${fit}`;
-    if (mediaEl.src !== bg.dataUrl) mediaEl.src = bg.dataUrl;
+    const srcUrl = bg.fileUrl || bg.dataUrl || '';
+    if (srcUrl && mediaEl.src !== srcUrl) mediaEl.src = srcUrl;
     
     windowEl.style.setProperty('--scp-bg-dim', dim);
     windowEl.classList.add('scp-has-bg');
@@ -735,7 +736,8 @@ export async function _uploadBgToST(file) {
 
 export function _setupBgUpload(btnId, inputId, onUploadSuccess) {
     const btn = document.getElementById(btnId);
-    if (!btn) return;
+    if (!btn || btn.dataset.scpBound) return;
+    btn.dataset.scpBound = '1';
     btn.addEventListener('click', () => {
         const inp = document.createElement('input');
         inp.type = 'file';

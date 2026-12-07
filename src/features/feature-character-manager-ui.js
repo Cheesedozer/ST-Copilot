@@ -2,11 +2,14 @@ import { EXT_DISPLAY, I, THEME_PRESETS } from '../constants.js';
 import { getSettings, saveSettings } from '../session.js';
 import { applyCustomTheme, bringWindowToFront } from '../ui/ui-window.js';
 import { getUserPersona } from '../utils/util-st.js';
+import { getActivePersonaId } from '../core/st-bridge.js';
+import { listBackups } from '../core/backup.js';
 import {
     getActiveCharacterEntities, getCharFieldValue, saveCharacterField,
     getEffectiveCharField, getCharFieldOverride, setCharFieldOverride,
-    isCharacterExcluded, setCharacterExcluded,
+    isCharacterExcluded, setCharacterExcluded, applyCardOpsEngine, undoCardEdit,
 } from './feature-character-engine.js';
+import { editPersona, undoPersonaEdit } from './persona-engine.js';
 
 const FIELD_GROUPS = [
     { title: 'Identity', fields: [
@@ -74,14 +77,7 @@ function _showUnsavedDialog(onSave, onDiscard) {
 
 function _getPersonaEntity() {
     const ctx = SillyTavern.getContext();
-    let avatar = window.user_avatar || ctx.user_avatar || ctx.userAvatar || ctx.personaId || ctx.activePersonaId || ctx.active_persona_id;
-    if (!avatar && typeof document !== 'undefined') {
-        const selected = document.querySelector('#user_avatar_block .avatar-container.selected, #persona_container .avatar-container.selected, .persona_selected');
-        if (selected) avatar = selected.getAttribute('data-avatar-id') || selected.dataset?.avatarId;
-    }
-    if (typeof avatar === 'object' && avatar !== null) {
-        avatar = avatar.avatarId || avatar.avatar_id || avatar.user_avatar || avatar.userAvatar || avatar.id;
-    }
+    const avatar = getActivePersonaId();
     return { id: '__persona__', name: ctx.name1 || 'User', avatar: avatar || '', isPersona: true };
 }
 
@@ -291,8 +287,14 @@ function _buildCurrentInfoTab(entity, saveBtn, revertBtn) {
     const charRef = entity.isPersona ? null : entity.char;
     const dirty = {};
 
+    const initialGreetings = !entity.isPersona && Array.isArray(charRef?.data?.alternate_greetings)
+        ? [...charRef.data.alternate_greetings]
+        : [];
+    let draftGreetings = [...initialGreetings];
+    let greetingsDirty = false;
+
     const updateBtns = () => {
-        const has = Object.keys(dirty).length > 0;
+        const has = Object.keys(dirty).length > 0 || greetingsDirty;
         saveBtn.disabled = !has;
         revertBtn.disabled = !has;
         saveBtn.style.opacity = has ? '1' : '0.4';
@@ -309,27 +311,138 @@ function _buildCurrentInfoTab(entity, saveBtn, revertBtn) {
         section.appendChild(h);
         group.fields.forEach(f => {
             section.appendChild(_buildFieldRow(f, () => getCharFieldValue(charRef, f.key), (val, initialVal) => {
-                if (val === initialVal) {
-                    delete dirty[f.key];
-                } else {
-                    dirty[f.key] = val;
-                }
+                if (val === initialVal) delete dirty[f.key];
+                else dirty[f.key] = val;
                 updateBtns();
             }));
         });
         pane.appendChild(section);
     });
 
+    // Dedicated Alternate Greetings list editor for character cards
+    if (!entity.isPersona) {
+        const agSection = document.createElement('div');
+        agSection.className = 'scp-char-section';
+        const agHeader = document.createElement('div');
+        agHeader.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;';
+        const agTitle = document.createElement('div');
+        agTitle.className = 'scp-char-section-title';
+        agTitle.style.marginBottom = '0';
+        const addBtn = document.createElement('button');
+        addBtn.type = 'button';
+        addBtn.className = 'scp-action-btn';
+        addBtn.innerHTML = `${I.plus}<span>Add Greeting</span>`;
+        agHeader.append(agTitle, addBtn);
+        agSection.appendChild(agHeader);
+
+        const agList = document.createElement('div');
+        agList.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
+        agSection.appendChild(agList);
+
+        const markGreetingsDirty = () => {
+            greetingsDirty = JSON.stringify(draftGreetings) !== JSON.stringify(initialGreetings);
+            updateBtns();
+        };
+
+        const renderGreetings = () => {
+            agTitle.textContent = `Alternate Greetings (${draftGreetings.length})`;
+            agList.innerHTML = '';
+            if (!draftGreetings.length) {
+                const empty = document.createElement('div');
+                empty.style.cssText = 'font-size:11px;color:var(--scp-text-muted);font-style:italic;';
+                empty.textContent = 'No alternate greetings yet.';
+                agList.appendChild(empty);
+                return;
+            }
+            draftGreetings.forEach((text, idx) => {
+                const cardRow = document.createElement('div');
+                cardRow.className = 'scp-char-field-row';
+                const top = document.createElement('div');
+                top.className = 'scp-char-field-label-row';
+                const lbl = document.createElement('span');
+                lbl.className = 'scp-char-field-label';
+                lbl.textContent = `Greeting #${idx + 1}`;
+                const ctrls = document.createElement('div');
+                ctrls.style.cssText = 'display:flex;gap:4px;';
+
+                const mkMini = (txt, title, disabled, onClick) => {
+                    const b = document.createElement('button');
+                    b.type = 'button';
+                    b.className = 'scp-prop-mini-btn';
+                    b.textContent = txt;
+                    b.title = title;
+                    b.disabled = disabled;
+                    b.addEventListener('click', onClick);
+                    return b;
+                };
+                ctrls.append(
+                    mkMini('↑', 'Move up', idx === 0, () => {
+                        [draftGreetings[idx - 1], draftGreetings[idx]] = [draftGreetings[idx], draftGreetings[idx - 1]];
+                        markGreetingsDirty(); renderGreetings();
+                    }),
+                    mkMini('↓', 'Move down', idx === draftGreetings.length - 1, () => {
+                        [draftGreetings[idx + 1], draftGreetings[idx]] = [draftGreetings[idx], draftGreetings[idx + 1]];
+                        markGreetingsDirty(); renderGreetings();
+                    }),
+                    mkMini('✕', 'Remove greeting', false, () => {
+                        draftGreetings.splice(idx, 1);
+                        markGreetingsDirty(); renderGreetings();
+                    }),
+                );
+                top.append(lbl, ctrls);
+
+                const ta = document.createElement('textarea');
+                ta.rows = 3;
+                ta.className = 'scp-char-field-textarea';
+                ta.value = text;
+                ta.addEventListener('input', () => {
+                    draftGreetings[idx] = ta.value;
+                    markGreetingsDirty();
+                });
+
+                cardRow.append(top, ta);
+                agList.appendChild(cardRow);
+            });
+        };
+
+        addBtn.addEventListener('click', () => {
+            draftGreetings.push('');
+            markGreetingsDirty();
+            renderGreetings();
+        });
+        renderGreetings();
+        pane.appendChild(agSection);
+    }
+
     // Expose save function at module level for close dialog
     _currentSaveFn = async () => {
-        if (!Object.keys(dirty).length) return true;
+        if (!Object.keys(dirty).length && !greetingsDirty) return true;
         const origLabel = saveBtn.innerHTML;
         saveBtn.disabled = true;
         saveBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i><span>Saving…</span>`;
         try {
-            for (const [key, val] of Object.entries(dirty)) {
-                await saveCharacterField(charRef, key, val);
-                delete dirty[key];
+            if (entity.isPersona) {
+                if (dirty.user_persona !== undefined) {
+                    const res = await editPersona(entity.avatar || null, [{ op: 'set_description', description: dirty.user_persona }]);
+                    if (res.failed.length) throw new Error(res.failed[0].error || 'Failed to save persona');
+                    delete dirty.user_persona;
+                }
+            } else {
+                const ops = [];
+                for (const [key, val] of Object.entries(dirty)) {
+                    if (key === 'name') ops.push({ field: 'name', action: 'rename_character', value: val });
+                    else if (key === 'tags') ops.push({ field: 'tags', action: 'set_tags', tags: String(val || '').split(',').map(s => s.trim()).filter(Boolean) });
+                    else ops.push({ field: key, action: 'overwrite', value: val });
+                }
+                if (greetingsDirty) {
+                    ops.push({ field: 'alternate_greetings', action: 'set_all_greetings', value: [...draftGreetings] });
+                }
+                const res = await applyCardOpsEngine(charRef, ops);
+                if (res.failed.length) {
+                    throw new Error(res.failed.map(f => f.error).join('; '));
+                }
+                for (const key of Object.keys(dirty)) delete dirty[key];
+                greetingsDirty = false;
             }
             _currentIsDirty = false;
             toastr.success('Saved.', EXT_DISPLAY);
@@ -350,6 +463,8 @@ function _buildCurrentInfoTab(entity, saveBtn, revertBtn) {
 
     revertBtn.addEventListener('click', () => {
         for (const key of Object.keys(dirty)) delete dirty[key];
+        draftGreetings = [...initialGreetings];
+        greetingsDirty = false;
         _currentIsDirty = false;
         _renderCharDetail(entity);
     });
@@ -466,6 +581,48 @@ function _renderCharDetail(entity) {
 
     bannerActions.appendChild(saveBtn);
     bannerActions.appendChild(revertBtn);
+
+    const backupResourceKey = entity.isPersona
+        ? (entity.avatar ? `persona:${entity.avatar}` : null)
+        : (entity.char?.avatar ? `card:${entity.char.avatar}` : null);
+    if (backupResourceKey) {
+        const backups = listBackups(backupResourceKey);
+        if (backups.length) {
+            const bkSel = document.createElement('select');
+            bkSel.className = 'scp-sp-select';
+            bkSel.style.cssText = 'font-size:11px;max-width:130px;padding:3px 6px;';
+            bkSel.title = entity.isPersona ? 'Restore a pre-edit backup of this persona' : 'Restore a pre-edit backup of this character card';
+            const ph = document.createElement('option');
+            ph.value = '';
+            ph.textContent = `↺ Backups (${backups.length})`;
+            bkSel.appendChild(ph);
+            for (const b of backups) {
+                const o = document.createElement('option');
+                o.value = b.id;
+                const ts = new Date(b.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                o.textContent = `${ts} — ${b.label.slice(0, 32)}`;
+                bkSel.appendChild(o);
+            }
+            bkSel.addEventListener('change', async () => {
+                const bId = bkSel.value;
+                if (!bId) return;
+                bkSel.disabled = true;
+                const ok = entity.isPersona
+                    ? await undoPersonaEdit(entity.avatar, bId)
+                    : await undoCardEdit(entity.char, bId);
+                bkSel.disabled = false;
+                bkSel.value = '';
+                if (ok) {
+                    toastr.success(entity.isPersona ? 'Persona restored from backup.' : 'Character restored from backup.', EXT_DISPLAY);
+                    _renderCharDetail(entity);
+                } else {
+                    toastr.error('Failed to restore backup.', EXT_DISPLAY);
+                }
+            });
+            bannerActions.appendChild(bkSel);
+        }
+    }
+
     banner.appendChild(bannerActions);
 
     const tabs = document.createElement('div');
@@ -558,6 +715,16 @@ export async function closeCharacterManager() {
     _currentIsDirty = false;
     _currentSaveFn = null;
     overlay.style.display = 'none';
+}
+
+export function resetCharManagerOnChatChange() {
+    if (_currentIsDirty) return;
+    _selectedEntityId = null;
+    _lastScrollTop = 0;
+    const overlay = document.getElementById('scp-char-overlay');
+    if (overlay && overlay.style.display !== 'none' && overlay.style.display !== '') {
+        _renderCharList();
+    }
 }
 
 export function setupCharacterManagerListeners() {

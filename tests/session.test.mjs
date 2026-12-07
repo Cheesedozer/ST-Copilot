@@ -5,12 +5,23 @@ import assert from 'node:assert/strict';
 // can control the order in which overlapping loads finish.
 const files = new Map();
 let readDelays = [];
+let uploadCount = 0;
+let deleteCount = 0;
+let saveMetaCount = 0;
 globalThis.btoa = s => Buffer.from(s, 'binary').toString('base64');
 globalThis.atob = s => Buffer.from(s, 'base64').toString('binary');
 globalThis.fetch = async (url, opts = {}) => {
     if (url === '/api/files/upload') {
+        uploadCount++;
         const { name, data } = JSON.parse(opts.body);
         files.set(name, Buffer.from(data, 'base64').toString('utf8'));
+        return { ok: true, status: 200 };
+    }
+    if (url === '/api/files/delete') {
+        deleteCount++;
+        const { path } = JSON.parse(opts.body);
+        const name = String(path).replace(/^\/?user\/files\//, '');
+        files.delete(name);
         return { ok: true, status: 200 };
     }
     const m = String(url).match(/^\/user\/files\/(.+)$/);
@@ -38,7 +49,7 @@ function openChat(id) {
         characters: [], name1: 'User', extensionSettings: globalThis.__ext || (globalThis.__ext = {}),
         chatMetadata: c ? c.metadata : {},
         getCurrentChatId: () => c?.id,
-        saveMetadata: async () => {},
+        saveMetadata: async () => { saveMetaCount++; },
         saveSettingsDebounced: () => {},
         getRequestHeaders: () => ({}),
     };
@@ -46,6 +57,70 @@ function openChat(id) {
 const flush = () => new Promise(r => setTimeout(r, 1100));
 
 beforeEach(() => { readDelays = []; });
+
+test('visiting 10 chats without messaging Copilot creates zero server files and zero metadata saves', async () => {
+    const u0 = uploadCount;
+    const m0 = saveMetaCount;
+    for (let i = 1; i <= 10; i++) {
+        openChat(`idle_${i}.jsonl`);
+        await S.initChatBucket();
+        assert.equal(S.getActiveSession(false), null);
+        assert.equal(chat(`idle_${i}.jsonl`).metadata.st_copilot, undefined);
+    }
+    assert.equal(uploadCount, u0, 'no /api/files/upload calls should occur when browsing chats');
+    assert.equal(saveMetaCount, m0, 'no saveMetadata calls should occur when browsing chats');
+});
+
+test('first real message lazily allocates one file and binds metadata', async () => {
+    openChat('lazy_first.jsonl');
+    await S.initChatBucket();
+    const u0 = uploadCount;
+    const m0 = saveMetaCount;
+    // Implicit getCurrentSession() without writing anything does not upload.
+    const sess = S.getCurrentSession();
+    await flush();
+    assert.equal(uploadCount, u0);
+    assert.equal(chat('lazy_first.jsonl').metadata.st_copilot, undefined);
+
+    // Sending a message lazily allocates the file and binds chatMetadata.
+    S.addMessage(sess, 'user', 'hello lazy');
+    await flush();
+    assert.equal(uploadCount, u0 + 1);
+    assert.equal(saveMetaCount, m0 + 1);
+    const fileId = chat('lazy_first.jsonl').metadata.st_copilot?.file_id;
+    assert.ok(fileId && files.has(fileId));
+});
+
+test('deleting last session and forceReset delete old server file and unlink metadata', async () => {
+    openChat('delete_me.jsonl');
+    await S.initChatBucket();
+    const sess = S.createSession('Only Session');
+    S.addMessage(sess, 'user', 'bye');
+    await flush();
+    const fileId = chat('delete_me.jsonl').metadata.st_copilot?.file_id;
+    assert.ok(fileId && files.has(fileId));
+
+    const d0 = deleteCount;
+    const next = S.deleteCurrentSession();
+    assert.equal(next, null);
+    await new Promise(r => setTimeout(r, 50));
+    assert.equal(deleteCount, d0 + 1);
+    assert.equal(files.has(fileId), false);
+    assert.equal(chat('delete_me.jsonl').metadata.st_copilot, undefined);
+
+    // Now create again and test forceReset.
+    const sess2 = S.createSession('Reset Session');
+    S.addMessage(sess2, 'user', 'reset me');
+    await flush();
+    const fileId2 = chat('delete_me.jsonl').metadata.st_copilot?.file_id;
+    assert.ok(fileId2 && files.has(fileId2));
+
+    const uBeforeReset = uploadCount;
+    await S.initChatBucket({ forceReset: true });
+    assert.equal(uploadCount, uBeforeReset, 'forceReset should not upload a new empty file');
+    assert.equal(files.has(fileId2), false, 'forceReset should delete old file');
+    assert.equal(chat('delete_me.jsonl').metadata.st_copilot, undefined);
+});
 
 test('sessions survive switching A -> B -> A', async () => {
     openChat('A.jsonl');

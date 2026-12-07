@@ -1,12 +1,66 @@
 import { EXT_DISPLAY, EMBEDDED_BOOK_KEY, DEFAULT_LB_MANAGE_PROMPT, LB_FORMAT_BLOCK } from '../constants.js';
-import { getSettings, getCurrentSession, saveSettings, expandMacros } from '../session.js';
+import { getSettings, getActiveSession, expandMacros } from '../session.js';
 import { _dbgAdd } from '../utils/util-debug.js';
-import { ST_WorldInfo, ST_Utils } from '../index.js';
-import { _repairJSON } from '../utils/util-text.js';
+import { getHostWorldInfoModule, getHostUtilsModule, createWorldInfoEntry as bridgeCreateWIEntry } from '../core/st-bridge.js';
+import { createBackup, getBackup } from '../core/backup.js';
+import { _repairJSON, applySearchReplaceToField } from '../utils/util-text.js';
 
 export const wiCache = {};
 export const wiPromises = {}; 
 export let lastActiveEntries = [];
+export function clearLastActiveEntries() {
+    lastActiveEntries = [];
+}
+
+const _bookLocks = new Map();
+export async function withBookLock(bookName, fn) {
+    const key = String(bookName || '__default__');
+    const prev = _bookLocks.get(key) || Promise.resolve();
+    let release;
+    const next = new Promise(resolve => { release = resolve; });
+    const tail = prev.then(() => next);
+    _bookLocks.set(key, tail);
+    await prev;
+    try {
+        return await fn();
+    } finally {
+        release();
+        if (_bookLocks.get(key) === tail) _bookLocks.delete(key);
+    }
+}
+
+export function isEntryOutlet(entry) {
+    if (!entry || typeof entry !== 'object') return false;
+    const outletField = (entry.outlet || entry.outlet_name || entry.outletName || entry.automation_id || entry.automationId || entry.extensions?.outlet_name || '').trim();
+    const isOutletPos = String(entry.position).toLowerCase() === 'outlet' || String(entry.position) === '7';
+    return isOutletPos || outletField !== '';
+}
+
+export function getEntryOutletName(entry) {
+    if (!entry || typeof entry !== 'object') return '';
+    const outletField = (entry.outlet || entry.outlet_name || entry.outletName || entry.automation_id || entry.automationId || entry.extensions?.outlet_name || '').trim();
+    const isOutletPos = String(entry.position).toLowerCase() === 'outlet' || String(entry.position) === '7';
+    return outletField || (isOutletPos ? (entry.group || '').trim() : '');
+}
+
+const POSITION_NAME_MAP = {
+    before_char: 0, before: 0,
+    after_char: 1, after: 1,
+    before_an: 2, an_top: 2,
+    after_an: 3, an_bottom: 3,
+    at_depth: 4, depth: 4,
+    before_em: 5, em_top: 5,
+    after_em: 6, em_bottom: 6,
+    outlet: 7,
+};
+
+export function normalizeLBPosition(pos) {
+    if (pos === undefined || pos === null || pos === '') return undefined;
+    if (typeof pos === 'number' && Number.isFinite(pos)) return pos;
+    const str = String(pos).trim().toLowerCase();
+    if (/^\d+$/.test(str)) return Number(str);
+    return POSITION_NAME_MAP[str];
+}
 
 let _wiExternalListenerBound = false;
 export function setupExternalWIChangeListener() {
@@ -169,9 +223,11 @@ export function getDisplayName(name) {
 
 export function getActiveLorebookNames() {
     const ctx = SillyTavern.getContext();
+    const ST_WorldInfo = getHostWorldInfoModule();
+    const ST_Utils = getHostUtilsModule();
     const names = new Set();
 
-    const globalBooks = ST_WorldInfo?.selected_world_info || window.selected_world_info ||[];
+    const globalBooks = ST_WorldInfo?.selected_world_info || (typeof window !== 'undefined' && window.selected_world_info) || ctx.worldInfoSettings?.globalSelect || [];
     if (Array.isArray(globalBooks)) {
         globalBooks.forEach(n => n && names.add(n));
     }
@@ -186,7 +242,7 @@ export function getActiveLorebookNames() {
         if (ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
             fileName = ST_Utils.getCharaFilename(charId);
         }
-        const charLoreList = ST_WorldInfo?.world_info?.charLore || window.world_info?.charLore;
+        const charLoreList = ST_WorldInfo?.world_info?.charLore || (typeof window !== 'undefined' && window.world_info?.charLore) || ctx.world_info?.charLore;
         if (fileName && Array.isArray(charLoreList)) {
             const extraCharLore = charLoreList.find(e => e.name === fileName);
             if (extraCharLore && Array.isArray(extraCharLore.extraBooks)) {
@@ -195,7 +251,7 @@ export function getActiveLorebookNames() {
         }
     }
 
-    const wiKey = ST_WorldInfo?.METADATA_KEY || window.WI_METADATA_KEY || 'world_info';
+    const wiKey = ST_WorldInfo?.METADATA_KEY || (typeof window !== 'undefined' && window.WI_METADATA_KEY) || 'world_info';
     const chatWorldName = ctx.chatMetadata?.[wiKey];
     if (chatWorldName && typeof chatWorldName === 'string') names.add(chatWorldName);
 
@@ -208,8 +264,10 @@ export function getActiveLorebookNames() {
 export function getBookSourceType(name) {
     if (name === EMBEDDED_BOOK_KEY) return 'embedded';
     const ctx = SillyTavern.getContext();
+    const ST_WorldInfo = getHostWorldInfoModule();
+    const ST_Utils = getHostUtilsModule();
     
-    const globalBooks = ST_WorldInfo?.selected_world_info || window.selected_world_info || [];
+    const globalBooks = ST_WorldInfo?.selected_world_info || (typeof window !== 'undefined' && window.selected_world_info) || [];
     if (Array.isArray(globalBooks) && globalBooks.includes(name)) {
         return 'global';
     }
@@ -224,17 +282,17 @@ export function getBookSourceType(name) {
         if (ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
             fileName = ST_Utils.getCharaFilename(charId);
         }
-        const charLoreList = ST_WorldInfo?.world_info?.charLore || window.world_info?.charLore;
+        const charLoreList = ST_WorldInfo?.world_info?.charLore || (typeof window !== 'undefined' && window.world_info?.charLore) || ctx.world_info?.charLore;
         if (fileName && Array.isArray(charLoreList)) {
             const extraCharLore = charLoreList.find(e => e.name === fileName);
             if (extraCharLore?.extraBooks?.includes(name)) return 'character';
         }
     }
 
-    const wiKey = ST_WorldInfo?.METADATA_KEY || window.WI_METADATA_KEY || 'world_info';
+    const wiKey = ST_WorldInfo?.METADATA_KEY || (typeof window !== 'undefined' && window.WI_METADATA_KEY) || 'world_info';
     if (ctx.chatMetadata?.[wiKey] === name) return 'chat';
     
-    if (ctx.powerUserSettings?.persona_description_lorebook === name) return 'chat';
+    if (ctx.powerUserSettings?.persona_description_lorebook === name) return 'persona';
 
     return 'manual';
 }
@@ -302,8 +360,8 @@ export async function buildLorebookContextBlock(settings) {
         let lastUser = '', lastChar = '';
 
         try {
-            const session = getCurrentSession();
-            const picked = session.pickedChatIndices;
+            const session = getActiveSession(false);
+            const picked = session?.pickedChatIndices;
             if (picked && picked.length > 0) {
                 const pickedMsgs = picked.filter(i => i >= 0 && i < msgs.length).map(i => msgs[i]);
                 lastUser = pickedMsgs.filter(m => m.is_user).map(m => m.mes).join('\n');
@@ -323,9 +381,9 @@ export async function buildLorebookContextBlock(settings) {
 
         let copilotScanText = '';
         try {
-            const session = getCurrentSession();
+            const session = getActiveSession(false);
             const copilotDepth = settings.lorebookCopilotScanDepth ?? 6;
-            copilotScanText = session.messages
+            copilotScanText = (session?.messages || [])
                 .filter(m => !m.isLBHistory)
                 .slice(-copilotDepth)
                 .map(m => m.content)
@@ -337,7 +395,6 @@ export async function buildLorebookContextBlock(settings) {
 
     const toInject = {};
     const outletLines = [];
-    let overridesChanged = false;
 
     for (const [bookName, data] of Object.entries(loadedBooks)) {
         for (const entry of wiEntriesToArray(data)) {
@@ -345,14 +402,7 @@ export async function buildLorebookContextBlock(settings) {
 
             const oldKey = `${bookName}_${entry.uid}`;
             const newKey = getEntryOverrideKey(bookName, entry);
-
-            if (oldKey !== newKey && overrides[oldKey] !== undefined) {
-                overrides[newKey] = overrides[oldKey];
-                delete overrides[oldKey];
-                overridesChanged = true;
-            }
-
-            const override = overrides[newKey];
+            const override = overrides[newKey] !== undefined ? overrides[newKey] : overrides[oldKey];
             if (override === false) continue;
 
             const isConstant = !!entry.constant && !entry.disable;
@@ -360,10 +410,8 @@ export async function buildLorebookContextBlock(settings) {
             const keywordInclude = keywordEntries[bookName]?.some(e => e.uid === entry.uid);
 
             if (override === true || isConstant || manualInclude || keywordInclude) {
-                const outletField = (entry.outlet || entry.outlet_name || entry.outletName || entry.automation_id || entry.automationId || '').trim();
-                const isOutletPos = String(entry.position).toLowerCase() === 'outlet' || String(entry.position) === '7';
-                const finalOutletName = outletField || (isOutletPos ? (entry.group || '').trim() : '');
-                const isOutlet = isOutletPos || finalOutletName !== '';
+                const finalOutletName = getEntryOutletName(entry);
+                const isOutlet = isEntryOutlet(entry);
 
                 if (isOutlet) {
                     if (!entry.disable) {
@@ -383,8 +431,6 @@ export async function buildLorebookContextBlock(settings) {
             }
         }
     }
-
-    if (overridesChanged) saveSettings();
 
     if (!Object.keys(toInject).length && !outletLines.length) return '';
 
@@ -422,7 +468,13 @@ export async function buildLorebookContextBlock(settings) {
 export function buildLBAIInstructions(settings) {
     if (!settings.lorebookAIManageEnabled) return '';
     const excludedBooks = new Set(settings.lorebookExcludedBooks || []);
-    const activeBooks =[...new Set(lastActiveEntries.map(e => e.displayName || e.bookName))].filter(b => !excludedBooks.has(b));
+    // Include ALL active non-excluded lorebooks (even when 0 entries triggered in this turn)
+    // plus any books from lastActiveEntries so Copilot always knows exact book names.
+    const activeSet = new Set([
+        ...getActiveLorebookNames().filter(b => !excludedBooks.has(b)).map(b => getDisplayName(b)),
+        ...lastActiveEntries.filter(e => !excludedBooks.has(e.bookName)).map(e => e.displayName || e.bookName),
+    ]);
+    const activeBooks = [...activeSet];
     const activeBooksStr = activeBooks.length > 0 ? activeBooks.map(b => `"${b}"`).join(', ') : 'None';
     
     let rawPrompt = settings.lorebookManagePrompt || DEFAULT_LB_MANAGE_PROMPT;
@@ -452,14 +504,26 @@ export function _sanitizeLBChanges(changes) {
     const valid = [];
     for (const c of changes) {
         if (!c || typeof c !== 'object') continue;
-        if (!['add', 'edit', 'patch', 'prepend', 'append', 'delete'].includes(c.action)) continue;
+        if (!['add', 'edit', 'update', 'bulk_update', 'patch', 'prepend', 'append', 'delete'].includes(c.action)) continue;
+        if (c.action === 'bulk_update') {
+            if (!c.worldName || !Array.isArray(c.uids) || !c.uids.length || !c.set || typeof c.set !== 'object') continue;
+            valid.push(c);
+            continue;
+        }
         if (!c.worldName && !c.name && c.uid == null) continue;
         if (c.triggers === 'original' || c.triggers === 'keep' || c.triggers === undefined || c.triggers === null) {
             c.triggers = null;
         } else if (!Array.isArray(c.triggers)) {
             c.triggers = String(c.triggers).split(',').map(s => s.trim()).filter(Boolean);
         }
+        if (c.secondary_keys !== undefined && !Array.isArray(c.secondary_keys)) {
+            c.secondary_keys = String(c.secondary_keys).split(',').map(s => s.trim()).filter(Boolean);
+        }
+        if (c.keysecondary !== undefined && !Array.isArray(c.keysecondary)) {
+            c.keysecondary = String(c.keysecondary).split(',').map(s => s.trim()).filter(Boolean);
+        }
         if (c.constant !== undefined) c.constant = !!c.constant;
+        if (c.disable !== undefined) c.disable = !!c.disable;
         if (c.action === 'patch' && Array.isArray(c.patches)) {
             c.patches = c.patches.map(p => {
                 if (typeof p === 'string') return _parseLBDiffPatch(p);
@@ -520,15 +584,18 @@ export function stripLBChangesBlock(text) {
 export async function bindNewLorebookToCharacter(bookName) {
     try {
         const ctx = SillyTavern.getContext();
+        const ST_WorldInfo = getHostWorldInfoModule();
+        const ST_Utils = getHostUtilsModule();
 
-        const allBooks = window.world_names || ST_WorldInfo?.world_names || [];
+        const allBooks = (typeof window !== 'undefined' && window.world_names) || ctx.world_names || ST_WorldInfo?.world_names || [];
         const isNew = !allBooks.includes(bookName);
 
         if (isNew) {
-            console.log('[ST-Copilot-Debug] Lorebook is new. Requesting ST to create...');
-            if (typeof ST_WorldInfo?.createNewWorldInfo === 'function') {
+            if (typeof ctx.createNewWorldInfo === 'function') {
+                await ctx.createNewWorldInfo(bookName);
+            } else if (typeof ST_WorldInfo?.createNewWorldInfo === 'function') {
                 await ST_WorldInfo.createNewWorldInfo(bookName);
-            } else if (typeof window.createNewWorldInfo === 'function') {
+            } else if (typeof window !== 'undefined' && typeof window.createNewWorldInfo === 'function') {
                 await window.createNewWorldInfo(bookName);
             } else {
                 const payload = { entries: {}, extensions: {} };
@@ -538,9 +605,9 @@ export async function bindNewLorebookToCharacter(bookName) {
                     body: JSON.stringify({ name: bookName, data: payload }),
                 });
                 if (typeof ctx.updateWorldInfoList === 'function') await ctx.updateWorldInfoList();
-                else if (typeof window.loadWorldInfoList === 'function') await window.loadWorldInfoList();
+                else if (typeof window !== 'undefined' && typeof window.loadWorldInfoList === 'function') await window.loadWorldInfoList();
             }
-            toastr.success(`Lorebook "${bookName}" created successfully.`, EXT_DISPLAY);
+            if (typeof toastr !== 'undefined') toastr.success(`Lorebook "${bookName}" created successfully.`, EXT_DISPLAY);
         }
 
         delete wiCache[bookName];
@@ -551,12 +618,12 @@ export async function bindNewLorebookToCharacter(bookName) {
         let fileName = ctx.characters?.[charId]?.avatar;
         if (ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
             fileName = ST_Utils.getCharaFilename(charId);
-        } else if (typeof window.getCharaFilename === 'function') {
+        } else if (typeof window !== 'undefined' && typeof window.getCharaFilename === 'function') {
             fileName = window.getCharaFilename(charId);
         }
         if (!fileName) return;
 
-        let wiSettings = window.world_info || ST_WorldInfo?.world_info;
+        let wiSettings = (typeof window !== 'undefined' && window.world_info) || ctx.world_info || ST_WorldInfo?.world_info;
         if (!wiSettings) return;
 
         if (!Array.isArray(wiSettings.charLore)) wiSettings.charLore = [];
@@ -571,20 +638,18 @@ export async function bindNewLorebookToCharacter(bookName) {
 
         if (!extraCharLore.extraBooks.includes(bookName)) {
             extraCharLore.extraBooks.push(bookName);
-            console.log(`[ST-Copilot-Debug] Added "${bookName}" to extraBooks.`);
 
             if (typeof ST_WorldInfo?.saveWorldInfoSettings === 'function') ST_WorldInfo.saveWorldInfoSettings();
-            else if (typeof window.saveWorldInfoSettings === 'function') window.saveWorldInfoSettings();
+            else if (typeof window !== 'undefined' && typeof window.saveWorldInfoSettings === 'function') window.saveWorldInfoSettings();
 
-            if (typeof window.saveSettingsDebounced === 'function') window.saveSettingsDebounced();
-            else if (typeof saveSettingsDebounced === 'function') saveSettingsDebounced();
+            ctx.saveSettingsDebounced?.();
 
             if (typeof ST_WorldInfo?.printWorldInfoCharacters === 'function') ST_WorldInfo.printWorldInfoCharacters();
-            else if (typeof window.printWorldInfoCharacters === 'function') window.printWorldInfoCharacters();
+            else if (typeof window !== 'undefined' && typeof window.printWorldInfoCharacters === 'function') window.printWorldInfoCharacters();
         }
     } catch (e) {
         _dbgAdd('LB_AUTO_BIND_NEW_BOOK_FAILED', { bookName, error: e.message });
-        console.error(`[ST-Copilot-Debug] Exception in bindNewLorebookToCharacter:`, e);
+        console.error(`[${EXT_DISPLAY}] Exception in bindNewLorebookToCharacter:`, e);
     }
 }
 
@@ -711,4 +776,334 @@ export async function expandOutletsAsync(text, depth = 0) {
     }
 
     return result;
+}
+
+// ─── Safe Write Engine, Full ST Settings, Backup & Undo ──────────────────────
+
+function _createDefaultEntry(bookName, data, uid) {
+    const stEntry = bridgeCreateWIEntry(bookName, data);
+    if (stEntry && typeof stEntry === 'object') {
+        return stEntry;
+    }
+    return {
+        uid,
+        key: [],
+        keysecondary: [],
+        comment: '',
+        content: '',
+        constant: false,
+        vectorized: false,
+        selective: true,
+        selectiveLogic: 0,
+        addMemo: true,
+        order: 100,
+        position: 0,
+        disable: false,
+        ignoreBudget: false,
+        excludeRecursion: false,
+        preventRecursion: false,
+        delayUntilRecursion: false,
+        probability: 100,
+        useProbability: true,
+        depth: 4,
+        group: '',
+        groupOverride: false,
+        groupWeight: 100,
+        scanDepth: null,
+        caseSensitive: null,
+        matchWholeWords: null,
+        useGroupScoring: null,
+        automationId: '',
+        role: null,
+        sticky: 0,
+        cooldown: 0,
+        delay: 0,
+        displayIndex: uid,
+        extensions: {},
+    };
+}
+
+/**
+ * Apply any subset of SillyTavern World Info fields onto an entry object.
+ * Leaves unspecified fields completely intact.
+ */
+export function applyEntrySettings(entry, fields) {
+    if (!entry || !fields || typeof fields !== 'object') return entry;
+    if (fields.name !== undefined) entry.comment = String(fields.name);
+    if (fields.comment !== undefined) entry.comment = String(fields.comment);
+    if (fields.content !== undefined) entry.content = String(fields.content);
+
+    const keys = fields.triggers !== undefined ? fields.triggers : fields.key;
+    if (keys !== null && keys !== undefined) {
+        entry.key = Array.isArray(keys)
+            ? keys.map(String).map(s => s.trim()).filter(Boolean)
+            : String(keys).split(',').map(s => s.trim()).filter(Boolean);
+    }
+    const secKeys = fields.secondary_keys !== undefined ? fields.secondary_keys : fields.keysecondary;
+    if (secKeys !== null && secKeys !== undefined) {
+        entry.keysecondary = Array.isArray(secKeys)
+            ? secKeys.map(String).map(s => s.trim()).filter(Boolean)
+            : String(secKeys).split(',').map(s => s.trim()).filter(Boolean);
+    }
+
+    if (fields.disable !== undefined) entry.disable = !!fields.disable;
+    if (fields.enabled !== undefined) entry.disable = !fields.enabled;
+    if (fields.constant !== undefined) entry.constant = !!fields.constant;
+    if (fields.selective !== undefined) entry.selective = !!fields.selective;
+    if (fields.selectiveLogic !== undefined) entry.selectiveLogic = Number(fields.selectiveLogic) || 0;
+    if (fields.order !== undefined && Number.isFinite(Number(fields.order))) entry.order = Number(fields.order);
+    if (fields.depth !== undefined && Number.isFinite(Number(fields.depth))) entry.depth = Math.max(0, Number(fields.depth));
+    if (fields.probability !== undefined && Number.isFinite(Number(fields.probability))) {
+        entry.probability = Math.max(0, Math.min(100, Number(fields.probability)));
+        if (fields.useProbability === undefined) entry.useProbability = true;
+    }
+    if (fields.useProbability !== undefined) entry.useProbability = !!fields.useProbability;
+    if (fields.role !== undefined) entry.role = fields.role === null ? null : Number(fields.role);
+    if (fields.sticky !== undefined && Number.isFinite(Number(fields.sticky))) entry.sticky = Math.max(0, Number(fields.sticky));
+    if (fields.cooldown !== undefined && Number.isFinite(Number(fields.cooldown))) entry.cooldown = Math.max(0, Number(fields.cooldown));
+    if (fields.delay !== undefined && Number.isFinite(Number(fields.delay))) entry.delay = Math.max(0, Number(fields.delay));
+    if (fields.group !== undefined) entry.group = String(fields.group || '');
+    if (fields.position !== undefined) {
+        const normPos = normalizeLBPosition(fields.position);
+        if (normPos !== undefined) entry.position = normPos;
+    }
+
+    if (fields.outlet !== undefined || fields.outlet_name !== undefined) {
+        const oName = String(fields.outlet_name || '').trim();
+        if (!entry.extensions || typeof entry.extensions !== 'object') entry.extensions = {};
+        if (fields.outlet || oName) {
+            entry.position = 7;
+            entry.automation_id = oName;
+            entry.outletName = oName;
+            entry.group = fields.group !== undefined ? String(fields.group || '') : oName;
+            entry.constant = false;
+            entry.extensions.outlet_name = oName;
+        } else {
+            if (entry.position === 7) entry.position = normalizeLBPosition(fields.position) ?? 0;
+            entry.automation_id = '';
+            entry.outletName = '';
+            entry.extensions.outlet_name = '';
+        }
+    }
+    return entry;
+}
+
+function _findEntryInBook(data, change) {
+    if (!data?.entries) return null;
+    if (change.uid !== undefined && change.uid !== null && change.uid !== '') {
+        if (data.entries[change.uid]) return data.entries[change.uid];
+        const byUid = Object.values(data.entries).find(e => String(e.uid) === String(change.uid));
+        if (byUid) return byUid;
+        // Explicit UID was given and does not exist — do NOT fall back to fuzzy title match!
+        return null;
+    }
+    const targetName = String(change.originalName || change.name || '').trim().toLowerCase();
+    if (!targetName) return null;
+    const entries = Object.values(data.entries);
+    return entries.find(e => String(e.comment || '').trim().toLowerCase() === targetName)
+        || entries.find(e => {
+            const c = String(e.comment || '').trim().toLowerCase();
+            return c && (c.includes(targetName) || targetName.includes(c));
+        })
+        || null;
+}
+
+/**
+ * Atomically apply a batch of lorebook changes grouped by book:
+ * - Serializes writes per book via withBookLock()
+ * - Invalidates cache and fetches fresh book state right before editing
+ * - Snapshots pre-write backup for 1-click Undo
+ * - Never silently converts `add` into `edit`
+ * - Supports `add`, `edit`, `update` (partial), `patch`, `prepend`, `append`, `delete`, `bulk_update`
+ * - Saves each modified book ONCE
+ */
+export async function applyLBChangesEngine(changes, { createMissingBook = true } = {}) {
+    if (!Array.isArray(changes) || !changes.length) {
+        return { applied: [], failed: [], backupsByBook: {} };
+    }
+
+    // Group changes by resolved book name (preserving input order per book).
+    const grouped = new Map();
+    const failed = [];
+    const activeBooks = getActiveLorebookNames();
+
+    for (const rawChange of changes) {
+        const change = { ...rawChange };
+        let bookName = change.worldName || '';
+        if (bookName === getDisplayName(EMBEDDED_BOOK_KEY)) bookName = EMBEDDED_BOOK_KEY;
+        if (!bookName && activeBooks.length === 1) bookName = activeBooks[0];
+        if (!bookName) {
+            failed.push({ change, bookName: '', error: 'Missing worldName' });
+            continue;
+        }
+        if (bookName === EMBEDDED_BOOK_KEY) {
+            failed.push({ change, bookName, error: 'Cannot save edits directly to embedded character books' });
+            continue;
+        }
+        if (!grouped.has(bookName)) grouped.set(bookName, []);
+        grouped.get(bookName).push(change);
+    }
+
+    const applied = [];
+    const backupsByBook = {};
+
+    for (const [bookName, bookChanges] of grouped.entries()) {
+        await withBookLock(bookName, async () => {
+            // Ensure missing target book exists if any non-delete op targets it.
+            delete wiCache[bookName];
+            let data = await fetchWorldInfoBook(bookName);
+            if (!data && createMissingBook && bookChanges.some(c => c.action !== 'delete')) {
+                await bindNewLorebookToCharacter(bookName);
+                delete wiCache[bookName];
+                data = await fetchWorldInfoBook(bookName);
+                if (!data) data = { entries: {}, extensions: {} };
+            }
+            if (!data) {
+                for (const c of bookChanges) {
+                    failed.push({ change: c, bookName, error: `Lorebook "${bookName}" not found` });
+                }
+                return;
+            }
+            if (!data.entries || typeof data.entries !== 'object') data.entries = {};
+
+            // Capture pre-write backup before mutating anything.
+            const backupPayload = { ...data };
+            delete backupPayload._ts;
+            const backupId = createBackup(
+                `lorebook:${bookName}`,
+                `${bookChanges.length} change(s) to "${bookName}"`,
+                backupPayload
+            );
+
+            let mutated = false;
+            const bookApplied = [];
+
+            for (const change of bookChanges) {
+                const act = change.action;
+
+                if (act === 'add') {
+                    const existingUids = Object.keys(data.entries).map(Number).filter(Number.isFinite);
+                    const nextUid = existingUids.length ? Math.max(...existingUids) + 1 : 0;
+                    const entry = _createDefaultEntry(bookName, data, nextUid);
+                    const uid = entry.uid ?? nextUid;
+                    entry.uid = uid;
+                    entry.displayIndex = uid;
+                    const isOutlet = !!(change.outlet || change.outlet_name);
+                    const addTriggers = isOutlet ? [] : (Array.isArray(change.triggers) ? change.triggers : (Array.isArray(change.key) ? change.key : []));
+                    const autoConstant = !isOutlet && addTriggers.length === 0 && change.constant !== false;
+                    applyEntrySettings(entry, {
+                        ...change,
+                        triggers: addTriggers,
+                        constant: isOutlet ? false : (change.constant !== undefined ? !!change.constant : autoConstant),
+                    });
+                    data.entries[uid] = entry;
+                    mutated = true;
+                    bookApplied.push({ change: { ...change, uid }, bookName, uid, summary: `ADD "${entry.comment || `#${uid}`}" (uid ${uid}) in "${bookName}"` });
+                    continue;
+                }
+
+                if (act === 'bulk_update') {
+                    const uids = Array.isArray(change.uids) ? change.uids : [];
+                    const patchFields = change.set && typeof change.set === 'object' ? change.set : {};
+                    const updatedUids = [];
+                    const missingUids = [];
+                    for (const u of uids) {
+                        const target = _findEntryInBook(data, { uid: u });
+                        if (!target) { missingUids.push(u); continue; }
+                        applyEntrySettings(target, patchFields);
+                        updatedUids.push(target.uid);
+                    }
+                    if (updatedUids.length) {
+                        mutated = true;
+                        bookApplied.push({
+                            change,
+                            bookName,
+                            uid: updatedUids[0],
+                            summary: `BULK_UPDATE ${updatedUids.length} entr${updatedUids.length === 1 ? 'y' : 'ies'} in "${bookName}"`,
+                        });
+                    }
+                    if (missingUids.length) {
+                        failed.push({ change, bookName, error: `UIDs not found: ${missingUids.join(', ')}` });
+                    }
+                    continue;
+                }
+
+                const origEntry = _findEntryInBook(data, change);
+                if (!origEntry) {
+                    failed.push({ change, bookName, error: `Entry not found: "${change.name || change.originalName || `#${change.uid ?? '?'}`}"` });
+                    continue;
+                }
+
+                if (act === 'edit' || act === 'update') {
+                    applyEntrySettings(origEntry, change);
+                    mutated = true;
+                    bookApplied.push({ change, bookName, uid: origEntry.uid, summary: `${act.toUpperCase()} "${origEntry.comment || `#${origEntry.uid}`}" (uid ${origEntry.uid}) in "${bookName}"` });
+                } else if (act === 'patch') {
+                    let current = origEntry.content || '';
+                    let patchErr = null;
+                    for (const p of (change.patches || [])) {
+                        const needle = p.search || p.anchor || '';
+                        const { result, matched } = applySearchReplaceToField(current, needle, p.replace ?? '');
+                        if (!matched) {
+                            patchErr = `Anchor not found: "${needle.slice(0, 60)}"`;
+                            break;
+                        }
+                        current = result;
+                    }
+                    if (patchErr) {
+                        failed.push({ change, bookName, error: patchErr });
+                        continue;
+                    }
+                    origEntry.content = current;
+                    const { content: _c, patches: _p, ...restSettings } = change;
+                    applyEntrySettings(origEntry, restSettings);
+                    mutated = true;
+                    bookApplied.push({ change, bookName, uid: origEntry.uid, summary: `PATCH "${origEntry.comment || `#${origEntry.uid}`}" (uid ${origEntry.uid}) in "${bookName}"` });
+                } else if (act === 'prepend' || act === 'append') {
+                    const current = origEntry.content || '';
+                    origEntry.content = act === 'prepend' ? (change.content || '') + current : current + (change.content || '');
+                    const { content: _c, ...restSettings } = change;
+                    applyEntrySettings(origEntry, restSettings);
+                    mutated = true;
+                    bookApplied.push({ change, bookName, uid: origEntry.uid, summary: `${act.toUpperCase()} "${origEntry.comment || `#${origEntry.uid}`}" (uid ${origEntry.uid}) in "${bookName}"` });
+                } else if (act === 'delete') {
+                    const label = origEntry.comment || `#${origEntry.uid}`;
+                    delete data.entries[origEntry.uid];
+                    mutated = true;
+                    bookApplied.push({ change, bookName, uid: origEntry.uid, summary: `DELETE "${label}" (uid ${origEntry.uid}) from "${bookName}"` });
+                } else {
+                    failed.push({ change, bookName, error: `Unknown action "${act}"` });
+                }
+            }
+
+            if (mutated) {
+                try {
+                    await saveWorldInfoBook(bookName, data);
+                    backupsByBook[bookName] = backupId;
+                    applied.push(...bookApplied);
+                } catch (e) {
+                    for (const item of bookApplied) {
+                        failed.push({ change: item.change, bookName, error: `Save failed: ${e.message}` });
+                    }
+                }
+            }
+        });
+    }
+
+    return { applied, failed, backupsByBook };
+}
+
+export async function undoLorebookEdit(bookName, backupId) {
+    const record = getBackup(`lorebook:${bookName}`, backupId);
+    if (!record || !record.snapshot) return false;
+    return await withBookLock(bookName, async () => {
+        try {
+            await saveWorldInfoBook(bookName, record.snapshot);
+            delete wiCache[bookName];
+            return true;
+        } catch (e) {
+            _dbgAdd('LB_UNDO_FAILED', { bookName, backupId, error: e.message });
+            return false;
+        }
+    });
 }

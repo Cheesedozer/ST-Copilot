@@ -1,6 +1,6 @@
 import { EXT_NAME, EXT_DISPLAY, CHANGELOG, I, WIN_ID, ICON_ID, MODAL_ID, ICON_STORAGE_KEY } from './constants.js';
 import { state } from './state.js';
-import { getSettings, saveSettings, initChatBucket, getChatBucket, setActiveSession, deleteCurrentSession, getCurrentSession, exportCurrentSession, importSession, showSessionDialog } from './session.js';
+import { getSettings, saveSettings, initChatBucket, getChatBucket, setActiveSession, deleteCurrentSession, getCurrentSession, getActiveSession, exportCurrentSession, importSession, showSessionDialog } from './session.js';
 import { _dbgSetupGlobalErrorHandlers, _dbgAdd, dbgDownload, _dbgSnapshotSettings } from './utils/util-debug.js';
 import { showCustomDialog, escHtml, autoResize, copyText } from './utils/util-dom.js';
 import { setupExternalWIChangeListener } from './features/feature-lorebook-engine.js';
@@ -13,8 +13,11 @@ import { updateMemoryDot } from './features/feature-memory.js';
 import { setupChatPickerListeners, onChatChanged, updateDepthSlidersMax, renderSession, openSearch, navigateSearch, performSearch, closeSearch, openChatPicker, toggleSearchWholeWord, setupDepthClickEdit, updateMsgCount, setupSearchHotkey, setupMessagesScrollTracking } from './ui/ui-chat.js';
 import { checkChangelogAutoShow, setupChangelogListeners, openChangelog, openFavoritesPanel, closeFavoritesPanel, openInspector, renderQuickPromptsBar } from './ui/ui-widgets.js';
 import { _setupAttachButton } from './features/feature-attachments.js';
+import { registerPersonaPromptBuilder } from './llm/prompt-builder.js';
+import { buildPersonaAIInstructions } from './features/persona-engine.js';
 
 import * as apiMod from './api.js';
+registerPersonaPromptBuilder(buildPersonaAIInstructions);
 
 export let ST_WorldInfo = null;
 export let ST_Utils = null;
@@ -487,7 +490,19 @@ function attachWindowListeners() {
             getSettings().contextDepth = val; 
             saveSettings();
             syncOverlayUI('contextDepth', val);
-            updateMsgCount(getCurrentSession());
+            updateMsgCount(getActiveSession(false));
+        });
+    }
+    const effortQuick = document.getElementById('scp-reasoning-effort-quick');
+    if (effortQuick) {
+        effortQuick.value = getSettings().reasoningEffort || 'follow_st';
+        effortQuick.addEventListener('change', () => {
+            const val = effortQuick.value || 'follow_st';
+            getSettings().reasoningEffort = val;
+            saveSettings();
+            syncOverlayUI('reasoningEffort', val);
+            const stSel = document.getElementById('scp-reasoning-effort');
+            if (stSel) stSel.value = val;
         });
     }
     setupDepthClickEdit();
@@ -498,6 +513,7 @@ async function init() {
     
     try { ST_WorldInfo = await import('/scripts/world-info.js'); } catch(e) { console.warn('ST-Copilot: Could not import world-info.js'); }
     try { ST_Utils = await import('/scripts/utils.js'); } catch(e) { console.warn('ST-Copilot: Could not import utils.js'); }
+    try { const br = await import('./core/st-bridge.js'); await br.initHostModules(); } catch(_) {}
     
     await loadManifestVersion();
     
@@ -553,16 +569,12 @@ async function init() {
         es.on(et.CHAT_CHANGED || 'chat_changed', async () => {
             await onChatChanged();
             refreshSessionDropdown();
-            renderSession(getCurrentSession());
-        });
-        es.on(et.CHARACTER_SELECTED || 'character_selected', async () => {
-            await onChatChanged();
-            refreshSessionDropdown();
-            renderSession(getCurrentSession());
+            renderSession(getActiveSession(false));
         });
         es.on(et.APP_READY || 'app_ready', () => {
             updateProfilesList();
             updateSPConnProfileList();
+            addWandButton();
         });
 
         const cmEvents = [

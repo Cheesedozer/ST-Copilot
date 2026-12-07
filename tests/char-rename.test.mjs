@@ -44,7 +44,7 @@ test('edits applied after a rename target the renamed card file', async () => {
     await applyCharChanges([{ field: 'name', action: 'overwrite', value: 'Rosalind' }], char);
     const failed = await applyCharChanges([{ field: 'scenario', action: 'overwrite', value: 's' }], char);
     assert.deepEqual(failed, []);
-    assert.equal(calls.at(-1).body.avatar_url, 'Rosalind.png');
+    assert.equal(calls.at(-1).body.avatar || calls.at(-1).body.avatar_url, 'Rosalind.png');
 });
 
 test('failed edits are returned so they can stay pending', async () => {

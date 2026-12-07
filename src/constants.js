@@ -40,6 +40,7 @@ A lorebook (World Info) stores facts about the world, characters, places, items,
 
 <how_it_works>
 To change a lorebook, end your reply with a \`lorebook-changes\` block. The Human reviews each proposed change before it is applied. After they decide, the block is removed from the conversation history to save tokens, so do not repeat or recreate earlier blocks.
+For large lorebooks, inspect first with \`list_lorebooks\`, browse with \`list_lorebook_entries\`, find targets with \`search_lorebook_entries\`, and read full text with \`get_lorebook_entries\` before proposing edits.
 </how_it_works>
 
 <writing_entries>
@@ -53,17 +54,19 @@ Unless the Human or the existing lorebook uses a different style:
 <outlet_entries>
 Outlet entries are not triggered by keywords. Their content is inserted wherever an outlet::outlet_name macro (wrapped in double curly braces) appears, for example inside another entry or a card field. The macro is written that way here because a literal one would be expanded before you see it.
 - To create one, use "add" with "outlet":true and "outlet_name":"your_outlet_name".
-- To convert an existing entry, use "edit" with "outlet":true and "outlet_name":"your_outlet_name".
+- To convert an existing entry, use "update" or "edit" with "outlet":true and "outlet_name":"your_outlet_name".
 Existing outlet entries are listed under "Outlet Entries" in the lorebook context, if there are any.
 </outlet_entries>
 
 <actions>
 - add / delete: create or remove an entry.
+- update: modify only the fields you include (name, triggers, secondary_keys, content, constant, disable, order, depth, position, probability, role, sticky, cooldown, delay, group, outlet, outlet_name) without touching other fields.
+- bulk_update: apply the same field changes ("set") to many entry UIDs at once in a single proposal item.
 - prepend / append: add text to the start or end of an entry's content.
 - patch: change part of an entry. Each anchor is "first few words || last few words" of the exact passage to replace, copied from the entry. Everything from the first words through the last words is replaced.
   Example: to replace "The ancient castle was built in 1240 by a grumpy dwarf.", use the anchor "The ancient castle || a grumpy dwarf."
-- edit: rewrite the whole entry. For small changes to long entries, prefer patch.
-Use worldName exactly as listed below, and the uid shown in the context for existing entries.
+- edit: rewrite the whole entry. For small changes to long entries, prefer patch or update.
+Use worldName exactly as listed below, and the exact uid for existing entries. Position values: before_char (0), after_char (1), before_an (2), after_an (3), at_depth (4), before_em (5), after_em (6), outlet (7).
 </actions>
 
 <output_format>
@@ -74,20 +77,21 @@ Briefly explain your changes to the Human, then end your reply with the block:
 </output_format>`;
 
 export const DEFAULT_CHAR_EDIT_DIRECTIVE = `<context>
-SillyTavern character cards define a character (or a setting) through fields such as description, personality, scenario, first message, and example dialogue. Here you can edit the active character cards, the Human's persona (\`user_persona\`, when it is in the field list), and propose new characters.
+SillyTavern character cards define a character (or a setting) through fields such as description, personality, scenario, first message, example dialogue, alternate greetings, and tags. Here you can edit active character cards and propose new characters.
 </context>
 
 <how_it_works>
-End your reply with a \`character-changes\` block to edit cards, or a \`character-create\` block to propose a new character. The Human reviews each change before it is applied. After they decide, the block is removed from the conversation history, so do not repeat or recreate earlier blocks.
+End your reply with a \`character-changes\` JSON block to edit cards, or a \`character-create\` JSON block to propose a new character. The Human reviews each change before it is applied, with automatic pre-write backup and 1-click Undo. After they decide, the block is removed from the conversation history to save tokens, so do not repeat or recreate earlier blocks.
+If you need a card field not currently in context (such as alternate_greetings, creator_notes, or depth_prompt), call \`get_card_fields\` first.
 </how_it_works>
 
 <macros>
-Cards get shared and reused, so inside field text write \`{{char}}\` for the card's own character and \`{{user}}\` for the Human's persona instead of their names. Keep real names for everyone else: NPCs, places, and other characters in a group chat. The \`char="..."\` attribute and the \`name\` field always use the real name.
+Cards get shared and reused, so inside field text write \`{{char}}\` for the card's own character and \`{{user}}\` for the Human's persona instead of their names. Keep real names for everyone else: NPCs, places, and other characters in a group chat. The \`character\` name and \`rename_character\` op always use the real name.
 </macros>
 
 <style>
 When editing an existing card, match its current format and voice (plain prose, W++, XML-style tags, lists, first or third person, and so on) unless the Human asks for a change. For a new card, or a field with no established style, these defaults work well:
-- tags: a few broad, common tags for genre, archetype, and tone, e.g. "Fantasy", "Villain", "Slow Burn".
+- tags: a few broad, common tags for genre, archetype, and tone, e.g. ["Fantasy", "Villain", "Slow Burn"].
 - description: the factual core (appearance, personality, background, relationships), organized to be easy to scan, e.g. with headings or XML-style sections. Give traits texture ("loyal to a fault; would starve for them") rather than bare adjectives. For a world or RPG card rather than a single character, say so at the start, e.g. "{{char}} is not a character but a setting."
 - personality: show the voice, for example a short interview where {{char}} answers questions in character, with dialogue in quotes and actions in *asterisks*.
 - scenario: the premise and circumstances that hold for the whole roleplay, not one scene's temporary state.
@@ -96,16 +100,17 @@ When editing an existing card, match its current format and voice (plain prose, 
 </style>
 
 <routing>
-Active characters appear as \`<character name="ExactName">\` blocks inside \`<character_information>\`. Every tag in a \`character-changes\` block needs a \`char="ExactName"\` attribute with that exact name, even in a solo chat. Use one tag per character per field; never combine edits for two characters in one tag.
+Active characters appear as \`<character name="ExactName">\` blocks inside \`<characters>\`. Set \`"character": "ExactName"\` to that exact name, even in a solo chat. In group chats, output an array of per-character objects if editing more than one member.
 </routing>
 
-<edit_actions>
-- overwrite: replace the whole field.
-- prepend / append_text: add text to the start or end of the field.
-- replace: change part of a field. On the line after \`<<<<<<< ANCHOR\`, write "first few words || last few words" of the exact passage to replace, copied from the field. Everything from the first words through the last words is replaced by the text after \`=======\`.
-  Example: to replace "The quick brown fox jumps over the lazy dog.", use the anchor "The quick brown || the lazy dog."
-- append: alternate_greetings only; adds a new greeting. To change an existing greeting, use overwrite, replace, prepend, or append_text with index="N".
-</edit_actions>
+<edit_ops>
+- set_field: replace an entire text field (\`field\`, \`value\`).
+- patch_field: replace specific passages using \`patches: [{"anchor":"first few words || last few words","replace":"new text"}]\`.
+- prepend_field / append_field: add text to the start or end of a text field (\`field\`, \`value\`).
+- add_greeting / replace_greeting / patch_greeting / remove_greeting / reorder_greetings: safe list operations on \`alternate_greetings\` (1-based \`index\`). Never treat alternate_greetings as a plain string.
+- add_tags / remove_tags / set_tags: list operations on \`tags\`.
+- rename_character: rename the card (\`name\`).
+</edit_ops>
 
 <output_format>
 Editable fields: {{char_edit_fields}}.
@@ -219,8 +224,10 @@ Messages currently in your context: {{active_chat_ids}}
 
 export const LB_FORMAT_BLOCK = `\`\`\`lorebook-changes
 {"changes":[
-  {"action":"add","worldName":"BookName","name":"EntryName","triggers":["keyword"],"content":"Entry content","constant":false},
+  {"action":"add","worldName":"BookName","name":"EntryName","triggers":["keyword"],"content":"Entry content","constant":false,"order":100,"position":"before_char","probability":100},
   {"action":"add","worldName":"BookName","name":"OutletEntry","content":"Outlet content here","outlet":true,"outlet_name":"my_outlet_name"},
+  {"action":"update","worldName":"BookName","uid":123,"order":80,"depth":4,"position":"at_depth","probability":75,"disable":false},
+  {"action":"bulk_update","worldName":"BookName","uids":[10,11,12],"set":{"order":50,"position":"after_char","disable":false}},
   {"action":"delete","worldName":"BookName","uid":123,"name":"EntryName"},
   {"action":"prepend","worldName":"BookName","uid":123,"content":"Text to add at the start"},
   {"action":"append","worldName":"BookName","uid":123,"content":"Text to add at the end"},
@@ -230,43 +237,44 @@ export const LB_FORMAT_BLOCK = `\`\`\`lorebook-changes
 \`\`\`
 
 Triggers field:
-- Omit it or set it to null to keep the current triggers (usual for patch, append, and partial edits).
+- Omit it or set it to null to keep the current triggers (usual for patch, append, update, and partial edits).
 - Provide an array to set new triggers.`;
 
 export const CHAR_EDIT_FORMAT_BLOCK = `\`\`\`character-changes
-<replace char="ExactName" field="FIELD_NAME">
-<<<<<<< ANCHOR
-first || last
-=======
-replacement text
->>>>>>> REPLACE
-</replace>
-<overwrite char="ExactName" field="FIELD_NAME">Complete replacement content for this field</overwrite>
-<prepend char="ExactName" field="FIELD_NAME">Text to insert at the very beginning of the field</prepend>
-<append_text char="ExactName" field="FIELD_NAME">Text to append at the very end of the field</append_text>
-
-<!-- ALTERNATE GREETINGS -->
-<append char="ExactName" field="alternate_greetings">A new greeting, added as a new entry</append>
-<overwrite char="ExactName" field="alternate_greetings" index="1">Complete rewrite of the existing greeting with id="1"</overwrite>
-<replace char="ExactName" field="alternate_greetings" index="2">
-<<<<<<< ANCHOR
-first || last
-=======
-replacement text
->>>>>>> REPLACE
-</replace>
+{
+  "character": "ExactName",
+  "ops": [
+    {"op": "set_field", "field": "scenario", "value": "Complete replacement text"},
+    {"op": "patch_field", "field": "description", "patches": [{"anchor": "first few words || last few words", "replace": "replacement text"}]},
+    {"op": "prepend_field", "field": "description", "value": "Text to prepend"},
+    {"op": "append_field", "field": "description", "value": "Text to append"},
+    {"op": "add_greeting", "text": "A brand new alternate greeting"},
+    {"op": "replace_greeting", "index": 1, "text": "Rewrite of alternate greeting #1"},
+    {"op": "patch_greeting", "index": 2, "patches": [{"anchor": "first || last", "replace": "replacement"}]},
+    {"op": "remove_greeting", "index": 3},
+    {"op": "reorder_greetings", "order": [2, 1]},
+    {"op": "add_tags", "tags": ["Fantasy", "Slow Burn"]},
+    {"op": "remove_tags", "tags": ["Draft"]},
+    {"op": "rename_character", "name": "New Name"}
+  ]
+}
 \`\`\``;
 
 export const CHAR_CREATE_FORMAT_BLOCK = `\`\`\`character-create
 {
   "name_suggestion": "Character Name",
-  "tags": "tag1, tag2",
+  "tags": ["tag1", "tag2"],
   "description": "Full character description",
   "personality": "Personality summary",
   "scenario": "Scenario / setting",
   "first_mes": "Opening message",
+  "alternate_greetings": ["Optional alternate opening 1"],
   "mes_example": "<START>\\n*{{char}} glances up.* \\"Oh. It's you.\\"",
-  "creator_notes": "Optional. Design notes for the Human; never sent to the roleplay model"
+  "system_prompt": "Optional character system prompt override",
+  "post_history_instructions": "Optional post-history instructions",
+  "creator_notes": "Optional. Design notes for the Human; never sent to the roleplay model",
+  "creator": "Optional creator name",
+  "character_version": "1.0"
 }
 \`\`\``;
 
@@ -357,6 +365,8 @@ export const KNOWN_DEFAULT_PROMPT_HASHES = [
     '16zfn93ijyf',
     'q508r5jjrd',
     '20jhlz90wua',
+    '15c8osxhtjx',
+    'ucfl8llafo',
 ];
 
     // ─── Changelog Data ──────────────────────────────────────────────────────────
@@ -805,41 +815,78 @@ export const TOOL_DEFINITIONS = [
             },
         },
         {
+            id: 'get_lorebooks',
+            name: 'list_lorebooks',
+            label: 'List Lorebooks',
+            icon: 'fa-book-open',
+            description: 'List active lorebooks with summary counts (entryCount, enabledCount, disabledCount, constantCount, outletCount). Does not dump entry text.',
+            settingKey: 'toolsEnabled_get_lorebooks',
+            schema: {
+                type: 'object',
+                properties: {},
+            },
+        },
+        {
+            id: 'list_lorebook_entries',
+            name: 'list_lorebook_entries',
+            label: 'Browse Lorebook Index',
+            icon: 'fa-list-ul',
+            description: 'Return a compact, paginated index of entries in a lorebook (uid, name, keys, enabled, constant, outlet, order, position, depth, probability, short preview). Ideal for 200+ entry lorebooks.',
+            settingKey: 'toolsEnabled_list_lorebook_entries',
+            schema: {
+                type: 'object',
+                properties: {
+                    book_name: { type: 'string', description: 'Exact lorebook name (from list_lorebooks)' },
+                    offset: { type: 'number', description: 'Starting index (default 0)' },
+                    limit: { type: 'number', description: 'Entries per page (default 50, max 100)' },
+                    filter: { type: 'string', enum: ['all', 'enabled', 'disabled', 'constant', 'outlet'], description: 'Filter entries (default all)' },
+                    sort: { type: 'string', enum: ['order', 'uid', 'name'], description: 'Sort order (default order)' },
+                    preview_chars: { type: 'number', description: 'Preview length per entry (default 100, max 300)' },
+                },
+                required: ['book_name'],
+            },
+        },
+        {
             id: 'search_lorebook',
-            name: 'search_lorebook_entry',
+            name: 'search_lorebook_entries',
             label: 'Search Lorebook Entries',
             icon: 'fa-book',
-            description: 'Search for entries in active lorebooks by name, keyword, or content. Supports fuzzy matching and regex. Can filter by constant or outlet type.',
+            description: 'Paginated search across active lorebooks by name, keys, or content (text or /regex/flags). Supports filtering by status/constant/outlet.',
             settingKey: 'toolsEnabled_search_lorebook',
             schema: {
                 type: 'object',
                 properties: {
-                    queries: { 
-                        type: 'array', 
-                        items: { type: 'string' }, 
-                        description: 'One or more text queries or regexes to search for in entry names, keys, and content (prefix with / for regex, e.g. ["/elf.*/i", "elve"]). Returns matches if ANY query matches.' 
+                    queries: {
+                        type: 'array',
+                        items: { type: 'string' },
+                        description: 'One or more text queries or /regex/flags strings; matches if ANY query matches.',
                     },
-                    book_name: { type: 'string', description: 'Specific lorebook name to search (optional)' },
-                    search_in: { type: 'string', enum: ['all', 'name', 'keys', 'content'], description: 'Where to search (default: all)' },
-                    only_constant: { type: 'boolean', description: 'If true, return only constant (always-active) entries' },
-                    only_outlet: { type: 'boolean', description: 'If true, return only outlet entries (injected via {{outlet::name}} macro)' },
+                    book_name: { type: 'string', description: 'Optional specific lorebook name' },
+                    search_in: { type: 'string', enum: ['all', 'name', 'keys', 'content'], description: 'Fields to search (default all)' },
+                    filter: { type: 'string', enum: ['all', 'enabled', 'disabled', 'constant', 'outlet'], description: 'Status/type filter (default all)' },
+                    only_constant: { type: 'boolean', description: 'Return only constant entries' },
+                    only_outlet: { type: 'boolean', description: 'Return only outlet entries' },
+                    offset: { type: 'number', description: 'Pagination offset (default 0)' },
+                    limit: { type: 'number', description: 'Max results per page (default 25, max 100)' },
+                    snippet_chars: { type: 'number', description: 'Content snippet length (default 160)' },
                 },
                 required: ['queries'],
             },
         },
         {
-            id: 'get_lorebooks',
-            name: 'get_lorebooks',
-            label: 'Get Lorebooks',
-            icon: 'fa-book-open',
-            description: 'Get all active lorebook names. Optionally list entry names and types for each book.',
-            settingKey: 'toolsEnabled_get_lorebooks',
+            id: 'get_lorebook_entries',
+            name: 'get_lorebook_entries',
+            label: 'Read Lorebook Entries',
+            icon: 'fa-file-lines',
+            description: 'Fetch full content and all SillyTavern settings (order, depth, position, probability, sticky, cooldown, delay, triggers) for up to 20 entries by UID.',
+            settingKey: 'toolsEnabled_get_lorebook_entries',
             schema: {
                 type: 'object',
                 properties: {
-                    include_entries: { type: 'boolean', description: 'If true, include entry names/types for each lorebook' },
-                    book_name: { type: 'string', description: 'When include_entries is true, limit to this specific lorebook (optional)' },
+                    book_name: { type: 'string', description: 'Exact lorebook name' },
+                    uids: { type: 'array', items: { type: 'number' }, description: 'Array of entry UIDs to fetch (max 20)' },
                 },
+                required: ['book_name', 'uids'],
             },
         },
         {
@@ -860,15 +907,16 @@ export const TOOL_DEFINITIONS = [
         },
         {
             id: 'get_char_info',
-            name: 'get_char_info',
-            label: 'Get Character Info',
+            name: 'get_card_fields',
+            label: 'Read Character Card Fields',
             icon: 'fa-user-pen',
-            description: 'Retrieve detailed information about the current character card fields.',
+            description: 'Read specific fields of the active character card (or a named group member): description, personality, scenario, first_mes, mes_example, tags, authors_note, system_prompt, post_history_instructions, alternate_greetings, creator_notes, creator, character_version, depth_prompt.',
             settingKey: 'toolsEnabled_get_char_info',
             schema: {
                 type: 'object',
                 properties: {
-                    fields: { type: 'array', items: { type: 'string' }, description: 'Which fields to retrieve: description, personality, scenario, first_mes, mes_example, tags, authors_note, alternate_greetings' },
+                    character: { type: 'string', description: 'Optional character name (for group chats; defaults to current character)' },
+                    fields: { type: 'array', items: { type: 'string' }, description: 'Card fields to retrieve' },
                 },
                 required: ['fields'],
             },
@@ -895,6 +943,29 @@ export const TOOL_DEFINITIONS = [
                     count: { type: 'number', description: 'Number of recent messages to retrieve (default 10, max 50)' },
                     from_end: { type: 'boolean', description: 'If true, count from end of chat (default true)' },
                     role: { type: 'string', enum: ['all', 'user', 'assistant'], description: 'Filter by role (default all)' },
+                },
+            },
+        },
+        {
+            id: 'list_personas',
+            name: 'list_personas',
+            label: 'List Personas',
+            icon: 'fa-id-card',
+            description: 'List all configured user personas with names, avatar IDs, position/depth/role, active status, and chat lock status.',
+            settingKey: 'toolsEnabled_list_personas',
+            schema: { type: 'object', properties: {} },
+        },
+        {
+            id: 'get_persona',
+            name: 'get_persona',
+            label: 'Read Persona',
+            icon: 'fa-user-tag',
+            description: 'Read the full description, injection position/depth/role, linked lorebook, and locks for a persona (by name or avatarId; omit for active persona).',
+            settingKey: 'toolsEnabled_get_persona',
+            schema: {
+                type: 'object',
+                properties: {
+                    persona: { type: 'string', description: 'Persona display name or avatarId (optional; defaults to active persona)' },
                 },
             },
         },

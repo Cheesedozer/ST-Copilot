@@ -1,15 +1,17 @@
 import { I, EXT_DISPLAY, THEME_PRESETS, WIN_ID } from '../constants.js';
 import { state } from '../state.js';
-import { getSettings, saveSettings, getCurrentSession, saveSessionsToMetadata, addMessage, deleteMsg, truncateAfter, truncateFrom, expandMacros, getEffectiveSettings, getBindingKey, initChatBucket, isBucketForCurrentChat, isMessageStarred, toggleStarMessage } from '../session.js';
+import { getSettings, saveSettings, getCurrentSession, getActiveSession, saveSessionsToMetadata, addMessage, deleteMsg, truncateAfter, truncateFrom, expandMacros, getEffectiveSettings, getBindingKey, initChatBucket, isBucketForCurrentChat, isMessageStarred, toggleStarMessage } from '../session.js';
 import { _dbgAdd } from '../utils/util-debug.js';
 import { escHtml, autoResize, showCustomDialog, copyText, createRenderThrottle } from '../utils/util-dom.js';
 import { getCharInfo } from '../utils/util-st.js';
 import { applyRegexIfEnabled } from '../integrations/integ-regex.js';
 
-import { parseLBChangesFromText, stripLBChangesBlock } from '../features/feature-lorebook-engine.js';
+import { parseLBChangesFromText, stripLBChangesBlock, clearLastActiveEntries } from '../features/feature-lorebook-engine.js';
 import { renderProposalCard, appendLBHistoryEl } from '../features/feature-lorebook-ui.js';
 import { parseCharChangesFromText, stripCharChangesBlock, parseCharCreationFromText, stripCharCreationBlock } from '../features/feature-character-engine.js';
 import { renderCharProposalCard, renderCharCreationCard } from '../features/feature-character-ui.js';
+import { parsePersonaChangesFromText, stripPersonaChangesBlock } from '../features/persona-engine.js';
+import { renderPersonaProposalCard } from '../features/persona-ui.js';
 import { applySearchReplaceToField } from '../utils/util-text.js';
 import { parseChatChangesFromText, stripChatChangesBlock } from '../features/feature-chatedit-engine.js';
 import { parsePresetChangesFromText, stripPresetChangesBlock } from '../features/feature-preset-engine.js';
@@ -285,7 +287,7 @@ export function createHTMLBlockEl(code) {
 
     const iframe = document.createElement('iframe');
     iframe.className = 'scp-html-block-iframe';
-    iframe.setAttribute('sandbox', 'allow-scripts allow-modals allow-forms allow-popups allow-pointer-lock allow-downloads');
+    iframe.setAttribute('sandbox', 'allow-scripts allow-forms');
     iframe.setAttribute('referrerpolicy', 'no-referrer');
     iframe.srcdoc = prepareHtmlForIframe(code);
 
@@ -318,19 +320,8 @@ export function postProcessHTMLBlocks(el) {
     });
 }
 
-export function getDisplayContent(rawText, settings) {
-    let text = rawText;
-    const trimLines = (settings.reasoningTrimStrings || '').split('\n').map(s => s.trim()).filter(Boolean);
-    for (const ts of trimLines) text = text.split(ts).join('');
-    
-    const pats = [/<think>([\s\S]*?)<\/think>/i, /<thinking>([\s\S]*?)<\/thinking>/i];
-    let reasoning = null;
-    for (const p of pats) {
-        const m = text.match(p);
-        if (m) { reasoning = m[1].trim() || null; text = text.replace(m[0], '').trim(); break; }
-    }
-    return { reasoning, content: text };
-}
+export { getDisplayContent, formatReasoningLabel } from '../utils/util-reasoning.js';
+import { getDisplayContent, formatReasoningLabel } from '../utils/util-reasoning.js';
 
 export function extractToolCallPlaceholders(text, startIndex = 0) {
     let tcIndex = startIndex;
@@ -368,9 +359,23 @@ export function _renderMsgBodyContent(msgEl, msg) {
     const cleanContent = stripMemoryBlock(msg.content);
     let displayText = cleanContent;
     let reasoning = msg.reasoning !== undefined ? (msg.reasoning || null) : null;
+    const rounds = Array.isArray(msg.reasoningRounds) && msg.reasoningRounds.length > 0
+        ? msg.reasoningRounds.map(r => ({ ...r }))
+        : null;
 
     let tcIndex = 0;
-    if (reasoning) {
+    if (rounds && rounds.length > 1) {
+        for (const r of rounds) {
+            if (r.text) {
+                const resR = extractToolCallPlaceholders(r.text, tcIndex);
+                r.text = resR.text;
+                tcIndex = resR.nextIndex;
+            }
+        }
+        if (reasoning) {
+            reasoning = rounds.map(r => r.text).filter(Boolean).join('\n\n');
+        }
+    } else if (reasoning) {
         const resR = extractToolCallPlaceholders(reasoning, tcIndex);
         reasoning = resR.text;
         tcIndex = resR.nextIndex;
@@ -380,11 +385,19 @@ export function _renderMsgBodyContent(msgEl, msg) {
     displayText = resC.text;
     tcIndex = resC.nextIndex;
 
-    if (msg.reasoning === undefined || msg.reasoning === null) {
-        const d = getDisplayContent(displayText, settings);
-        reasoning = d.reasoning;
-        displayText = d.content;
-        if (msg.reasoning === undefined) msg.reasoning = reasoning;
+    // Always strip any inline <think>/<thinking> blocks from visible text and merge
+    // them with structured reasoning so tag-based thinking never leaks into the reply.
+    const d = getDisplayContent(displayText, settings);
+    displayText = d.content;
+    if (d.reasoning) {
+        if (!reasoning) {
+            reasoning = d.reasoning;
+            if (msg.reasoning === undefined) msg.reasoning = reasoning;
+        } else if (!reasoning.includes(d.reasoning)) {
+            reasoning = `${reasoning}\n\n${d.reasoning}`;
+        }
+    } else if (msg.reasoning === undefined) {
+        msg.reasoning = null;
     }
 
     const body = msgEl.querySelector('.scp-msg-body');
@@ -394,6 +407,7 @@ export function _renderMsgBodyContent(msgEl, msg) {
     msgEl.querySelectorAll('.scp-char-proposal-card').forEach(c => c.remove());
     msgEl.querySelectorAll('.scp-char-creation-card').forEach(c => c.remove());
     msgEl.querySelectorAll('.scp-chat-proposal-card').forEach(c => c.remove());
+    msgEl.querySelectorAll('.scp-persona-proposal-card').forEach(c => c.remove());
     msgEl.querySelectorAll('.scp-msg-hist-wrap').forEach(c => c.remove());
 
     let rBlock = msgEl.querySelector('.scp-reasoning-block');
@@ -401,12 +415,27 @@ export function _renderMsgBodyContent(msgEl, msg) {
         if (!rBlock) {
             rBlock = document.createElement('details');
             rBlock.className = 'scp-reasoning-block';
-            rBlock.innerHTML = `<summary class="scp-reasoning-summary">Reasoning</summary><div class="scp-reasoning-content"></div>`;
+            rBlock.innerHTML = `<summary class="scp-reasoning-summary"></summary><div class="scp-reasoning-content"></div>`;
             body.insertBefore(rBlock, body.firstChild);
         }
         rBlock.style.display = '';
-        rBlock.querySelector('.scp-reasoning-content').innerHTML = renderMarkdown(reasoning);
-        postProcessHTMLBlocks(rBlock.querySelector('.scp-reasoning-content'));
+        const summaryEl = rBlock.querySelector('.scp-reasoning-summary');
+        const rContentEl = rBlock.querySelector('.scp-reasoning-content');
+        const roundsCount = rounds ? rounds.length : 1;
+        if (summaryEl) {
+            summaryEl.textContent = formatReasoningLabel(msg.reasoningMs ?? null, roundsCount, false);
+        }
+        if (rContentEl) {
+            if (rounds && rounds.length > 1) {
+                rContentEl.innerHTML = rounds.map(r => {
+                    const stepMs = typeof r.ms === 'number' && r.ms > 0 ? ` · ${(r.ms / 1000).toFixed(1)}s` : '';
+                    return `<div class="scp-reasoning-step"><div class="scp-reasoning-step-hdr">Step ${r.round}${stepMs}</div>${renderMarkdown(r.text || '')}</div>`;
+                }).join('');
+            } else {
+                rContentEl.innerHTML = renderMarkdown(reasoning);
+            }
+            postProcessHTMLBlocks(rContentEl);
+        }
     } else if (rBlock) {
         rBlock.remove();
     }
@@ -419,11 +448,19 @@ export function _renderMsgBodyContent(msgEl, msg) {
         msg.attachments.forEach(att => {
             const badge = document.createElement('div');
             badge.className = 'scp-msg-att-badge';
-            if (att.isImage) {
-                badge.innerHTML = `<img src="${att.dataUrl}"> <span>${escHtml(att.name)}</span>`;
+            if (att.isImage && typeof att.dataUrl === 'string' && /^data:image\//i.test(att.dataUrl)) {
+                const img = document.createElement('img');
+                img.src = att.dataUrl;
+                const sp = document.createElement('span');
+                sp.textContent = att.name || '';
+                badge.append(img, sp);
                 badge.onclick = () => _openImageLightbox(att);
             } else {
-                badge.innerHTML = `<i class="fa-solid fa-file"></i> <span>${escHtml(att.name)}</span>`;
+                const icon = document.createElement('i');
+                icon.className = 'fa-solid fa-file';
+                const sp = document.createElement('span');
+                sp.textContent = att.name || '';
+                badge.append(icon, sp);
                 badge.onclick = () => _openTextLightbox(att);
             }
             attWrap.appendChild(badge);
@@ -436,8 +473,9 @@ export function _renderMsgBodyContent(msgEl, msg) {
         const charChanges = parseCharChangesFromText(msg.content);
         const charCreation = parseCharCreationFromText(msg.content);
         const chatChanges = parseChatChangesFromText(msg.content);
+        const personaChanges = parsePersonaChangesFromText(msg.content);
         const presetChanges = msg.role === 'assistant' ? parsePresetChangesFromText(msg.content) : null;
-        const needsStrip = lbChanges?.length || charChanges?.length || charCreation || chatChanges?.length || presetChanges?.length;
+        const needsStrip = lbChanges?.length || charChanges?.length || charCreation || chatChanges?.length || personaChanges?.length || presetChanges?.length;
 
         if (needsStrip) {
             let stripped = displayText;
@@ -445,6 +483,7 @@ export function _renderMsgBodyContent(msgEl, msg) {
             if (charChanges?.length) stripped = stripCharChangesBlock(stripped);
             if (charCreation) stripped = stripCharCreationBlock(stripped);
             if (chatChanges?.length) stripped = stripChatChangesBlock(stripped);
+            if (personaChanges?.length) stripped = stripPersonaChangesBlock(stripped);
             if (presetChanges?.length) stripped = stripPresetChangesBlock(stripped);
             
             contentEl.innerHTML = renderMarkdown(getDisplayContent(stripped, settings).content);
@@ -454,6 +493,7 @@ export function _renderMsgBodyContent(msgEl, msg) {
             if (charChanges?.length) renderCharProposalCard(charChanges, msgEl);
             if (charCreation) renderCharCreationCard(charCreation, msgEl);
             if (chatChanges?.length) renderChatProposalCard(chatChanges, msgEl);
+            if (personaChanges?.length) renderPersonaProposalCard(personaChanges, msgEl);
             if (presetChanges?.length) renderPresetProposalCard(presetChanges, msgEl);
         } else {
             contentEl.innerHTML = renderMarkdown(getDisplayContent(displayText, settings).content);
@@ -681,18 +721,27 @@ export function getLastAssistantMsgId(session) {
 export function getSwipesForMsg(session, msgId) {
     const msg = session.messages.find(m => m.id === msgId);
     if (!msg) return null;
-    if (!msg.swipes) msg.swipes = [{ content: msg.content, reasoning: msg.reasoning || null }];
+    if (!msg.swipes) {
+        msg.swipes = [{
+            content: msg.content,
+            reasoning: msg.reasoning || null,
+            reasoningMs: msg.reasoningMs ?? null,
+            reasoningRounds: msg.reasoningRounds || undefined,
+        }];
+    }
     if (msg.swipeIndex === undefined) msg.swipeIndex = 0;
     return msg;
 }
 
-export function addSwipe(session, msgId, content, reasoning = null) {
+export function addSwipe(session, msgId, content, reasoning = null, reasoningMs = null, reasoningRounds = undefined) {
     const msg = getSwipesForMsg(session, msgId);
     if (!msg) return;
-    msg.swipes.push({ content, reasoning: reasoning || null });
+    msg.swipes.push({ content, reasoning: reasoning || null, reasoningMs: reasoningMs ?? null, reasoningRounds });
     msg.swipeIndex = msg.swipes.length - 1;
     msg.content = content;
     msg.reasoning = reasoning || null;
+    msg.reasoningMs = reasoningMs ?? null;
+    msg.reasoningRounds = reasoningRounds;
     saveSessionsToMetadata();
 }
 
@@ -705,8 +754,11 @@ export function navigateSwipe(session, msgId, dir) {
     _dbgAdd('SWIPE_NAVIGATE', { msgId, dir, newIdx });
 
     msg.swipeIndex = newIdx;
-    msg.content = msg.swipes[newIdx].content;
-    msg.reasoning = msg.swipes[newIdx].reasoning || null;
+    const sw = msg.swipes[newIdx];
+    msg.content = sw.content;
+    msg.reasoning = sw.reasoning || null;
+    msg.reasoningMs = sw.reasoningMs ?? null;
+    msg.reasoningRounds = sw.reasoningRounds || undefined;
     saveSessionsToMetadata();
     updateMsgCount(session);
     return true;
@@ -718,7 +770,12 @@ export function updateSwipeBar(msgEl, session, msgId) {
     const msg = session.messages.find(m => m.id === msgId);
     if (!msg) return;
     if (!msg.swipes) {
-        msg.swipes = [{ content: msg.content, reasoning: msg.reasoning || null }];
+        msg.swipes = [{
+            content: msg.content,
+            reasoning: msg.reasoning || null,
+            reasoningMs: msg.reasoningMs ?? null,
+            reasoningRounds: msg.reasoningRounds || undefined,
+        }];
         msg.swipeIndex = 0;
     }
     const total = msg.swipes.length;
@@ -738,7 +795,12 @@ export async function _runSwipeRegen(session, msgId, wrapEl) {
     if (!msgData) return;
 
     if (!msgData.swipes) {
-        msgData.swipes = [{ content: msgData.content, reasoning: msgData.reasoning || null }];
+        msgData.swipes = [{
+            content: msgData.content,
+            reasoning: msgData.reasoning || null,
+            reasoningMs: msgData.reasoningMs ?? null,
+            reasoningRounds: msgData.reasoningRounds || undefined,
+        }];
         msgData.swipeIndex = 0;
     }
 
@@ -755,18 +817,30 @@ export async function _runSwipeRegen(session, msgId, wrapEl) {
     }
 
     const placeholderContent = '';
-    msgData.swipes.push({ content: placeholderContent, reasoning: null });
+    msgData.swipes.push({ content: placeholderContent, reasoning: null, reasoningMs: null });
     msgData.swipeIndex = msgData.swipes.length - 1;
     msgData.content = placeholderContent;
     msgData.reasoning = null;
+    msgData.reasoningMs = null;
+    msgData.reasoningRounds = undefined;
     saveSessionsToMetadata();
 
     updateSwipeBar(wrapEl, session, msgId);
 
     let streamContentEl = wrapEl.querySelector('.scp-msg-content');
     if (streamContentEl) streamContentEl.innerHTML = '';
-    const rBlock = wrapEl.querySelector('.scp-reasoning-block');
-    if (rBlock) rBlock.style.display = 'none';
+    let rBlock = wrapEl.querySelector('.scp-reasoning-block');
+    if (!rBlock && body) {
+        rBlock = document.createElement('details');
+        rBlock.className = 'scp-reasoning-block';
+        rBlock.style.display = 'none';
+        rBlock.innerHTML = `<summary class="scp-reasoning-summary">Thinking…</summary><div class="scp-reasoning-content"></div>`;
+        body.insertBefore(rBlock, streamContentEl || body.firstChild);
+    } else if (rBlock) {
+        rBlock.style.display = 'none';
+    }
+    const rSummaryEl = rBlock?.querySelector('.scp-reasoning-summary') || null;
+    const rContentEl = rBlock?.querySelector('.scp-reasoning-content') || null;
     
     wrapEl.querySelectorAll('.scp-lb-proposal-card').forEach(c => c.remove());
     wrapEl.querySelectorAll('.scp-msg-hist-wrap').forEach(c => c.remove());
@@ -781,17 +855,17 @@ export async function _runSwipeRegen(session, msgId, wrapEl) {
     const liveRender = createRenderThrottle();
     const cleanupCursor = () => { liveRender.flush(); if (cursorEl?.parentNode) cursorEl.remove(); cursorEl = null; };
 
-    const onChunk = (text, reasoning) => {
+    const onChunk = (text, reasoning, reasoningMs, reasoningDone) => {
         if (!cursorEl) {
             cursorEl = document.createElement('span');
             cursorEl.className = 'scp-stream-cursor';
             const bar = document.getElementById('scp-thinking-bar');
             if (bar) bar.style.display = 'flex';
         }
-        liveRender.schedule(() => renderSwipeChunk(text, reasoning));
+        liveRender.schedule(() => renderSwipeChunk(text, reasoning, reasoningMs, reasoningDone));
     };
 
-    const renderSwipeChunk = (text, reasoning) => {
+    const renderSwipeChunk = (text, reasoning, reasoningMs, reasoningDone) => {
         if (streamContentEl) {
             let procReasoning = reasoning || '';
             let procText = stripMemoryBlock(text);
@@ -805,9 +879,23 @@ export async function _runSwipeRegen(session, msgId, wrapEl) {
             const resC = extractToolCallPlaceholders(procText, tcIndex);
             procText = resC.text;
 
-            const { content: disp } = getDisplayContent(procText, settings);
-            streamContentEl.innerHTML = renderMarkdown(disp);
-            if (procText && cursorEl) streamContentEl.appendChild(cursorEl);
+            const dispObj = getDisplayContent(procText, settings, { streaming: true });
+            const mergedReasoning = dispObj.reasoning
+                ? (procReasoning ? `${procReasoning}\n\n${dispObj.reasoning}` : dispObj.reasoning)
+                : procReasoning;
+
+            if (mergedReasoning && rBlock && rContentEl) {
+                rBlock.style.display = '';
+                rContentEl.innerHTML = renderMarkdown(mergedReasoning);
+                postProcessHTMLBlocks(rContentEl);
+                if (rSummaryEl) {
+                    const isDone = reasoningDone || (!!dispObj.content && !reasoning);
+                    rSummaryEl.textContent = formatReasoningLabel(reasoningMs, 1, !isDone);
+                }
+            }
+
+            streamContentEl.innerHTML = renderMarkdown(dispObj.content);
+            if (dispObj.content && cursorEl) streamContentEl.appendChild(cursorEl);
             postProcessHTMLBlocks(streamContentEl);
 
             if (tcIndex > 0) {
@@ -836,7 +924,9 @@ export async function _runSwipeRegen(session, msgId, wrapEl) {
         if (result !== null && getEnabledTools().length > 0) {
             const loop = await apiMod.runToolRounds({
                 session, settings, firstResult: result, excludeMsgId: msgId,
-                msgEl: wrapEl, contentEl: streamContentEl, liveRender,
+                msgEl: wrapEl, contentEl: streamContentEl,
+                reasoningBlockEl: rBlock, reasoningSummaryEl: rSummaryEl, reasoningContentEl: rContentEl,
+                liveRender,
             });
             result = loop.result;
         }
@@ -844,20 +934,30 @@ export async function _runSwipeRegen(session, msgId, wrapEl) {
         if (result === null) {
             msgData.swipes.pop();
             msgData.swipeIndex = msgData.swipes.length - 1;
-            msgData.content = msgData.swipes[msgData.swipeIndex]?.content || '';
-            msgData.reasoning = msgData.swipes[msgData.swipeIndex]?.reasoning || null;
+            const prev = msgData.swipes[msgData.swipeIndex];
+            msgData.content = prev?.content || '';
+            msgData.reasoning = prev?.reasoning || null;
+            msgData.reasoningMs = prev?.reasoningMs ?? null;
+            msgData.reasoningRounds = prev?.reasoningRounds || undefined;
             saveSessionsToMetadata();
             _renderMsgBodyContent(wrapEl, msgData);
             updateSwipeBar(wrapEl, session, msgId);
             return;
         }
 
-        const { text: rawText, reasoning: fullReasoning } = result;
+        const { text: rawText, reasoning: fullReasoning, reasoningMs: fullReasoningMs, reasoningRounds } = result;
         const fullText = rawText;
 
-        msgData.swipes[msgData.swipeIndex] = { content: fullText, reasoning: fullReasoning || null };
+        msgData.swipes[msgData.swipeIndex] = {
+            content: fullText,
+            reasoning: fullReasoning || null,
+            reasoningMs: fullReasoningMs ?? null,
+            reasoningRounds: reasoningRounds || undefined,
+        };
         msgData.content = fullText;
         msgData.reasoning = fullReasoning || null;
+        msgData.reasoningMs = fullReasoningMs ?? null;
+        msgData.reasoningRounds = reasoningRounds || undefined;
         msgData.toolCalls = state.activeToolCalls.length ? apiMod._compactToolCallsForStorage(state.activeToolCalls) : undefined;
         state.activeToolCalls = [];
         saveSessionsToMetadata();
@@ -876,8 +976,11 @@ export async function _runSwipeRegen(session, msgId, wrapEl) {
         cleanupCursor();
         msgData.swipes.pop();
         msgData.swipeIndex = msgData.swipes.length - 1;
-        msgData.content = msgData.swipes[msgData.swipeIndex]?.content || '';
-        msgData.reasoning = msgData.swipes[msgData.swipeIndex]?.reasoning || null;
+        const prev = msgData.swipes[msgData.swipeIndex];
+        msgData.content = prev?.content || '';
+        msgData.reasoning = prev?.reasoning || null;
+        msgData.reasoningMs = prev?.reasoningMs ?? null;
+        msgData.reasoningRounds = prev?.reasoningRounds || undefined;
         saveSessionsToMetadata();
         _renderMsgBodyContent(wrapEl, msgData);
         updateSwipeBar(wrapEl, session, msgId);
@@ -894,7 +997,7 @@ export function _refreshSwipeBars(session) {
     const c = document.getElementById('scp-messages');
     if (!c) return;
     c.querySelectorAll('.scp-swipe-bar').forEach(bar => { bar.style.display = 'none'; });
-    if (state.generating) return;
+    if (state.generating || !session || !Array.isArray(session.messages)) return;
     const lastId = getLastAssistantMsgId(session);
     if (!lastId) return;
     const lastEl = c.querySelector(`.scp-msg[data-id="${lastId}"]`);
@@ -1068,6 +1171,7 @@ export function handleEdit(wrapEl, msg) {
         const charChanges = parseCharChangesFromText(textToRender);
         const charCreation = parseCharCreationFromText(textToRender);
         const chatChanges = parseChatChangesFromText(textToRender);
+        const personaChanges = parsePersonaChangesFromText(textToRender);
         const presetChanges = msg.role === 'assistant' ? parsePresetChangesFromText(textToRender) : null;
         let stripped = textToRender;
         
@@ -1090,6 +1194,11 @@ export function handleEdit(wrapEl, msg) {
             stripped = stripChatChangesBlock(stripped); 
             renderChatProposalCard(chatChanges, wrapEl); 
         } else document.querySelector(`.scp-chat-proposal-card[data-for="${msg.id}"]`)?.remove();
+
+        if (personaChanges?.length) {
+            stripped = stripPersonaChangesBlock(stripped);
+            renderPersonaProposalCard(personaChanges, wrapEl);
+        } else document.querySelectorAll(`.scp-persona-proposal-card[data-for="${msg.id}"]`).forEach(c => c.remove());
 
         if (presetChanges?.length) {
             stripped = stripPresetChangesBlock(stripped);
@@ -1232,7 +1341,7 @@ export function renderSession(session) {
     const c = document.getElementById('scp-messages');
     if (!c) return;
     c.innerHTML = '';
-    if (!session.messages.length) {
+    if (!session || !Array.isArray(session.messages) || !session.messages.length) {
         c.innerHTML = `
             <div class="scp-empty-state">
                 <div class="scp-empty-icon">
@@ -1290,6 +1399,7 @@ export function removeMsgEl(msgId) {
     document.querySelectorAll(`.scp-char-proposal-card[data-for="${msgId}"]`).forEach(c => c.remove());
     document.querySelector(`.scp-char-creation-card[data-for="${msgId}"]`)?.remove();
     document.querySelector(`.scp-chat-proposal-card[data-for="${msgId}"]`)?.remove();
+    document.querySelectorAll(`.scp-persona-proposal-card[data-for="${msgId}"]`).forEach(c => c.remove());
     el.remove();
     _refreshContinueBtns();
     _refreshSwipeBars(getCurrentSession());
@@ -1305,6 +1415,7 @@ export function removeMsgElAndBelow(msgId) {
             document.querySelectorAll(`.scp-char-proposal-card[data-for="${el.dataset.id}"]`).forEach(c => c.remove());
             document.querySelector(`.scp-char-creation-card[data-for="${el.dataset.id}"]`)?.remove();
             document.querySelector(`.scp-chat-proposal-card[data-for="${el.dataset.id}"]`)?.remove();
+            document.querySelectorAll(`.scp-persona-proposal-card[data-for="${el.dataset.id}"]`).forEach(c => c.remove());
             el.remove();
         }
     }
@@ -1312,6 +1423,7 @@ export function removeMsgElAndBelow(msgId) {
     c.querySelectorAll('.scp-char-proposal-card').forEach(card => { if (!card.previousElementSibling) card.remove(); });
     c.querySelectorAll('.scp-char-creation-card').forEach(card => { if (!card.previousElementSibling) card.remove(); });
     c.querySelectorAll('.scp-chat-proposal-card').forEach(card => { if (!card.previousElementSibling) card.remove(); });
+    c.querySelectorAll('.scp-persona-proposal-card').forEach(card => { if (!card.previousElementSibling) card.remove(); });
     _refreshContinueBtns();
     _refreshSwipeBars(getCurrentSession());
 }
@@ -1325,6 +1437,7 @@ export function removeMsgElAfter(msgId) {
             document.querySelectorAll(`.scp-char-proposal-card[data-for="${el.dataset.id}"]`).forEach(card => card.remove());
             document.querySelector(`.scp-char-creation-card[data-for="${el.dataset.id}"]`)?.remove();
             document.querySelector(`.scp-chat-proposal-card[data-for="${el.dataset.id}"]`)?.remove();
+            document.querySelectorAll(`.scp-persona-proposal-card[data-for="${el.dataset.id}"]`).forEach(card => card.remove());
             el.remove();
         }
         if (el.dataset.id === msgId) found = true;
@@ -1338,11 +1451,12 @@ let _isTokenCalculating = false;
 let _pendingTokenCalc = false;
 
 export function updateMsgCount(session) {
+    const msgs = Array.isArray(session?.messages) ? session.messages : [];
     const el = document.getElementById('scp-msg-count');
-    if (el && session) el.textContent = `${session.messages.length} msgs`;
+    if (el) el.textContent = `${msgs.length} msgs`;
 
     const tel = document.getElementById('scp-token-count');
-    if (!tel || !session) return;
+    if (!tel) return;
 
     clearTimeout(_tokenCalcTid);
     _tokenCalcTid = setTimeout(() => {
@@ -1356,7 +1470,7 @@ export function updateMsgCount(session) {
                 
                 if (apiMod && apiMod.assembleMessages && apiMod.estimateTokens) {
                     try {
-                        const tempSess = { ...session, messages: [...session.messages] };
+                        const tempSess = session ? { ...session, messages: [...msgs] } : { id: 'empty', messages: [] };
                         if (currentInput.trim() || state.pendingAttachments?.length) {
                             tempSess.messages.push({ 
                                 id: 'tmp', 
@@ -1386,7 +1500,7 @@ export function updateMsgCount(session) {
                 const chat = ctx.chat || [];
                 let chatSlice = [];
                 try {
-                    const sess = getCurrentSession();
+                    const sess = getActiveSession(false);
                     const picked = sess?.pickedChatIndices;
                     if (picked && picked.length > 0) {
                         chatSlice = picked.filter(i => i >= 0 && i < chat.length).map(i => chat[i]);
@@ -1403,7 +1517,7 @@ export function updateMsgCount(session) {
                 }
 
                 const limit = Math.max(1, parseInt(settings.localHistoryLimit) || 50);
-                for (const m of session.messages.slice(-limit)) {
+                for (const m of msgs.slice(-limit)) {
                     totalChars += (m.content || '').length;
                 }
 
@@ -1430,7 +1544,7 @@ export function updateDepthSlidersMax() {
     }
 
     const s = getSettings();
-    const sess = getCurrentSession();
+    const sess = getActiveSession(false);
     let settingsChanged = false;
 
     const globalDepth = parseInt(s.contextDepth) || 0;
@@ -1633,7 +1747,7 @@ export function navigateSearch(dir) {
 // ─── Chat Picker ───────────────────────────────────────────────
 
 export function getPickedChatIndices() {
-    try { return getCurrentSession().pickedChatIndices || []; } catch(_) { return []; }
+    try { return getActiveSession(false)?.pickedChatIndices || []; } catch(_) { return []; }
 }
 
 export function setPickedChatIndices(indices) {
@@ -1870,7 +1984,7 @@ export function setGeneratingState(on) {
     if (regenBtn) regenBtn.disabled = on;
     if (!on) {
         _refreshContinueBtns();
-        _refreshSwipeBars(getCurrentSession());
+        _refreshSwipeBars(getActiveSession(false));
     }
 }
 
@@ -1917,11 +2031,20 @@ export function showGenerationError(err) {
 
 export async function onChatChanged() {
     // CHAT_CHANGED also fires for the same chat (e.g. after chat edits); only a real
-    // switch should cancel a Copilot generation.
-    if (state.generating && !isBucketForCurrentChat()) {
+    // switch should cancel a Copilot generation or clear per-chat transient state.
+    const switchedChat = !isBucketForCurrentChat();
+    if (state.generating && switchedChat) {
         state.abortController?.abort();
         state.generating = false;
         setGeneratingState(false);
+    }
+    if (switchedChat) {
+        if (state.pendingAttachments?.length) {
+            state.pendingAttachments = [];
+            _renderAttachmentPreviews();
+        }
+        clearLastActiveEntries();
+        import('../features/feature-character-manager-ui.js').then(m => m.resetCharManagerOnChatChange?.()).catch(() => {});
     }
     state.lastChatLen = -1;
     
@@ -1993,7 +2116,7 @@ export function setupDepthClickEdit() {
             
             const slider = document.getElementById('scp-depth-slider');
             if (slider) { slider.value = val; }
-            updateMsgCount(getCurrentSession());
+            updateMsgCount(getActiveSession(false));
         };
         input.addEventListener('blur', commit);
         input.addEventListener('keydown', e => { 

@@ -43,6 +43,7 @@ A lorebook (World Info) stores facts about the world, characters, places, items,
 
 <how_it_works>
 To change a lorebook, end your reply with a \`lorebook-changes\` block. The Human reviews each proposed change before it is applied. After they decide, the block is removed from the conversation history to save tokens, so do not repeat or recreate earlier blocks.
+For large lorebooks, inspect first with \`list_lorebooks\`, browse with \`list_lorebook_entries\`, find targets with \`search_lorebook_entries\`, and read full text with \`get_lorebook_entries\` before proposing edits.
 </how_it_works>
 
 <writing_entries>
@@ -56,17 +57,19 @@ Unless the Human or the existing lorebook uses a different style:
 <outlet_entries>
 Outlet entries are not triggered by keywords. Their content is inserted wherever an outlet::outlet_name macro (wrapped in double curly braces) appears, for example inside another entry or a card field. The macro is written that way here because a literal one would be expanded before you see it.
 - To create one, use "add" with "outlet":true and "outlet_name":"your_outlet_name".
-- To convert an existing entry, use "edit" with "outlet":true and "outlet_name":"your_outlet_name".
+- To convert an existing entry, use "update" or "edit" with "outlet":true and "outlet_name":"your_outlet_name".
 Existing outlet entries are listed under "Outlet Entries" in the lorebook context, if there are any.
 </outlet_entries>
 
 <actions>
 - add / delete: create or remove an entry.
+- update: modify only the fields you include (name, triggers, secondary_keys, content, constant, disable, order, depth, position, probability, role, sticky, cooldown, delay, group, outlet, outlet_name) without touching other fields.
+- bulk_update: apply the same field changes ("set") to many entry UIDs at once in a single proposal item.
 - prepend / append: add text to the start or end of an entry's content.
 - patch: change part of an entry. Each anchor is "first few words || last few words" of the exact passage to replace, copied from the entry. Everything from the first words through the last words is replaced.
   Example: to replace "The ancient castle was built in 1240 by a grumpy dwarf.", use the anchor "The ancient castle || a grumpy dwarf."
-- edit: rewrite the whole entry. For small changes to long entries, prefer patch.
-Use worldName exactly as listed below, and the uid shown in the context for existing entries.
+- edit: rewrite the whole entry. For small changes to long entries, prefer patch or update.
+Use worldName exactly as listed below, and the exact uid for existing entries. Position values: before_char (0), after_char (1), before_an (2), after_an (3), at_depth (4), before_em (5), after_em (6), outlet (7).
 </actions>
 
 <output_format>
@@ -77,20 +80,21 @@ Briefly explain your changes to the Human, then end your reply with the block:
 </output_format>`;
 
   const DEFAULT_CHAR_EDIT_DIRECTIVE = `<context>
-SillyTavern character cards define a character (or a setting) through fields such as description, personality, scenario, first message, and example dialogue. Here you can edit the active character cards, the Human's persona (\`user_persona\`, when it is in the field list), and propose new characters.
+SillyTavern character cards define a character (or a setting) through fields such as description, personality, scenario, first message, example dialogue, alternate greetings, and tags. Here you can edit active character cards and propose new characters.
 </context>
 
 <how_it_works>
-End your reply with a \`character-changes\` block to edit cards, or a \`character-create\` block to propose a new character. The Human reviews each change before it is applied. After they decide, the block is removed from the conversation history, so do not repeat or recreate earlier blocks.
+End your reply with a \`character-changes\` JSON block to edit cards, or a \`character-create\` JSON block to propose a new character. The Human reviews each change before it is applied, with automatic pre-write backup and 1-click Undo. After they decide, the block is removed from the conversation history to save tokens, so do not repeat or recreate earlier blocks.
+If you need a card field not currently in context (such as alternate_greetings, creator_notes, or depth_prompt), call \`get_card_fields\` first.
 </how_it_works>
 
 <macros>
-Cards get shared and reused, so inside field text write \`{{char}}\` for the card's own character and \`{{user}}\` for the Human's persona instead of their names. Keep real names for everyone else: NPCs, places, and other characters in a group chat. The \`char="..."\` attribute and the \`name\` field always use the real name.
+Cards get shared and reused, so inside field text write \`{{char}}\` for the card's own character and \`{{user}}\` for the Human's persona instead of their names. Keep real names for everyone else: NPCs, places, and other characters in a group chat. The \`character\` name and \`rename_character\` op always use the real name.
 </macros>
 
 <style>
 When editing an existing card, match its current format and voice (plain prose, W++, XML-style tags, lists, first or third person, and so on) unless the Human asks for a change. For a new card, or a field with no established style, these defaults work well:
-- tags: a few broad, common tags for genre, archetype, and tone, e.g. "Fantasy", "Villain", "Slow Burn".
+- tags: a few broad, common tags for genre, archetype, and tone, e.g. ["Fantasy", "Villain", "Slow Burn"].
 - description: the factual core (appearance, personality, background, relationships), organized to be easy to scan, e.g. with headings or XML-style sections. Give traits texture ("loyal to a fault; would starve for them") rather than bare adjectives. For a world or RPG card rather than a single character, say so at the start, e.g. "{{char}} is not a character but a setting."
 - personality: show the voice, for example a short interview where {{char}} answers questions in character, with dialogue in quotes and actions in *asterisks*.
 - scenario: the premise and circumstances that hold for the whole roleplay, not one scene's temporary state.
@@ -99,16 +103,17 @@ When editing an existing card, match its current format and voice (plain prose, 
 </style>
 
 <routing>
-Active characters appear as \`<character name="ExactName">\` blocks inside \`<character_information>\`. Every tag in a \`character-changes\` block needs a \`char="ExactName"\` attribute with that exact name, even in a solo chat. Use one tag per character per field; never combine edits for two characters in one tag.
+Active characters appear as \`<character name="ExactName">\` blocks inside \`<characters>\`. Set \`"character": "ExactName"\` to that exact name, even in a solo chat. In group chats, output an array of per-character objects if editing more than one member.
 </routing>
 
-<edit_actions>
-- overwrite: replace the whole field.
-- prepend / append_text: add text to the start or end of the field.
-- replace: change part of a field. On the line after \`<<<<<<< ANCHOR\`, write "first few words || last few words" of the exact passage to replace, copied from the field. Everything from the first words through the last words is replaced by the text after \`=======\`.
-  Example: to replace "The quick brown fox jumps over the lazy dog.", use the anchor "The quick brown || the lazy dog."
-- append: alternate_greetings only; adds a new greeting. To change an existing greeting, use overwrite, replace, prepend, or append_text with index="N".
-</edit_actions>
+<edit_ops>
+- set_field: replace an entire text field (\`field\`, \`value\`).
+- patch_field: replace specific passages using \`patches: [{"anchor":"first few words || last few words","replace":"new text"}]\`.
+- prepend_field / append_field: add text to the start or end of a text field (\`field\`, \`value\`).
+- add_greeting / replace_greeting / patch_greeting / remove_greeting / reorder_greetings: safe list operations on \`alternate_greetings\` (1-based \`index\`). Never treat alternate_greetings as a plain string.
+- add_tags / remove_tags / set_tags: list operations on \`tags\`.
+- rename_character: rename the card (\`name\`).
+</edit_ops>
 
 <output_format>
 Editable fields: {{char_edit_fields}}.
@@ -222,8 +227,10 @@ Messages currently in your context: {{active_chat_ids}}
 
   const LB_FORMAT_BLOCK = `\`\`\`lorebook-changes
 {"changes":[
-  {"action":"add","worldName":"BookName","name":"EntryName","triggers":["keyword"],"content":"Entry content","constant":false},
+  {"action":"add","worldName":"BookName","name":"EntryName","triggers":["keyword"],"content":"Entry content","constant":false,"order":100,"position":"before_char","probability":100},
   {"action":"add","worldName":"BookName","name":"OutletEntry","content":"Outlet content here","outlet":true,"outlet_name":"my_outlet_name"},
+  {"action":"update","worldName":"BookName","uid":123,"order":80,"depth":4,"position":"at_depth","probability":75,"disable":false},
+  {"action":"bulk_update","worldName":"BookName","uids":[10,11,12],"set":{"order":50,"position":"after_char","disable":false}},
   {"action":"delete","worldName":"BookName","uid":123,"name":"EntryName"},
   {"action":"prepend","worldName":"BookName","uid":123,"content":"Text to add at the start"},
   {"action":"append","worldName":"BookName","uid":123,"content":"Text to add at the end"},
@@ -233,43 +240,44 @@ Messages currently in your context: {{active_chat_ids}}
 \`\`\`
 
 Triggers field:
-- Omit it or set it to null to keep the current triggers (usual for patch, append, and partial edits).
+- Omit it or set it to null to keep the current triggers (usual for patch, append, update, and partial edits).
 - Provide an array to set new triggers.`;
 
   const CHAR_EDIT_FORMAT_BLOCK = `\`\`\`character-changes
-<replace char="ExactName" field="FIELD_NAME">
-<<<<<<< ANCHOR
-first || last
-=======
-replacement text
->>>>>>> REPLACE
-</replace>
-<overwrite char="ExactName" field="FIELD_NAME">Complete replacement content for this field</overwrite>
-<prepend char="ExactName" field="FIELD_NAME">Text to insert at the very beginning of the field</prepend>
-<append_text char="ExactName" field="FIELD_NAME">Text to append at the very end of the field</append_text>
-
-<!-- ALTERNATE GREETINGS -->
-<append char="ExactName" field="alternate_greetings">A new greeting, added as a new entry</append>
-<overwrite char="ExactName" field="alternate_greetings" index="1">Complete rewrite of the existing greeting with id="1"</overwrite>
-<replace char="ExactName" field="alternate_greetings" index="2">
-<<<<<<< ANCHOR
-first || last
-=======
-replacement text
->>>>>>> REPLACE
-</replace>
+{
+  "character": "ExactName",
+  "ops": [
+    {"op": "set_field", "field": "scenario", "value": "Complete replacement text"},
+    {"op": "patch_field", "field": "description", "patches": [{"anchor": "first few words || last few words", "replace": "replacement text"}]},
+    {"op": "prepend_field", "field": "description", "value": "Text to prepend"},
+    {"op": "append_field", "field": "description", "value": "Text to append"},
+    {"op": "add_greeting", "text": "A brand new alternate greeting"},
+    {"op": "replace_greeting", "index": 1, "text": "Rewrite of alternate greeting #1"},
+    {"op": "patch_greeting", "index": 2, "patches": [{"anchor": "first || last", "replace": "replacement"}]},
+    {"op": "remove_greeting", "index": 3},
+    {"op": "reorder_greetings", "order": [2, 1]},
+    {"op": "add_tags", "tags": ["Fantasy", "Slow Burn"]},
+    {"op": "remove_tags", "tags": ["Draft"]},
+    {"op": "rename_character", "name": "New Name"}
+  ]
+}
 \`\`\``;
 
   const CHAR_CREATE_FORMAT_BLOCK = `\`\`\`character-create
 {
   "name_suggestion": "Character Name",
-  "tags": "tag1, tag2",
+  "tags": ["tag1", "tag2"],
   "description": "Full character description",
   "personality": "Personality summary",
   "scenario": "Scenario / setting",
   "first_mes": "Opening message",
+  "alternate_greetings": ["Optional alternate opening 1"],
   "mes_example": "<START>\\n*{{char}} glances up.* \\"Oh. It's you.\\"",
-  "creator_notes": "Optional. Design notes for the Human; never sent to the roleplay model"
+  "system_prompt": "Optional character system prompt override",
+  "post_history_instructions": "Optional post-history instructions",
+  "creator_notes": "Optional. Design notes for the Human; never sent to the roleplay model",
+  "creator": "Optional creator name",
+  "character_version": "1.0"
 }
 \`\`\``;
 
@@ -360,6 +368,8 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       '16zfn93ijyf',
       'q508r5jjrd',
       '20jhlz90wua',
+      '15c8osxhtjx',
+      'ucfl8llafo',
   ];
 
       // ─── Changelog Data ──────────────────────────────────────────────────────────
@@ -808,41 +818,78 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
               },
           },
           {
+              id: 'get_lorebooks',
+              name: 'list_lorebooks',
+              label: 'List Lorebooks',
+              icon: 'fa-book-open',
+              description: 'List active lorebooks with summary counts (entryCount, enabledCount, disabledCount, constantCount, outletCount). Does not dump entry text.',
+              settingKey: 'toolsEnabled_get_lorebooks',
+              schema: {
+                  type: 'object',
+                  properties: {},
+              },
+          },
+          {
+              id: 'list_lorebook_entries',
+              name: 'list_lorebook_entries',
+              label: 'Browse Lorebook Index',
+              icon: 'fa-list-ul',
+              description: 'Return a compact, paginated index of entries in a lorebook (uid, name, keys, enabled, constant, outlet, order, position, depth, probability, short preview). Ideal for 200+ entry lorebooks.',
+              settingKey: 'toolsEnabled_list_lorebook_entries',
+              schema: {
+                  type: 'object',
+                  properties: {
+                      book_name: { type: 'string', description: 'Exact lorebook name (from list_lorebooks)' },
+                      offset: { type: 'number', description: 'Starting index (default 0)' },
+                      limit: { type: 'number', description: 'Entries per page (default 50, max 100)' },
+                      filter: { type: 'string', enum: ['all', 'enabled', 'disabled', 'constant', 'outlet'], description: 'Filter entries (default all)' },
+                      sort: { type: 'string', enum: ['order', 'uid', 'name'], description: 'Sort order (default order)' },
+                      preview_chars: { type: 'number', description: 'Preview length per entry (default 100, max 300)' },
+                  },
+                  required: ['book_name'],
+              },
+          },
+          {
               id: 'search_lorebook',
-              name: 'search_lorebook_entry',
+              name: 'search_lorebook_entries',
               label: 'Search Lorebook Entries',
               icon: 'fa-book',
-              description: 'Search for entries in active lorebooks by name, keyword, or content. Supports fuzzy matching and regex. Can filter by constant or outlet type.',
+              description: 'Paginated search across active lorebooks by name, keys, or content (text or /regex/flags). Supports filtering by status/constant/outlet.',
               settingKey: 'toolsEnabled_search_lorebook',
               schema: {
                   type: 'object',
                   properties: {
-                      queries: { 
-                          type: 'array', 
-                          items: { type: 'string' }, 
-                          description: 'One or more text queries or regexes to search for in entry names, keys, and content (prefix with / for regex, e.g. ["/elf.*/i", "elve"]). Returns matches if ANY query matches.' 
+                      queries: {
+                          type: 'array',
+                          items: { type: 'string' },
+                          description: 'One or more text queries or /regex/flags strings; matches if ANY query matches.',
                       },
-                      book_name: { type: 'string', description: 'Specific lorebook name to search (optional)' },
-                      search_in: { type: 'string', enum: ['all', 'name', 'keys', 'content'], description: 'Where to search (default: all)' },
-                      only_constant: { type: 'boolean', description: 'If true, return only constant (always-active) entries' },
-                      only_outlet: { type: 'boolean', description: 'If true, return only outlet entries (injected via {{outlet::name}} macro)' },
+                      book_name: { type: 'string', description: 'Optional specific lorebook name' },
+                      search_in: { type: 'string', enum: ['all', 'name', 'keys', 'content'], description: 'Fields to search (default all)' },
+                      filter: { type: 'string', enum: ['all', 'enabled', 'disabled', 'constant', 'outlet'], description: 'Status/type filter (default all)' },
+                      only_constant: { type: 'boolean', description: 'Return only constant entries' },
+                      only_outlet: { type: 'boolean', description: 'Return only outlet entries' },
+                      offset: { type: 'number', description: 'Pagination offset (default 0)' },
+                      limit: { type: 'number', description: 'Max results per page (default 25, max 100)' },
+                      snippet_chars: { type: 'number', description: 'Content snippet length (default 160)' },
                   },
                   required: ['queries'],
               },
           },
           {
-              id: 'get_lorebooks',
-              name: 'get_lorebooks',
-              label: 'Get Lorebooks',
-              icon: 'fa-book-open',
-              description: 'Get all active lorebook names. Optionally list entry names and types for each book.',
-              settingKey: 'toolsEnabled_get_lorebooks',
+              id: 'get_lorebook_entries',
+              name: 'get_lorebook_entries',
+              label: 'Read Lorebook Entries',
+              icon: 'fa-file-lines',
+              description: 'Fetch full content and all SillyTavern settings (order, depth, position, probability, sticky, cooldown, delay, triggers) for up to 20 entries by UID.',
+              settingKey: 'toolsEnabled_get_lorebook_entries',
               schema: {
                   type: 'object',
                   properties: {
-                      include_entries: { type: 'boolean', description: 'If true, include entry names/types for each lorebook' },
-                      book_name: { type: 'string', description: 'When include_entries is true, limit to this specific lorebook (optional)' },
+                      book_name: { type: 'string', description: 'Exact lorebook name' },
+                      uids: { type: 'array', items: { type: 'number' }, description: 'Array of entry UIDs to fetch (max 20)' },
                   },
+                  required: ['book_name', 'uids'],
               },
           },
           {
@@ -863,15 +910,16 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           },
           {
               id: 'get_char_info',
-              name: 'get_char_info',
-              label: 'Get Character Info',
+              name: 'get_card_fields',
+              label: 'Read Character Card Fields',
               icon: 'fa-user-pen',
-              description: 'Retrieve detailed information about the current character card fields.',
+              description: 'Read specific fields of the active character card (or a named group member): description, personality, scenario, first_mes, mes_example, tags, authors_note, system_prompt, post_history_instructions, alternate_greetings, creator_notes, creator, character_version, depth_prompt.',
               settingKey: 'toolsEnabled_get_char_info',
               schema: {
                   type: 'object',
                   properties: {
-                      fields: { type: 'array', items: { type: 'string' }, description: 'Which fields to retrieve: description, personality, scenario, first_mes, mes_example, tags, authors_note, alternate_greetings' },
+                      character: { type: 'string', description: 'Optional character name (for group chats; defaults to current character)' },
+                      fields: { type: 'array', items: { type: 'string' }, description: 'Card fields to retrieve' },
                   },
                   required: ['fields'],
               },
@@ -898,6 +946,29 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
                       count: { type: 'number', description: 'Number of recent messages to retrieve (default 10, max 50)' },
                       from_end: { type: 'boolean', description: 'If true, count from end of chat (default true)' },
                       role: { type: 'string', enum: ['all', 'user', 'assistant'], description: 'Filter by role (default all)' },
+                  },
+              },
+          },
+          {
+              id: 'list_personas',
+              name: 'list_personas',
+              label: 'List Personas',
+              icon: 'fa-id-card',
+              description: 'List all configured user personas with names, avatar IDs, position/depth/role, active status, and chat lock status.',
+              settingKey: 'toolsEnabled_list_personas',
+              schema: { type: 'object', properties: {} },
+          },
+          {
+              id: 'get_persona',
+              name: 'get_persona',
+              label: 'Read Persona',
+              icon: 'fa-user-tag',
+              description: 'Read the full description, injection position/depth/role, linked lorebook, and locks for a persona (by name or avatarId; omit for active persona).',
+              settingKey: 'toolsEnabled_get_persona',
+              schema: {
+                  type: 'object',
+                  properties: {
+                      persona: { type: 'string', description: 'Persona display name or avatarId (optional; defaults to active persona)' },
                   },
               },
           },
@@ -1579,10 +1650,8 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           customUrl: 'http://localhost:5000/v1',
           customKey: '',
           customModel: '',
-          maxTokens: 8048,
+          maxTokens: 8200,
           includeSystemPrompt: false,
-          includeAuthorsNote: true,
-          includeCharacterCard: true,
           includeUserPersonality: true,
           includeAlternateSwipes: false,
           includeActivePreset: false,
@@ -1595,7 +1664,6 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           savedThemes: {},
           activeThemeProfile: '',
           sessions: {},
-          lorebookEnabled: true,
           lorebookAutoKeyword: true,
           lorebookSelectedBooks: [],
           lorebookEntryOverrides: {},
@@ -1605,6 +1673,8 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           lorebookCopilotScanDepth: 6,
           floatingIconPersistent: false,
           reasoningTrimStrings: '',
+          reasoningEffort: 'follow_st',
+          reasoningBudgetTokens: 0,
           ghostModeOpacity: 15,
           ghostModeHotkey: 'Alt+Shift+G',
           ghostModeHotkeyEnabled: true,
@@ -1629,39 +1699,40 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           charEditAIEnabled: true,
           charEditPrompt: '',
           cardGuideEnabled: true,
+          cardGuideMode: 'on_demand',
           cardGuidePrompt: '',
           charEditFields: _defaultCharEditFields(),
           completionSound: 'none',
           completionSoundVolume: 80,
           completionSoundOnlyWhenUnfocused: false,
           wobbleWindow: false,
-          altGreetingIndices: [],
+          altGreetingIndices: {},
           chatEditAIEnabled: true,
           chatEditPrompt: '',
+          personaEditAIEnabled: true,
           lorebookExcludedBooks: [],
           windowBgUrl: '',
           windowBgDim: 50,
-          windowBgType: 'none',
           pickerPreviewLines: 1,
           pickerPreviewLastLines: 0,
           imageAnalysisMode: 'direct',
-          attachedFiles: [],
           memoryEnabled: true,
           memoryInject: true,
-          memoryScope: 'global',
-          memoryTag: 'memory-update',
           memoryNotify: true,
           memories: {},
           toolsEnabled: true,
-          toolsThinking: false,
           toolsMaxRounds: 5,
           toolsEnabled_search_chat: true,
           toolsEnabled_search_lorebook: true,
           toolsEnabled_get_lorebooks: true,
+          toolsEnabled_list_lorebook_entries: true,
+          toolsEnabled_get_lorebook_entries: true,
           toolsEnabled_ask_user: true,
           toolsEnabled_get_char_info: true,
           toolsEnabled_get_chat_stats: true,
           toolsEnabled_get_recent_messages: true,
+          toolsEnabled_list_personas: true,
+          toolsEnabled_get_persona: true,
           includeSummaryception: true,
           useAspectEvolutia: true,
           autoExpandMacros: false,
@@ -1670,9 +1741,11 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       for (const [k, v] of Object.entries(defaults)) {
           if (s[k] === undefined) s[k] = v;
       }
+      if (Array.isArray(s.altGreetingIndices)) s.altGreetingIndices = {};
       _fillCharEditFields(s);
       _migrateCardReviewQuickPrompt(s);
       _migrateDefaultPrompts(s);
+      _migrateNumericBindingKeys(s);
       return s;
   }
 
@@ -1740,29 +1813,127 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
   }
 
   // ─── ST Context Helpers ─────────────────────────────────────────────────────
+
+  // Remaps legacy numeric character indices ("0", "1", ...) in memories, profile bindings,
+  // stats, and starred messages to stable character avatar filenames once characters load.
+  function _migrateNumericBindingKeys(s) {
+      if (!s || s.bindingKeysMigratedV2) return;
+      const ctx = SillyTavern.getContext();
+      const chars = ctx?.characters;
+      if (!Array.isArray(chars) || !chars.length) return;
+      s.bindingKeysMigratedV2 = true;
+      const mapId = (id) => {
+          if (typeof id !== 'string' || !/^\d+$/.test(id)) return null;
+          const ch = chars[Number(id)];
+          return ch?.avatar ? String(ch.avatar) : null;
+      };
+      let changed = false;
+
+      if (s.memories && typeof s.memories === 'object') {
+          for (const mem of Object.values(s.memories)) {
+              if (!mem || typeof mem !== 'object') continue;
+              const mapped = mapId(mem.charId);
+              if (mapped) { mem.charId = mapped; changed = true; }
+          }
+      }
+
+      if (s.profileBindings && typeof s.profileBindings === 'object') {
+          const nextBindings = {};
+          for (const [k, v] of Object.entries(s.profileBindings)) {
+              const mChar = k.match(/^char_(\d+)$/);
+              const mChat = k.match(/^chat_(\d+)_([\s\S]+)$/);
+              if (mChar) {
+                  const mapped = mapId(mChar[1]);
+                  nextBindings[mapped ? `char_${mapped}` : k] = v;
+                  if (mapped) changed = true;
+              } else if (mChat) {
+                  const mapped = mapId(mChat[1]);
+                  nextBindings[mapped ? `chat_${mapped}_${mChat[2]}` : k] = v;
+                  if (mapped) changed = true;
+              } else {
+                  nextBindings[k] = v;
+              }
+          }
+          if (changed) s.profileBindings = nextBindings;
+      }
+
+      if (s.stats && typeof s.stats === 'object') {
+          if (s.stats.c && typeof s.stats.c === 'object') {
+              for (const key of Object.keys(s.stats.c)) {
+                  const mapped = mapId(key);
+                  if (mapped && !s.stats.c[mapped]) {
+                      s.stats.c[mapped] = s.stats.c[key];
+                      delete s.stats.c[key];
+                      changed = true;
+                  }
+              }
+          }
+          if (s.stats.ch && typeof s.stats.ch === 'object') {
+              for (const key of Object.keys(s.stats.ch)) {
+                  const sep = key.indexOf('\x1f');
+                  if (sep > 0) {
+                      const mapped = mapId(key.slice(0, sep));
+                      if (mapped) {
+                          const nextKey = `${mapped}${key.slice(sep)}`;
+                          if (!s.stats.ch[nextKey]) s.stats.ch[nextKey] = s.stats.ch[key];
+                          delete s.stats.ch[key];
+                          changed = true;
+                      }
+                  }
+              }
+          }
+      }
+
+      if (s.starredMessages && typeof s.starredMessages === 'object') {
+          for (const key of Object.keys(s.starredMessages)) {
+              const sp = key.indexOf(' ');
+              if (sp > 0) {
+                  const mapped = mapId(key.slice(0, sp));
+                  if (mapped) {
+                      const nextKey = `${mapped}${key.slice(sp)}`;
+                      if (!s.starredMessages[nextKey]) s.starredMessages[nextKey] = s.starredMessages[key];
+                      delete s.starredMessages[key];
+                      changed = true;
+                  }
+              }
+          }
+      }
+
+      if (changed) {
+          _dbgAdd('BINDING_KEYS_MIGRATED_V2', {});
+          ctx.saveSettingsDebounced?.();
+      }
+  }
+
   function getBindingKey() {
       const ctx = SillyTavern.getContext();
       let charId = 'global';
-      if (ctx.characterId !== undefined && ctx.characterId !== null) {
-          charId = String(ctx.characterId);
-      } else if (typeof window.this_chid !== 'undefined' && window.this_chid !== null) {
-          charId = String(window.this_chid);
+      if (ctx.groupId) {
+          charId = `group:${ctx.groupId}`;
+      } else {
+          const chIdx = (ctx.characterId !== undefined && ctx.characterId !== null)
+              ? ctx.characterId
+              : (typeof window.this_chid !== 'undefined' && window.this_chid !== null ? window.this_chid : null);
+          const chars = ctx.characters || (typeof window !== 'undefined' ? window.characters : null);
+          const ch = chIdx !== null ? chars?.[chIdx] : null;
+          if (ch?.avatar) {
+              charId = String(ch.avatar);
+          } else if (chIdx !== null) {
+              charId = String(chIdx);
+          }
       }
 
-      let chatId = 'default';
+      let chatId = _currentChatId(ctx) || 'default';
       try {
-          if (typeof window.chat_file_name === 'string' && window.chat_file_name) {
-              chatId = String(window.chat_file_name);
-          } else if (typeof ctx.getCurrentChatId === 'function') {
-              const r = ctx.getCurrentChatId(); if (r) chatId = String(r);
-          }
-          
           if (chatId === 'default' || !chatId) {
-              if (ctx.chatId) chatId = String(ctx.chatId);
-              else if (typeof window.chat_id !== 'undefined' && window.chat_id !== null) chatId = String(window.chat_id);
+              if (typeof window.chat_file_name === 'string' && window.chat_file_name) {
+                  chatId = String(window.chat_file_name);
+              } else if (typeof window.chat_id !== 'undefined' && window.chat_id !== null) {
+                  chatId = String(window.chat_id);
+              }
           }
       } catch (_) {}
-      
+
       return { charId, chatId };
   }
 
@@ -1806,7 +1977,9 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
   let _inMemoryBucket = { activeSessionId: null, sessions: [] };
   let _currentSessionFileId = null;
+  let _bucketChatMeta = null;
   const _saveQueue = new Map();
+  const _pendingMetaSaves = new Set();
 
   async function saveSessionFile(file_id, payload, useKeepalive = false) {
       const ctx = SillyTavern.getContext();
@@ -1823,6 +1996,23 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       } catch (e) {
           _dbgAdd('STORAGE_WRITE_FAILED', { file_id, error: e.message });
           console.error(`[${EXT_DISPLAY}] saveSessionFile error:`, e);
+          return false;
+      }
+  }
+
+  async function deleteSessionFile(file_id) {
+      if (!file_id) return false;
+      const ctx = SillyTavern.getContext();
+      try {
+          const cleanName = String(file_id).replace(/^\/?user\/files\//, '');
+          const res = await fetch('/api/files/delete', {
+              method: 'POST',
+              headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
+              body: JSON.stringify({ path: `user/files/${cleanName}` }),
+          });
+          return res.ok || res.status === 404;
+      } catch (e) {
+          _dbgAdd('STORAGE_DELETE_FAILED', { file_id, error: e.message });
           return false;
       }
   }
@@ -1893,6 +2083,18 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       return !!id && id === _bucketChatId;
   }
 
+  function _isBucketMeaningful(bucket) {
+      if (!bucket || !Array.isArray(bucket.sessions) || !bucket.sessions.length) return false;
+      return bucket.sessions.some(s =>
+          s._explicit
+          || (Array.isArray(s.messages) && s.messages.length > 0)
+          || (s.overrides && Object.keys(s.overrides).length > 0)
+          || !!s.preset
+          || (Array.isArray(s.pickedChatIndices) && s.pickedChatIndices.length > 0)
+          || s.isTemporary
+      );
+  }
+
   async function _flushPendingSaves() {
       const writes = [];
       for (const [fileId, item] of _saveQueue.entries()) {
@@ -1900,14 +2102,24 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           _saveQueue.delete(fileId);
           writes.push(saveSessionFile(fileId, item.payload));
       }
+      if (_pendingMetaSaves.size) {
+          writes.push(...Array.from(_pendingMetaSaves));
+      }
       await Promise.all(writes);
   }
 
   function _persistChatMetadata(ctx) {
-      // Not awaited: this runs inside ST's CHAT_CHANGED emit, and saveMetadata writes the
-      // current chat immediately (unlike saveMetadataDebounced, which can be dropped by a
-      // quick chat switch).
-      if (typeof ctx.saveMetadata === 'function') ctx.saveMetadata();
+      if (typeof ctx.saveMetadata !== 'function') return Promise.resolve();
+      try {
+          const p = Promise.resolve(ctx.saveMetadata()).catch(e => {
+              _dbgAdd('METADATA_SAVE_FAILED', { error: e?.message || String(e) });
+          });
+          _pendingMetaSaves.add(p);
+          p.finally(() => _pendingMetaSaves.delete(p));
+          return p;
+      } catch (_) {
+          return Promise.resolve();
+      }
   }
 
   async function initChatBucket({ forceReset = false } = {}) {
@@ -1926,6 +2138,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           if (gen !== _initGeneration) return;
           _currentSessionFileId = null;
           _bucketChatId = null;
+          _bucketChatMeta = null;
           _inMemoryBucket = { activeSessionId: null, sessions: [] };
           _dbgAdd('STORAGE_NO_CHAT', { charId });
           return;
@@ -1933,14 +2146,18 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
       if (forceReset) {
           const prevMeta = chatMeta.st_copilot || null;
-          const freshId = _newSessionFileId();
-          chatMeta.st_copilot = { format: 'v4', file_id: freshId, chat_id: chatId };
-          _persistChatMetadata(ctx);
-          _currentSessionFileId = freshId;
+          if (prevMeta?.file_id) {
+              const queued = _saveQueue.get(prevMeta.file_id);
+              if (queued) { clearTimeout(queued.timer); _saveQueue.delete(prevMeta.file_id); }
+              await deleteSessionFile(prevMeta.file_id);
+          }
+          delete chatMeta.st_copilot;
+          await _persistChatMetadata(ctx);
+          _currentSessionFileId = null;
           _bucketChatId = chatId;
+          _bucketChatMeta = chatMeta;
           _inMemoryBucket = { activeSessionId: null, sessions: [] };
-          await commitBucketChanges(true);
-          _dbgAdd('SESSION_FORCE_RESET', { charId, chatId, prevFileId: prevMeta?.file_id || null, newFileId: freshId });
+          _dbgAdd('SESSION_FORCE_RESET', { charId, chatId, prevFileId: prevMeta?.file_id || null, newFileId: null });
           return;
       }
 
@@ -1948,7 +2165,10 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
       // CHAT_CHANGED is also emitted for the same chat (e.g. after chat edits). The in-memory
       // bucket is newer than the file, so reloading it would drop unsaved changes.
-      if (chatId === _bucketChatId && meta?.format === 'v4' && meta.file_id === _currentSessionFileId) {
+      if (chatId === _bucketChatId && chatMeta === _bucketChatMeta && (
+          (meta?.format === 'v4' && meta.file_id === _currentSessionFileId)
+          || (!meta && _currentSessionFileId === null)
+      )) {
           _dbgAdd('STORAGE_SAME_CHAT_SKIP', { chatId });
           return;
       }
@@ -1959,7 +2179,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
       let targetFileId = null;
       let payload = null;
-      let needsInitialWrite = false;
+      let migratedFromLegacyFile = null;
 
       if (meta && meta.file_id && meta.format === 'v4') {
           if (meta.chat_id === chatId) {
@@ -1967,30 +2187,33 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
               payload = await loadSessionFile(targetFileId);
               if (superseded()) return;
           } else {
-              // The chat was branched or renamed and carried our metadata along: copy the
-              // sessions into a new file so the two chats don't share one.
+              // The chat was branched or renamed and carried our metadata along: copy non-empty
+              // sessions into a new file so the two chats don't share one. If empty, stay lazy.
               _dbgAdd('STORAGE_CHAT_BRANCH_DETECTED', { oldChatId: meta.chat_id, newChatId: chatId });
               payload = await loadSessionFile(meta.file_id);
               if (superseded()) return;
-              targetFileId = _newSessionFileId();
-              if (payload && payload !== false) {
+              if (payload && payload !== false && _isBucketMeaningful(payload.bucket)) {
+                  targetFileId = _newSessionFileId();
                   await saveSessionFile(targetFileId, payload);
                   if (superseded()) return;
+                  chatMeta.st_copilot = { format: 'v4', file_id: targetFileId, chat_id: chatId };
+                  await _persistChatMetadata(ctx);
+                  if (superseded()) return;
+              } else {
+                  // Branched from an empty Copilot bucket: unlink lazily instead of creating junk.
+                  delete chatMeta.st_copilot;
+                  await _persistChatMetadata(ctx);
+                  if (superseded()) return;
+                  payload = null;
+                  targetFileId = null;
               }
-              chatMeta.st_copilot = { format: 'v4', file_id: targetFileId, chat_id: chatId };
-              _persistChatMetadata(ctx);
           }
       } else {
-          targetFileId = _newSessionFileId();
-          _dbgAdd('STORAGE_MIGRATION_V4_INIT', { targetFileId });
-
-          const safeChatId = chatId.replace(/[^a-zA-Z0-9_-]/g, '_');
-          payload = await loadSessionFile(`copilot_sess_${safeChatId}.json`);
-          if (superseded()) return;
-
-          if (!payload && meta && meta.file_id && meta.format !== 'v4') {
+          // Check legacy storage only when migrating; do NOT allocate a new file if nothing exists.
+          if (meta && meta.file_id && meta.format !== 'v4') {
               payload = await loadSessionFile(meta.file_id);
               if (superseded()) return;
+              if (payload && payload !== false) migratedFromLegacyFile = meta.file_id;
           }
 
           if (!payload) {
@@ -2006,20 +2229,35 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
               }
           }
 
-          chatMeta.st_copilot = { format: 'v4', file_id: targetFileId, chat_id: chatId };
-          _persistChatMetadata(ctx);
-          needsInitialWrite = true;
+          if (payload && payload !== false && _isBucketMeaningful(payload.bucket)) {
+              targetFileId = _newSessionFileId();
+              _dbgAdd('STORAGE_MIGRATION_V4_INIT', { targetFileId, migratedFromLegacyFile });
+              _currentSessionFileId = targetFileId;
+              _bucketChatId = chatId;
+              _bucketChatMeta = chatMeta;
+              _inMemoryBucket = payload.bucket;
+              if (!Array.isArray(_inMemoryBucket.sessions)) _inMemoryBucket.sessions = [];
+              chatMeta.st_copilot = { format: 'v4', file_id: targetFileId, chat_id: chatId };
+              const ok = await commitBucketChanges(true);
+              await _persistChatMetadata(ctx);
+              if (ok && migratedFromLegacyFile) {
+                  await deleteSessionFile(migratedFromLegacyFile);
+              }
+              return;
+          }
       }
 
       if (payload === false) {
           _dbgAdd('STORAGE_LOAD_CORRUPTED_RECOVERY', { brokenFileId: targetFileId, charId, chatId });
           const recoveryFileId = _newSessionFileId();
           chatMeta.st_copilot = { format: 'v4', file_id: recoveryFileId, chat_id: chatId, recoveredFrom: targetFileId };
-          _persistChatMetadata(ctx);
+          await _persistChatMetadata(ctx);
+          if (superseded()) return;
 
           _inMemoryBucket = { activeSessionId: null, sessions: [] };
           _currentSessionFileId = recoveryFileId;
           _bucketChatId = chatId;
+          _bucketChatMeta = chatMeta;
           await commitBucketChanges(true);
 
           toastr.error('Copilot session file was corrupted and could not be recovered. Started a fresh session storage for this chat; the broken file was kept on disk for manual recovery.', EXT_DISPLAY, { timeOut: 15000 });
@@ -2028,23 +2266,28 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
       _currentSessionFileId = targetFileId;
       _bucketChatId = chatId;
+      _bucketChatMeta = chatMeta;
       if (payload && payload.bucket) {
           _inMemoryBucket = payload.bucket;
           if (!Array.isArray(_inMemoryBucket.sessions)) _inMemoryBucket.sessions = [];
           _dbgAdd('STORAGE_BUCKET_LOADED', { charId, chatId, fileId: targetFileId, sessionCount: _inMemoryBucket.sessions.length });
       } else {
           _inMemoryBucket = { activeSessionId: null, sessions: [] };
-          _dbgAdd('STORAGE_BUCKET_EMPTY_INIT', { charId, chatId, fileId: targetFileId, hadPayload: !!payload });
-      }
-
-      if (!payload || needsInitialWrite) {
-          await commitBucketChanges(true);
+          _dbgAdd('STORAGE_BUCKET_LAZY_EMPTY', { charId, chatId, fileId: targetFileId });
       }
   }
 
   async function commitBucketChanges(force = false) {
-      const fileName = _currentSessionFileId;
-      if (!fileName) return;
+      let fileName = _currentSessionFileId;
+      if (!fileName) {
+          // Lazy allocation: never create a server file or touch chatMetadata until the bucket
+          // actually has meaningful user content (messages, explicit session, overrides, preset).
+          if (!_bucketChatId || !_bucketChatMeta || !_isBucketMeaningful(_inMemoryBucket)) return false;
+          fileName = _newSessionFileId();
+          _currentSessionFileId = fileName;
+          _bucketChatMeta.st_copilot = { format: 'v4', file_id: fileName, chat_id: _bucketChatId };
+          _persistChatMetadata(SillyTavern.getContext());
+      }
 
       const snapshot = JSON.parse(JSON.stringify(_inMemoryBucket));
       
@@ -2062,6 +2305,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           
           const success = await saveSessionFile(fileName, payloadToSave);
           if (!success) _dbgAdd('STORAGE_WRITE_FAILED', { fileName });
+          return success;
       } else {
           const existing = _saveQueue.get(fileName);
           if (existing) clearTimeout(existing.timer);
@@ -2072,6 +2316,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           }, 1000);
 
           _saveQueue.set(fileName, { timer, payload: payloadToSave });
+          return true;
       }
   }
 
@@ -2091,6 +2336,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       const bucket = getChatBucket();
       const id = genId('sess');
       const sess = { id, name: name || `Session ${bucket.sessions.length + 1}`, created: Date.now(), messages: [], isTemporary };
+      if (recordStats) sess._explicit = true;
       
       if (recordStats) {
           const prev = bucket.sessions.find(s => s.id === bucket.activeSessionId);
@@ -2104,9 +2350,9 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       
       if (recordStats) {
           Promise.resolve().then(function () { return featureStats; }).then(m => m.recordStat(m.SM.sess));
+          saveSessionsToMetadata();
       }
-      saveSessionsToMetadata();
-      _dbgAdd('SESSION_CREATED', { id: sess.id, name: sess.name, isTemporary });
+      _dbgAdd('SESSION_CREATED', { id: sess.id, name: sess.name, isTemporary, explicit: !!recordStats });
       return sess;
   }
 
@@ -2134,13 +2380,27 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
   function deleteCurrentSession() {
       const bucket = getChatBucket();
-      if (!bucket.sessions.length) return createSession();
+      if (!bucket.sessions.length) return getActiveSession(false);
       const deletedId = bucket.activeSessionId;
       bucket.sessions = bucket.sessions.filter(s => s.id !== bucket.activeSessionId);
       bucket.activeSessionId = bucket.sessions.length ? bucket.sessions[bucket.sessions.length - 1].id : null;
-      saveSessionsToMetadata();
       _dbgAdd('SESSION_DELETED', { id: deletedId });
-      return getActiveSession(true);
+
+      if (!bucket.sessions.length && _currentSessionFileId) {
+          const oldFileId = _currentSessionFileId;
+          const queued = _saveQueue.get(oldFileId);
+          if (queued) { clearTimeout(queued.timer); _saveQueue.delete(oldFileId); }
+          _currentSessionFileId = null;
+          if (_bucketChatMeta?.st_copilot) {
+              delete _bucketChatMeta.st_copilot;
+              _persistChatMetadata(SillyTavern.getContext());
+          }
+          deleteSessionFile(oldFileId);
+          return null;
+      }
+
+      saveSessionsToMetadata();
+      return getActiveSession(false);
   }
 
   function getCurrentSession() {
@@ -2372,12 +2632,14 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
   var session = /*#__PURE__*/Object.freeze({
     __proto__: null,
+    _migrateNumericBindingKeys: _migrateNumericBindingKeys,
     addMessage: addMessage,
     clearAllSessionOverrides: clearAllSessionOverrides,
     commitBucketChanges: commitBucketChanges,
     createSession: createSession,
     deleteCurrentSession: deleteCurrentSession,
     deleteMsg: deleteMsg,
+    deleteSessionFile: deleteSessionFile,
     expandMacros: expandMacros,
     exportCurrentSession: exportCurrentSession,
     genId: genId,
@@ -2409,9 +2671,353 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
     updateMessage: updateMessage
   });
 
+  // Single SillyTavern & SillyBunny API gateway.
+  // Centralizes context reads, persona ID resolution, file I/O, world-info calls,
+  // and character refreshes so feature modules stay decoupled from DOM & host internals.
+
+  let _stWorldInfo = null;
+  let _stUtils = null;
+  let _stPersonas = null;
+
+  async function initHostModules() {
+      if (!_stWorldInfo) {
+          try { _stWorldInfo = await import('/scripts/world-info.js'); } catch (_) {}
+      }
+      if (!_stUtils) {
+          try { _stUtils = await import('/scripts/utils.js'); } catch (_) {}
+      }
+      if (!_stPersonas) {
+          try { _stPersonas = await import('/scripts/personas.js'); } catch (_) {}
+      }
+  }
+
+  function getHostWorldInfoModule() { return _stWorldInfo; }
+  function getHostUtilsModule() { return _stUtils; }
+  function getHostPersonasModule() { return _stPersonas; }
+
+  function getSTContext() {
+      return typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : {};
+  }
+
+  function getRequestHeaders() {
+      const ctx = getSTContext();
+      return typeof ctx.getRequestHeaders === 'function' ? ctx.getRequestHeaders() : {};
+  }
+
+  function getCurrentChatId() {
+      const ctx = getSTContext();
+      if (typeof ctx.getCurrentChatId === 'function') {
+          try { return ctx.getCurrentChatId() || null; } catch (_) {}
+      }
+      return ctx.chatId || null;
+  }
+
+  /**
+   * Resolve the currently active persona avatar ID across SillyTavern & SillyBunny.
+   * Replaces 5 duplicate lookups previously scattered across the codebase.
+   */
+  function getActivePersonaId() {
+      const ctx = getSTContext();
+      let avatar = (typeof window !== 'undefined' && window.user_avatar)
+          || ctx.user_avatar
+          || ctx.userAvatar
+          || ctx.personaId
+          || ctx.activePersonaId
+          || ctx.active_persona_id
+          || ctx.powerUserSettings?.default_persona
+          || null;
+
+      if (!avatar && typeof document !== 'undefined') {
+          const selected = document.querySelector(
+              '#user_avatar_block .avatar-container.selected, #persona_container .avatar-container.selected, .persona_selected'
+          );
+          if (selected) {
+              avatar = selected.getAttribute('data-avatar-id') || selected.dataset?.avatarId || null;
+          }
+      }
+
+      if (typeof avatar === 'object' && avatar !== null) {
+          avatar = avatar.avatarId || avatar.avatar_id || avatar.user_avatar || avatar.userAvatar || avatar.id || null;
+      }
+
+      if (!avatar && ctx.powerUserSettings?.personas && ctx.name1) {
+          const match = Object.entries(ctx.powerUserSettings.personas).find(([, name]) => name === ctx.name1);
+          if (match) avatar = match[0];
+      }
+
+      return avatar ? String(avatar) : '';
+  }
+
+  function getPowerUserSettings() {
+      const ctx = getSTContext();
+      return ctx.powerUserSettings || (typeof window !== 'undefined' ? window.power_user : null) || {};
+  }
+
+  function getActiveCharacter() {
+      const ctx = getSTContext();
+      if (ctx.characterId === undefined || ctx.characterId === null) return null;
+      return ctx.characters?.[ctx.characterId] || null;
+  }
+
+  function getAllCharacters() {
+      const ctx = getSTContext();
+      return Array.isArray(ctx.characters) ? ctx.characters : [];
+  }
+
+  async function refreshCharacter(avatar) {
+      const ctx = getSTContext();
+      if (avatar && typeof ctx.getOneCharacter === 'function') {
+          try { await ctx.getOneCharacter(avatar); return true; } catch (_) {}
+      }
+      if (typeof ctx.getCharacters === 'function') {
+          try { await ctx.getCharacters(); return true; } catch (_) {}
+      }
+      return false;
+  }
+
+  function getWorldNames() {
+      const ctx = getSTContext();
+      if (Array.isArray(ctx.world_names)) return [...ctx.world_names];
+      if (Array.isArray(_stWorldInfo?.world_names)) return [..._stWorldInfo.world_names];
+      if (typeof window !== 'undefined' && Array.isArray(window.world_names)) return [...window.world_names];
+      return [];
+  }
+
+  async function loadWorldInfoBook(name) {
+      const ctx = getSTContext();
+      if (typeof ctx.loadWorldInfo === 'function') {
+          return await ctx.loadWorldInfo(name);
+      }
+      if (typeof _stWorldInfo?.loadWorldInfo === 'function') {
+          return await _stWorldInfo.loadWorldInfo(name);
+      }
+      const res = await fetch('/api/worldinfo/get', {
+          method: 'POST',
+          headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.json();
+  }
+
+  async function saveWorldInfoBook$1(name, data, immediately = true) {
+      const ctx = getSTContext();
+      const clean = { ...data };
+      delete clean._ts;
+      delete clean._embedded;
+      if (typeof ctx.saveWorldInfo === 'function') {
+          await ctx.saveWorldInfo(name, clean, immediately);
+          return true;
+      }
+      if (typeof _stWorldInfo?.saveWorldInfo === 'function') {
+          await _stWorldInfo.saveWorldInfo(name, clean, immediately);
+          return true;
+      }
+      const res = await fetch('/api/worldinfo/edit', {
+          method: 'POST',
+          headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, data: clean }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text().catch(() => '')}`);
+      return true;
+  }
+
+  function createWorldInfoEntry(name, data) {
+      const ctx = getSTContext();
+      if (typeof ctx.createWorldInfoEntry === 'function') {
+          try { return ctx.createWorldInfoEntry(name, data); } catch (_) {}
+      }
+      if (typeof _stWorldInfo?.createWorldInfoEntry === 'function') {
+          try { return _stWorldInfo.createWorldInfoEntry(name, data); } catch (_) {}
+      }
+      return null;
+  }
+
+  function reloadWorldInfoEditor(name) {
+      const ctx = getSTContext();
+      try {
+          if (typeof ctx.reloadEditor === 'function') ctx.reloadEditor(name);
+          else if (typeof _stWorldInfo?.reloadEditor === 'function') _stWorldInfo.reloadEditor(name);
+      } catch (_) {}
+  }
+
+  async function uploadUserFile(fileName, content, { isBase64 = false, keepalive = false } = {}) {
+      const data = isBase64
+          ? content
+          : btoa(unescape(encodeURIComponent(typeof content === 'string' ? content : JSON.stringify(content))));
+      const res = await fetch('/api/files/upload', {
+          method: 'POST',
+          headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: fileName, data }),
+          keepalive,
+      });
+      return res.ok;
+  }
+
+  async function deleteUserFile(fileName) {
+      if (!fileName) return false;
+      const cleanName = String(fileName).replace(/^\/?user\/files\//, '');
+      const res = await fetch('/api/files/delete', {
+          method: 'POST',
+          headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: `user/files/${cleanName}` }),
+      });
+      return res.ok || res.status === 404;
+  }
+
+  async function readUserFile(fileName) {
+      const cleanName = String(fileName).replace(/^\/?user\/files\//, '');
+      const res = await fetch(`/user/files/${cleanName}`);
+      if (res.status === 404) return null;
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.text();
+  }
+
+  var stBridge = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    createWorldInfoEntry: createWorldInfoEntry,
+    deleteUserFile: deleteUserFile,
+    getActiveCharacter: getActiveCharacter,
+    getActivePersonaId: getActivePersonaId,
+    getAllCharacters: getAllCharacters,
+    getCurrentChatId: getCurrentChatId,
+    getHostPersonasModule: getHostPersonasModule,
+    getHostUtilsModule: getHostUtilsModule,
+    getHostWorldInfoModule: getHostWorldInfoModule,
+    getPowerUserSettings: getPowerUserSettings,
+    getRequestHeaders: getRequestHeaders,
+    getSTContext: getSTContext,
+    getWorldNames: getWorldNames,
+    initHostModules: initHostModules,
+    loadWorldInfoBook: loadWorldInfoBook,
+    readUserFile: readUserFile,
+    refreshCharacter: refreshCharacter,
+    reloadWorldInfoEditor: reloadWorldInfoEditor,
+    saveWorldInfoBook: saveWorldInfoBook$1,
+    uploadUserFile: uploadUserFile
+  });
+
+  // Pre-write backup ring buffer with lazy server persistence for 1-click Undo.
+  // Stores the last MAX_PER_RESOURCE snapshots per resource key:
+  //   - "card:<avatar>"
+  //   - "lorebook:<bookName>"
+  //   - "persona:<avatarId>"
+  // Never writes to disk until createBackup() is actually called.
+
+
+  const BACKUP_FILE_NAME = 'copilot_backups.json';
+  const MAX_PER_RESOURCE = 10;
+
+  let _store = {}; // { [resourceKey]: Array<{ id, ts, label, snapshot }> }
+  let _persistTimer = null;
+
+  function _clone(val) {
+      return JSON.parse(JSON.stringify(val));
+  }
+
+  function _schedulePersist() {
+      if (_persistTimer) clearTimeout(_persistTimer);
+      _persistTimer = setTimeout(async () => {
+          _persistTimer = null;
+          try {
+              await uploadUserFile(BACKUP_FILE_NAME, { _version: 1, updatedAt: Date.now(), resources: _store });
+          } catch (_) {}
+      }, 600);
+  }
+
+  /**
+   * Capture a pre-write snapshot and return its backupId.
+   * @param {string} resourceKey e.g. `card:Alice.png`, `lorebook:MyWorld`, `persona:user.png`
+   * @param {string} label Human-readable description of the edit about to happen
+   * @param {any} snapshot JSON-serializable state to restore on Undo
+   * @returns {string} backupId
+   */
+  function createBackup(resourceKey, label, snapshot) {
+      if (!resourceKey) return '';
+      const id = `bk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      if (!Array.isArray(_store[resourceKey])) _store[resourceKey] = [];
+      _store[resourceKey].unshift({
+          id,
+          ts: Date.now(),
+          label: String(label || 'Pre-edit snapshot'),
+          snapshot: _clone(snapshot),
+      });
+      if (_store[resourceKey].length > MAX_PER_RESOURCE) {
+          _store[resourceKey].length = MAX_PER_RESOURCE;
+      }
+      _schedulePersist();
+      return id;
+  }
+
+  function getBackup(resourceKey, backupId) {
+      const list = _store[resourceKey];
+      if (!Array.isArray(list)) return null;
+      const found = backupId ? list.find(b => b.id === backupId) : list[0];
+      return found ? _clone(found) : null;
+  }
+
+  function listBackups(resourceKey) {
+      const list = _store[resourceKey];
+      if (!Array.isArray(list)) return [];
+      return list.map(b => ({ id: b.id, ts: b.ts, label: b.label }));
+  }
+
   const wiCache = {};
   const wiPromises = {}; 
   let lastActiveEntries = [];
+  function clearLastActiveEntries() {
+      lastActiveEntries = [];
+  }
+
+  const _bookLocks = new Map();
+  async function withBookLock(bookName, fn) {
+      const key = String(bookName || '__default__');
+      const prev = _bookLocks.get(key) || Promise.resolve();
+      let release;
+      const next = new Promise(resolve => { release = resolve; });
+      const tail = prev.then(() => next);
+      _bookLocks.set(key, tail);
+      await prev;
+      try {
+          return await fn();
+      } finally {
+          release();
+          if (_bookLocks.get(key) === tail) _bookLocks.delete(key);
+      }
+  }
+
+  function isEntryOutlet(entry) {
+      if (!entry || typeof entry !== 'object') return false;
+      const outletField = (entry.outlet || entry.outlet_name || entry.outletName || entry.automation_id || entry.automationId || entry.extensions?.outlet_name || '').trim();
+      const isOutletPos = String(entry.position).toLowerCase() === 'outlet' || String(entry.position) === '7';
+      return isOutletPos || outletField !== '';
+  }
+
+  function getEntryOutletName(entry) {
+      if (!entry || typeof entry !== 'object') return '';
+      const outletField = (entry.outlet || entry.outlet_name || entry.outletName || entry.automation_id || entry.automationId || entry.extensions?.outlet_name || '').trim();
+      const isOutletPos = String(entry.position).toLowerCase() === 'outlet' || String(entry.position) === '7';
+      return outletField || (isOutletPos ? (entry.group || '').trim() : '');
+  }
+
+  const POSITION_NAME_MAP = {
+      before_char: 0, before: 0,
+      after_char: 1, after: 1,
+      before_an: 2, an_top: 2,
+      after_an: 3, an_bottom: 3,
+      at_depth: 4, depth: 4,
+      before_em: 5, em_top: 5,
+      after_em: 6, em_bottom: 6,
+      outlet: 7,
+  };
+
+  function normalizeLBPosition(pos) {
+      if (pos === undefined || pos === null || pos === '') return undefined;
+      if (typeof pos === 'number' && Number.isFinite(pos)) return pos;
+      const str = String(pos).trim().toLowerCase();
+      if (/^\d+$/.test(str)) return Number(str);
+      return POSITION_NAME_MAP[str];
+  }
 
   let _wiExternalListenerBound = false;
   function setupExternalWIChangeListener() {
@@ -2574,9 +3180,11 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
   function getActiveLorebookNames() {
       const ctx = SillyTavern.getContext();
+      const ST_WorldInfo = getHostWorldInfoModule();
+      const ST_Utils = getHostUtilsModule();
       const names = new Set();
 
-      const globalBooks = exports.ST_WorldInfo?.selected_world_info || window.selected_world_info ||[];
+      const globalBooks = ST_WorldInfo?.selected_world_info || (typeof window !== 'undefined' && window.selected_world_info) || ctx.worldInfoSettings?.globalSelect || [];
       if (Array.isArray(globalBooks)) {
           globalBooks.forEach(n => n && names.add(n));
       }
@@ -2588,10 +3196,10 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           if (baseWorldName && typeof baseWorldName === 'string') names.add(baseWorldName);
 
           let fileName = character.avatar;
-          if (exports.ST_Utils && typeof exports.ST_Utils.getCharaFilename === 'function') {
-              fileName = exports.ST_Utils.getCharaFilename(charId);
+          if (ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
+              fileName = ST_Utils.getCharaFilename(charId);
           }
-          const charLoreList = exports.ST_WorldInfo?.world_info?.charLore || window.world_info?.charLore;
+          const charLoreList = ST_WorldInfo?.world_info?.charLore || (typeof window !== 'undefined' && window.world_info?.charLore) || ctx.world_info?.charLore;
           if (fileName && Array.isArray(charLoreList)) {
               const extraCharLore = charLoreList.find(e => e.name === fileName);
               if (extraCharLore && Array.isArray(extraCharLore.extraBooks)) {
@@ -2600,7 +3208,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           }
       }
 
-      const wiKey = exports.ST_WorldInfo?.METADATA_KEY || window.WI_METADATA_KEY || 'world_info';
+      const wiKey = ST_WorldInfo?.METADATA_KEY || (typeof window !== 'undefined' && window.WI_METADATA_KEY) || 'world_info';
       const chatWorldName = ctx.chatMetadata?.[wiKey];
       if (chatWorldName && typeof chatWorldName === 'string') names.add(chatWorldName);
 
@@ -2613,8 +3221,10 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
   function getBookSourceType(name) {
       if (name === EMBEDDED_BOOK_KEY) return 'embedded';
       const ctx = SillyTavern.getContext();
+      const ST_WorldInfo = getHostWorldInfoModule();
+      const ST_Utils = getHostUtilsModule();
       
-      const globalBooks = exports.ST_WorldInfo?.selected_world_info || window.selected_world_info || [];
+      const globalBooks = ST_WorldInfo?.selected_world_info || (typeof window !== 'undefined' && window.selected_world_info) || [];
       if (Array.isArray(globalBooks) && globalBooks.includes(name)) {
           return 'global';
       }
@@ -2626,20 +3236,20 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           if (baseWorldName === name) return 'character';
 
           let fileName = character.avatar;
-          if (exports.ST_Utils && typeof exports.ST_Utils.getCharaFilename === 'function') {
-              fileName = exports.ST_Utils.getCharaFilename(charId);
+          if (ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
+              fileName = ST_Utils.getCharaFilename(charId);
           }
-          const charLoreList = exports.ST_WorldInfo?.world_info?.charLore || window.world_info?.charLore;
+          const charLoreList = ST_WorldInfo?.world_info?.charLore || (typeof window !== 'undefined' && window.world_info?.charLore) || ctx.world_info?.charLore;
           if (fileName && Array.isArray(charLoreList)) {
               const extraCharLore = charLoreList.find(e => e.name === fileName);
               if (extraCharLore?.extraBooks?.includes(name)) return 'character';
           }
       }
 
-      const wiKey = exports.ST_WorldInfo?.METADATA_KEY || window.WI_METADATA_KEY || 'world_info';
+      const wiKey = ST_WorldInfo?.METADATA_KEY || (typeof window !== 'undefined' && window.WI_METADATA_KEY) || 'world_info';
       if (ctx.chatMetadata?.[wiKey] === name) return 'chat';
       
-      if (ctx.powerUserSettings?.persona_description_lorebook === name) return 'chat';
+      if (ctx.powerUserSettings?.persona_description_lorebook === name) return 'persona';
 
       return 'manual';
   }
@@ -2707,8 +3317,8 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           let lastUser = '', lastChar = '';
 
           try {
-              const session = getCurrentSession();
-              const picked = session.pickedChatIndices;
+              const session = getActiveSession(false);
+              const picked = session?.pickedChatIndices;
               if (picked && picked.length > 0) {
                   const pickedMsgs = picked.filter(i => i >= 0 && i < msgs.length).map(i => msgs[i]);
                   lastUser = pickedMsgs.filter(m => m.is_user).map(m => m.mes).join('\n');
@@ -2728,9 +3338,9 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
           let copilotScanText = '';
           try {
-              const session = getCurrentSession();
+              const session = getActiveSession(false);
               const copilotDepth = settings.lorebookCopilotScanDepth ?? 6;
-              copilotScanText = session.messages
+              copilotScanText = (session?.messages || [])
                   .filter(m => !m.isLBHistory)
                   .slice(-copilotDepth)
                   .map(m => m.content)
@@ -2742,7 +3352,6 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
       const toInject = {};
       const outletLines = [];
-      let overridesChanged = false;
 
       for (const [bookName, data] of Object.entries(loadedBooks)) {
           for (const entry of wiEntriesToArray(data)) {
@@ -2750,14 +3359,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
               const oldKey = `${bookName}_${entry.uid}`;
               const newKey = getEntryOverrideKey(bookName, entry);
-
-              if (oldKey !== newKey && overrides[oldKey] !== undefined) {
-                  overrides[newKey] = overrides[oldKey];
-                  delete overrides[oldKey];
-                  overridesChanged = true;
-              }
-
-              const override = overrides[newKey];
+              const override = overrides[newKey] !== undefined ? overrides[newKey] : overrides[oldKey];
               if (override === false) continue;
 
               const isConstant = !!entry.constant && !entry.disable;
@@ -2765,10 +3367,8 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
               const keywordInclude = keywordEntries[bookName]?.some(e => e.uid === entry.uid);
 
               if (override === true || isConstant || manualInclude || keywordInclude) {
-                  const outletField = (entry.outlet || entry.outlet_name || entry.outletName || entry.automation_id || entry.automationId || '').trim();
-                  const isOutletPos = String(entry.position).toLowerCase() === 'outlet' || String(entry.position) === '7';
-                  const finalOutletName = outletField || (isOutletPos ? (entry.group || '').trim() : '');
-                  const isOutlet = isOutletPos || finalOutletName !== '';
+                  const finalOutletName = getEntryOutletName(entry);
+                  const isOutlet = isEntryOutlet(entry);
 
                   if (isOutlet) {
                       if (!entry.disable) {
@@ -2788,8 +3388,6 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
               }
           }
       }
-
-      if (overridesChanged) saveSettings();
 
       if (!Object.keys(toInject).length && !outletLines.length) return '';
 
@@ -2827,7 +3425,13 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
   function buildLBAIInstructions(settings) {
       if (!settings.lorebookAIManageEnabled) return '';
       const excludedBooks = new Set(settings.lorebookExcludedBooks || []);
-      const activeBooks =[...new Set(lastActiveEntries.map(e => e.displayName || e.bookName))].filter(b => !excludedBooks.has(b));
+      // Include ALL active non-excluded lorebooks (even when 0 entries triggered in this turn)
+      // plus any books from lastActiveEntries so Copilot always knows exact book names.
+      const activeSet = new Set([
+          ...getActiveLorebookNames().filter(b => !excludedBooks.has(b)).map(b => getDisplayName(b)),
+          ...lastActiveEntries.filter(e => !excludedBooks.has(e.bookName)).map(e => e.displayName || e.bookName),
+      ]);
+      const activeBooks = [...activeSet];
       const activeBooksStr = activeBooks.length > 0 ? activeBooks.map(b => `"${b}"`).join(', ') : 'None';
       
       let rawPrompt = settings.lorebookManagePrompt || DEFAULT_LB_MANAGE_PROMPT;
@@ -2857,14 +3461,26 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       const valid = [];
       for (const c of changes) {
           if (!c || typeof c !== 'object') continue;
-          if (!['add', 'edit', 'patch', 'prepend', 'append', 'delete'].includes(c.action)) continue;
+          if (!['add', 'edit', 'update', 'bulk_update', 'patch', 'prepend', 'append', 'delete'].includes(c.action)) continue;
+          if (c.action === 'bulk_update') {
+              if (!c.worldName || !Array.isArray(c.uids) || !c.uids.length || !c.set || typeof c.set !== 'object') continue;
+              valid.push(c);
+              continue;
+          }
           if (!c.worldName && !c.name && c.uid == null) continue;
           if (c.triggers === 'original' || c.triggers === 'keep' || c.triggers === undefined || c.triggers === null) {
               c.triggers = null;
           } else if (!Array.isArray(c.triggers)) {
               c.triggers = String(c.triggers).split(',').map(s => s.trim()).filter(Boolean);
           }
+          if (c.secondary_keys !== undefined && !Array.isArray(c.secondary_keys)) {
+              c.secondary_keys = String(c.secondary_keys).split(',').map(s => s.trim()).filter(Boolean);
+          }
+          if (c.keysecondary !== undefined && !Array.isArray(c.keysecondary)) {
+              c.keysecondary = String(c.keysecondary).split(',').map(s => s.trim()).filter(Boolean);
+          }
           if (c.constant !== undefined) c.constant = !!c.constant;
+          if (c.disable !== undefined) c.disable = !!c.disable;
           if (c.action === 'patch' && Array.isArray(c.patches)) {
               c.patches = c.patches.map(p => {
                   if (typeof p === 'string') return _parseLBDiffPatch(p);
@@ -2925,15 +3541,18 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
   async function bindNewLorebookToCharacter(bookName) {
       try {
           const ctx = SillyTavern.getContext();
+          const ST_WorldInfo = getHostWorldInfoModule();
+          const ST_Utils = getHostUtilsModule();
 
-          const allBooks = window.world_names || exports.ST_WorldInfo?.world_names || [];
+          const allBooks = (typeof window !== 'undefined' && window.world_names) || ctx.world_names || ST_WorldInfo?.world_names || [];
           const isNew = !allBooks.includes(bookName);
 
           if (isNew) {
-              console.log('[ST-Copilot-Debug] Lorebook is new. Requesting ST to create...');
-              if (typeof exports.ST_WorldInfo?.createNewWorldInfo === 'function') {
-                  await exports.ST_WorldInfo.createNewWorldInfo(bookName);
-              } else if (typeof window.createNewWorldInfo === 'function') {
+              if (typeof ctx.createNewWorldInfo === 'function') {
+                  await ctx.createNewWorldInfo(bookName);
+              } else if (typeof ST_WorldInfo?.createNewWorldInfo === 'function') {
+                  await ST_WorldInfo.createNewWorldInfo(bookName);
+              } else if (typeof window !== 'undefined' && typeof window.createNewWorldInfo === 'function') {
                   await window.createNewWorldInfo(bookName);
               } else {
                   const payload = { entries: {}, extensions: {} };
@@ -2943,9 +3562,9 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
                       body: JSON.stringify({ name: bookName, data: payload }),
                   });
                   if (typeof ctx.updateWorldInfoList === 'function') await ctx.updateWorldInfoList();
-                  else if (typeof window.loadWorldInfoList === 'function') await window.loadWorldInfoList();
+                  else if (typeof window !== 'undefined' && typeof window.loadWorldInfoList === 'function') await window.loadWorldInfoList();
               }
-              toastr.success(`Lorebook "${bookName}" created successfully.`, EXT_DISPLAY);
+              if (typeof toastr !== 'undefined') toastr.success(`Lorebook "${bookName}" created successfully.`, EXT_DISPLAY);
           }
 
           delete wiCache[bookName];
@@ -2954,14 +3573,14 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           if (charId === undefined || charId === null) return;
 
           let fileName = ctx.characters?.[charId]?.avatar;
-          if (exports.ST_Utils && typeof exports.ST_Utils.getCharaFilename === 'function') {
-              fileName = exports.ST_Utils.getCharaFilename(charId);
-          } else if (typeof window.getCharaFilename === 'function') {
+          if (ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
+              fileName = ST_Utils.getCharaFilename(charId);
+          } else if (typeof window !== 'undefined' && typeof window.getCharaFilename === 'function') {
               fileName = window.getCharaFilename(charId);
           }
           if (!fileName) return;
 
-          let wiSettings = window.world_info || exports.ST_WorldInfo?.world_info;
+          let wiSettings = (typeof window !== 'undefined' && window.world_info) || ctx.world_info || ST_WorldInfo?.world_info;
           if (!wiSettings) return;
 
           if (!Array.isArray(wiSettings.charLore)) wiSettings.charLore = [];
@@ -2976,20 +3595,18 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
           if (!extraCharLore.extraBooks.includes(bookName)) {
               extraCharLore.extraBooks.push(bookName);
-              console.log(`[ST-Copilot-Debug] Added "${bookName}" to extraBooks.`);
 
-              if (typeof exports.ST_WorldInfo?.saveWorldInfoSettings === 'function') exports.ST_WorldInfo.saveWorldInfoSettings();
-              else if (typeof window.saveWorldInfoSettings === 'function') window.saveWorldInfoSettings();
+              if (typeof ST_WorldInfo?.saveWorldInfoSettings === 'function') ST_WorldInfo.saveWorldInfoSettings();
+              else if (typeof window !== 'undefined' && typeof window.saveWorldInfoSettings === 'function') window.saveWorldInfoSettings();
 
-              if (typeof window.saveSettingsDebounced === 'function') window.saveSettingsDebounced();
-              else if (typeof saveSettingsDebounced === 'function') saveSettingsDebounced();
+              ctx.saveSettingsDebounced?.();
 
-              if (typeof exports.ST_WorldInfo?.printWorldInfoCharacters === 'function') exports.ST_WorldInfo.printWorldInfoCharacters();
-              else if (typeof window.printWorldInfoCharacters === 'function') window.printWorldInfoCharacters();
+              if (typeof ST_WorldInfo?.printWorldInfoCharacters === 'function') ST_WorldInfo.printWorldInfoCharacters();
+              else if (typeof window !== 'undefined' && typeof window.printWorldInfoCharacters === 'function') window.printWorldInfoCharacters();
           }
       } catch (e) {
           _dbgAdd('LB_AUTO_BIND_NEW_BOOK_FAILED', { bookName, error: e.message });
-          console.error(`[ST-Copilot-Debug] Exception in bindNewLorebookToCharacter:`, e);
+          console.error(`[${EXT_DISPLAY}] Exception in bindNewLorebookToCharacter:`, e);
       }
   }
 
@@ -3118,31 +3735,369 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       return result;
   }
 
+  // ─── Safe Write Engine, Full ST Settings, Backup & Undo ──────────────────────
+
+  function _createDefaultEntry(bookName, data, uid) {
+      const stEntry = createWorldInfoEntry(bookName, data);
+      if (stEntry && typeof stEntry === 'object') {
+          return stEntry;
+      }
+      return {
+          uid,
+          key: [],
+          keysecondary: [],
+          comment: '',
+          content: '',
+          constant: false,
+          vectorized: false,
+          selective: true,
+          selectiveLogic: 0,
+          addMemo: true,
+          order: 100,
+          position: 0,
+          disable: false,
+          ignoreBudget: false,
+          excludeRecursion: false,
+          preventRecursion: false,
+          delayUntilRecursion: false,
+          probability: 100,
+          useProbability: true,
+          depth: 4,
+          group: '',
+          groupOverride: false,
+          groupWeight: 100,
+          scanDepth: null,
+          caseSensitive: null,
+          matchWholeWords: null,
+          useGroupScoring: null,
+          automationId: '',
+          role: null,
+          sticky: 0,
+          cooldown: 0,
+          delay: 0,
+          displayIndex: uid,
+          extensions: {},
+      };
+  }
+
+  /**
+   * Apply any subset of SillyTavern World Info fields onto an entry object.
+   * Leaves unspecified fields completely intact.
+   */
+  function applyEntrySettings(entry, fields) {
+      if (!entry || !fields || typeof fields !== 'object') return entry;
+      if (fields.name !== undefined) entry.comment = String(fields.name);
+      if (fields.comment !== undefined) entry.comment = String(fields.comment);
+      if (fields.content !== undefined) entry.content = String(fields.content);
+
+      const keys = fields.triggers !== undefined ? fields.triggers : fields.key;
+      if (keys !== null && keys !== undefined) {
+          entry.key = Array.isArray(keys)
+              ? keys.map(String).map(s => s.trim()).filter(Boolean)
+              : String(keys).split(',').map(s => s.trim()).filter(Boolean);
+      }
+      const secKeys = fields.secondary_keys !== undefined ? fields.secondary_keys : fields.keysecondary;
+      if (secKeys !== null && secKeys !== undefined) {
+          entry.keysecondary = Array.isArray(secKeys)
+              ? secKeys.map(String).map(s => s.trim()).filter(Boolean)
+              : String(secKeys).split(',').map(s => s.trim()).filter(Boolean);
+      }
+
+      if (fields.disable !== undefined) entry.disable = !!fields.disable;
+      if (fields.enabled !== undefined) entry.disable = !fields.enabled;
+      if (fields.constant !== undefined) entry.constant = !!fields.constant;
+      if (fields.selective !== undefined) entry.selective = !!fields.selective;
+      if (fields.selectiveLogic !== undefined) entry.selectiveLogic = Number(fields.selectiveLogic) || 0;
+      if (fields.order !== undefined && Number.isFinite(Number(fields.order))) entry.order = Number(fields.order);
+      if (fields.depth !== undefined && Number.isFinite(Number(fields.depth))) entry.depth = Math.max(0, Number(fields.depth));
+      if (fields.probability !== undefined && Number.isFinite(Number(fields.probability))) {
+          entry.probability = Math.max(0, Math.min(100, Number(fields.probability)));
+          if (fields.useProbability === undefined) entry.useProbability = true;
+      }
+      if (fields.useProbability !== undefined) entry.useProbability = !!fields.useProbability;
+      if (fields.role !== undefined) entry.role = fields.role === null ? null : Number(fields.role);
+      if (fields.sticky !== undefined && Number.isFinite(Number(fields.sticky))) entry.sticky = Math.max(0, Number(fields.sticky));
+      if (fields.cooldown !== undefined && Number.isFinite(Number(fields.cooldown))) entry.cooldown = Math.max(0, Number(fields.cooldown));
+      if (fields.delay !== undefined && Number.isFinite(Number(fields.delay))) entry.delay = Math.max(0, Number(fields.delay));
+      if (fields.group !== undefined) entry.group = String(fields.group || '');
+      if (fields.position !== undefined) {
+          const normPos = normalizeLBPosition(fields.position);
+          if (normPos !== undefined) entry.position = normPos;
+      }
+
+      if (fields.outlet !== undefined || fields.outlet_name !== undefined) {
+          const oName = String(fields.outlet_name || '').trim();
+          if (!entry.extensions || typeof entry.extensions !== 'object') entry.extensions = {};
+          if (fields.outlet || oName) {
+              entry.position = 7;
+              entry.automation_id = oName;
+              entry.outletName = oName;
+              entry.group = fields.group !== undefined ? String(fields.group || '') : oName;
+              entry.constant = false;
+              entry.extensions.outlet_name = oName;
+          } else {
+              if (entry.position === 7) entry.position = normalizeLBPosition(fields.position) ?? 0;
+              entry.automation_id = '';
+              entry.outletName = '';
+              entry.extensions.outlet_name = '';
+          }
+      }
+      return entry;
+  }
+
+  function _findEntryInBook(data, change) {
+      if (!data?.entries) return null;
+      if (change.uid !== undefined && change.uid !== null && change.uid !== '') {
+          if (data.entries[change.uid]) return data.entries[change.uid];
+          const byUid = Object.values(data.entries).find(e => String(e.uid) === String(change.uid));
+          if (byUid) return byUid;
+          // Explicit UID was given and does not exist — do NOT fall back to fuzzy title match!
+          return null;
+      }
+      const targetName = String(change.originalName || change.name || '').trim().toLowerCase();
+      if (!targetName) return null;
+      const entries = Object.values(data.entries);
+      return entries.find(e => String(e.comment || '').trim().toLowerCase() === targetName)
+          || entries.find(e => {
+              const c = String(e.comment || '').trim().toLowerCase();
+              return c && (c.includes(targetName) || targetName.includes(c));
+          })
+          || null;
+  }
+
+  /**
+   * Atomically apply a batch of lorebook changes grouped by book:
+   * - Serializes writes per book via withBookLock()
+   * - Invalidates cache and fetches fresh book state right before editing
+   * - Snapshots pre-write backup for 1-click Undo
+   * - Never silently converts `add` into `edit`
+   * - Supports `add`, `edit`, `update` (partial), `patch`, `prepend`, `append`, `delete`, `bulk_update`
+   * - Saves each modified book ONCE
+   */
+  async function applyLBChangesEngine(changes, { createMissingBook = true } = {}) {
+      if (!Array.isArray(changes) || !changes.length) {
+          return { applied: [], failed: [], backupsByBook: {} };
+      }
+
+      // Group changes by resolved book name (preserving input order per book).
+      const grouped = new Map();
+      const failed = [];
+      const activeBooks = getActiveLorebookNames();
+
+      for (const rawChange of changes) {
+          const change = { ...rawChange };
+          let bookName = change.worldName || '';
+          if (bookName === getDisplayName(EMBEDDED_BOOK_KEY)) bookName = EMBEDDED_BOOK_KEY;
+          if (!bookName && activeBooks.length === 1) bookName = activeBooks[0];
+          if (!bookName) {
+              failed.push({ change, bookName: '', error: 'Missing worldName' });
+              continue;
+          }
+          if (bookName === EMBEDDED_BOOK_KEY) {
+              failed.push({ change, bookName, error: 'Cannot save edits directly to embedded character books' });
+              continue;
+          }
+          if (!grouped.has(bookName)) grouped.set(bookName, []);
+          grouped.get(bookName).push(change);
+      }
+
+      const applied = [];
+      const backupsByBook = {};
+
+      for (const [bookName, bookChanges] of grouped.entries()) {
+          await withBookLock(bookName, async () => {
+              // Ensure missing target book exists if any non-delete op targets it.
+              delete wiCache[bookName];
+              let data = await fetchWorldInfoBook(bookName);
+              if (!data && createMissingBook && bookChanges.some(c => c.action !== 'delete')) {
+                  await bindNewLorebookToCharacter(bookName);
+                  delete wiCache[bookName];
+                  data = await fetchWorldInfoBook(bookName);
+                  if (!data) data = { entries: {}, extensions: {} };
+              }
+              if (!data) {
+                  for (const c of bookChanges) {
+                      failed.push({ change: c, bookName, error: `Lorebook "${bookName}" not found` });
+                  }
+                  return;
+              }
+              if (!data.entries || typeof data.entries !== 'object') data.entries = {};
+
+              // Capture pre-write backup before mutating anything.
+              const backupPayload = { ...data };
+              delete backupPayload._ts;
+              const backupId = createBackup(
+                  `lorebook:${bookName}`,
+                  `${bookChanges.length} change(s) to "${bookName}"`,
+                  backupPayload
+              );
+
+              let mutated = false;
+              const bookApplied = [];
+
+              for (const change of bookChanges) {
+                  const act = change.action;
+
+                  if (act === 'add') {
+                      const existingUids = Object.keys(data.entries).map(Number).filter(Number.isFinite);
+                      const nextUid = existingUids.length ? Math.max(...existingUids) + 1 : 0;
+                      const entry = _createDefaultEntry(bookName, data, nextUid);
+                      const uid = entry.uid ?? nextUid;
+                      entry.uid = uid;
+                      entry.displayIndex = uid;
+                      const isOutlet = !!(change.outlet || change.outlet_name);
+                      const addTriggers = isOutlet ? [] : (Array.isArray(change.triggers) ? change.triggers : (Array.isArray(change.key) ? change.key : []));
+                      const autoConstant = !isOutlet && addTriggers.length === 0 && change.constant !== false;
+                      applyEntrySettings(entry, {
+                          ...change,
+                          triggers: addTriggers,
+                          constant: isOutlet ? false : (change.constant !== undefined ? !!change.constant : autoConstant),
+                      });
+                      data.entries[uid] = entry;
+                      mutated = true;
+                      bookApplied.push({ change: { ...change, uid }, bookName, uid, summary: `ADD "${entry.comment || `#${uid}`}" (uid ${uid}) in "${bookName}"` });
+                      continue;
+                  }
+
+                  if (act === 'bulk_update') {
+                      const uids = Array.isArray(change.uids) ? change.uids : [];
+                      const patchFields = change.set && typeof change.set === 'object' ? change.set : {};
+                      const updatedUids = [];
+                      const missingUids = [];
+                      for (const u of uids) {
+                          const target = _findEntryInBook(data, { uid: u });
+                          if (!target) { missingUids.push(u); continue; }
+                          applyEntrySettings(target, patchFields);
+                          updatedUids.push(target.uid);
+                      }
+                      if (updatedUids.length) {
+                          mutated = true;
+                          bookApplied.push({
+                              change,
+                              bookName,
+                              uid: updatedUids[0],
+                              summary: `BULK_UPDATE ${updatedUids.length} entr${updatedUids.length === 1 ? 'y' : 'ies'} in "${bookName}"`,
+                          });
+                      }
+                      if (missingUids.length) {
+                          failed.push({ change, bookName, error: `UIDs not found: ${missingUids.join(', ')}` });
+                      }
+                      continue;
+                  }
+
+                  const origEntry = _findEntryInBook(data, change);
+                  if (!origEntry) {
+                      failed.push({ change, bookName, error: `Entry not found: "${change.name || change.originalName || `#${change.uid ?? '?'}`}"` });
+                      continue;
+                  }
+
+                  if (act === 'edit' || act === 'update') {
+                      applyEntrySettings(origEntry, change);
+                      mutated = true;
+                      bookApplied.push({ change, bookName, uid: origEntry.uid, summary: `${act.toUpperCase()} "${origEntry.comment || `#${origEntry.uid}`}" (uid ${origEntry.uid}) in "${bookName}"` });
+                  } else if (act === 'patch') {
+                      let current = origEntry.content || '';
+                      let patchErr = null;
+                      for (const p of (change.patches || [])) {
+                          const needle = p.search || p.anchor || '';
+                          const { result, matched } = applySearchReplaceToField(current, needle, p.replace ?? '');
+                          if (!matched) {
+                              patchErr = `Anchor not found: "${needle.slice(0, 60)}"`;
+                              break;
+                          }
+                          current = result;
+                      }
+                      if (patchErr) {
+                          failed.push({ change, bookName, error: patchErr });
+                          continue;
+                      }
+                      origEntry.content = current;
+                      const { content: _c, patches: _p, ...restSettings } = change;
+                      applyEntrySettings(origEntry, restSettings);
+                      mutated = true;
+                      bookApplied.push({ change, bookName, uid: origEntry.uid, summary: `PATCH "${origEntry.comment || `#${origEntry.uid}`}" (uid ${origEntry.uid}) in "${bookName}"` });
+                  } else if (act === 'prepend' || act === 'append') {
+                      const current = origEntry.content || '';
+                      origEntry.content = act === 'prepend' ? (change.content || '') + current : current + (change.content || '');
+                      const { content: _c, ...restSettings } = change;
+                      applyEntrySettings(origEntry, restSettings);
+                      mutated = true;
+                      bookApplied.push({ change, bookName, uid: origEntry.uid, summary: `${act.toUpperCase()} "${origEntry.comment || `#${origEntry.uid}`}" (uid ${origEntry.uid}) in "${bookName}"` });
+                  } else if (act === 'delete') {
+                      const label = origEntry.comment || `#${origEntry.uid}`;
+                      delete data.entries[origEntry.uid];
+                      mutated = true;
+                      bookApplied.push({ change, bookName, uid: origEntry.uid, summary: `DELETE "${label}" (uid ${origEntry.uid}) from "${bookName}"` });
+                  } else {
+                      failed.push({ change, bookName, error: `Unknown action "${act}"` });
+                  }
+              }
+
+              if (mutated) {
+                  try {
+                      await saveWorldInfoBook(bookName, data);
+                      backupsByBook[bookName] = backupId;
+                      applied.push(...bookApplied);
+                  } catch (e) {
+                      for (const item of bookApplied) {
+                          failed.push({ change: item.change, bookName, error: `Save failed: ${e.message}` });
+                      }
+                  }
+              }
+          });
+      }
+
+      return { applied, failed, backupsByBook };
+  }
+
+  async function undoLorebookEdit(bookName, backupId) {
+      const record = getBackup(`lorebook:${bookName}`, backupId);
+      if (!record || !record.snapshot) return false;
+      return await withBookLock(bookName, async () => {
+          try {
+              await saveWorldInfoBook(bookName, record.snapshot);
+              delete wiCache[bookName];
+              return true;
+          } catch (e) {
+              _dbgAdd('LB_UNDO_FAILED', { bookName, backupId, error: e.message });
+              return false;
+          }
+      });
+  }
+
   var featureLorebookEngine = /*#__PURE__*/Object.freeze({
     __proto__: null,
     _parseLBDiffPatch: _parseLBDiffPatch,
     _sanitizeLBChanges: _sanitizeLBChanges,
+    applyEntrySettings: applyEntrySettings,
+    applyLBChangesEngine: applyLBChangesEngine,
     bindNewLorebookToCharacter: bindNewLorebookToCharacter,
     buildLBAIInstructions: buildLBAIInstructions,
     buildLorebookContextBlock: buildLorebookContextBlock,
+    clearLastActiveEntries: clearLastActiveEntries,
     expandOutletsAsync: expandOutletsAsync,
     fetchWorldInfoBook: fetchWorldInfoBook,
     getActiveLorebookNames: getActiveLorebookNames,
     getBookSourceType: getBookSourceType,
     getDisplayName: getDisplayName,
     getEmbeddedCharBook: getEmbeddedCharBook,
+    getEntryOutletName: getEntryOutletName,
     getEntryOverrideKey: getEntryOverrideKey,
     getKeywordTriggeredEntries: getKeywordTriggeredEntries,
+    isEntryOutlet: isEntryOutlet,
     keywordMatchEntry: keywordMatchEntry,
     get lastActiveEntries () { return lastActiveEntries; },
+    normalizeLBPosition: normalizeLBPosition,
     parseLBChangesFromText: parseLBChangesFromText,
     resolveLBChangeTarget: resolveLBChangeTarget,
     saveWorldInfoBook: saveWorldInfoBook,
     setupExternalWIChangeListener: setupExternalWIChangeListener,
     stripLBChangesBlock: stripLBChangesBlock,
+    undoLorebookEdit: undoLorebookEdit,
     wiCache: wiCache,
     wiEntriesToArray: wiEntriesToArray,
-    wiPromises: wiPromises
+    wiPromises: wiPromises,
+    withBookLock: withBookLock
   });
 
   function getTagsForCharacter(char) {
@@ -3523,6 +4478,422 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       });
       modal.style.display = 'flex';
       Promise.resolve().then(function () { return uiWindow; }).then(m => m.bringWindowToFront());
+  }
+
+  // Shared grouped Proposal Card UI component.
+  // Used by Lorebook, Character Card, and Persona proposals so large batches (30+ items)
+  // stay fast, filterable, reviewable with diffs, and 1-click undoable.
+
+
+  /**
+   * Render a grouped, filterable, checkbox-selectable Proposal Card with lazy edit drawers,
+   * Diff Modal hooks, partial-failure retention, and 1-click Undo.
+   *
+   * @param {object} opts
+   * @param {string} opts.cardClass       Extra CSS class (e.g. 'scp-lb-proposal-card')
+   * @param {string} opts.msgId           Parent message ID for data-for attribute
+   * @param {string} opts.iconHtml        Header icon HTML
+   * @param {string} opts.title           Card title (e.g. 'Lorebook Changes')
+   * @param {HTMLElement|null} [opts.headerExtraEl] Optional element rendered in header (e.g. book picker)
+   * @param {string|null} [opts.warningText] Optional warning banner text
+   * @param {Array<object>} opts.items    Items to render. Each item:
+   *   {
+   *     id: string,
+   *     action: string,          // e.g. 'add' | 'edit' | 'delete' | 'set' | 'patch' | 'rename' | 'create'
+   *     actionLabel?: string,    // badge text (defaults to action.toUpperCase())
+   *     title: string,           // primary item title
+   *     subtitle?: string,       // optional meta (e.g. UID, keys, target field)
+   *     preview?: string,        // short summary/preview text
+   *     selected?: boolean,      // default true
+   *     hasDiff?: boolean,       // show Diff button
+   *     data?: any,              // domain payload
+   *   }
+   * @param {(item: object) => void} [opts.onDiff]           Open diff modal for an item
+   * @param {(item: object, container: HTMLElement) => void} [opts.renderEditPanel] Lazy edit panel builder
+   * @param {(selectedItems: Array<object>) => Promise<{
+   *   applied: Array<{ item: object, summary: string }>,
+   *   failed: Array<{ item: object, error: string }>,
+   *   backupId?: string | null,
+   *   historyLines?: string[],
+   * }>} opts.onApply
+   * @param {(backupId: string) => Promise<boolean>} [opts.onUndo]
+   * @param {() => void} [opts.onDismiss]
+   * @returns {HTMLElement}
+   */
+  function createGroupedProposalCard(opts) {
+      const {
+          cardClass = '',
+          msgId = '',
+          iconHtml = I.edit,
+          title = 'Proposed Changes',
+          headerExtraEl = null,
+          warningText = null,
+          items: initialItems = [],
+          onDiff = null,
+          renderEditPanel = null,
+          onApply,
+          onUndo = null,
+          onDismiss = null,
+      } = opts;
+
+      let activeItems = initialItems.map((it, idx) => ({
+          ...it,
+          _key: it.id || `item_${idx}`,
+          _selected: it.selected !== false,
+          _error: null,
+      }));
+
+      let activeFilter = 'all';
+      let searchQuery = '';
+      let collapsed = false;
+      let applying = false;
+
+      const card = document.createElement('div');
+      card.className = `scp-prop-card ${cardClass}`.trim();
+      if (msgId) card.dataset.for = msgId;
+
+      // ── Header ──
+      const header = document.createElement('div');
+      header.className = 'scp-prop-header';
+
+      const titleWrap = document.createElement('div');
+      titleWrap.className = 'scp-prop-title-wrap';
+      titleWrap.innerHTML = `<span class="scp-prop-icon">${iconHtml}</span><span class="scp-prop-title">${escHtml(title)}</span>`;
+
+      const summaryBadge = document.createElement('span');
+      summaryBadge.className = 'scp-prop-summary';
+      titleWrap.appendChild(summaryBadge);
+
+      const collapseBtn = document.createElement('button');
+      collapseBtn.className = 'scp-prop-icon-btn';
+      collapseBtn.title = 'Collapse / Expand';
+      collapseBtn.textContent = '▾';
+
+      header.append(titleWrap);
+      if (headerExtraEl) {
+          const extraWrap = document.createElement('div');
+          extraWrap.className = 'scp-prop-header-extra';
+          extraWrap.appendChild(headerExtraEl);
+          header.appendChild(extraWrap);
+      }
+      header.appendChild(collapseBtn);
+      card.appendChild(header);
+
+      const bodyWrap = document.createElement('div');
+      bodyWrap.className = 'scp-prop-body';
+      card.appendChild(bodyWrap);
+
+      if (warningText) {
+          const warn = document.createElement('div');
+          warn.className = 'scp-prop-warning';
+          warn.textContent = warningText;
+          bodyWrap.appendChild(warn);
+      }
+
+      // ── Filter bar (auto-shown for >= 6 items) ──
+      const filterBar = document.createElement('div');
+      filterBar.className = 'scp-prop-filter-bar';
+      bodyWrap.appendChild(filterBar);
+
+      // ── Items container ──
+      const listEl = document.createElement('div');
+      listEl.className = 'scp-prop-list';
+      bodyWrap.appendChild(listEl);
+
+      // ── Footer ──
+      const footer = document.createElement('div');
+      footer.className = 'scp-prop-footer';
+
+      const selControls = document.createElement('div');
+      selControls.className = 'scp-prop-sel-controls';
+      const selAllBtn = document.createElement('button');
+      selAllBtn.className = 'scp-prop-link-btn';
+      selAllBtn.textContent = 'All';
+      const selNoneBtn = document.createElement('button');
+      selNoneBtn.className = 'scp-prop-link-btn';
+      selNoneBtn.textContent = 'None';
+      selControls.append(selAllBtn, selNoneBtn);
+
+      const actionBtns = document.createElement('div');
+      actionBtns.className = 'scp-prop-actions';
+
+      const dismissBtn = document.createElement('button');
+      dismissBtn.className = 'scp-prop-btn scp-prop-btn-ghost';
+      dismissBtn.textContent = 'Dismiss';
+
+      const applyBtn = document.createElement('button');
+      applyBtn.className = 'scp-prop-btn scp-prop-btn-primary';
+
+      actionBtns.append(dismissBtn, applyBtn);
+      footer.append(selControls, actionBtns);
+      bodyWrap.appendChild(footer);
+
+      // ── Result / Undo Banner ──
+      const resultBanner = document.createElement('div');
+      resultBanner.className = 'scp-prop-result';
+      resultBanner.style.display = 'none';
+      card.appendChild(resultBanner);
+
+      const _updateSummary = () => {
+          const counts = {};
+          for (const it of activeItems) {
+              const k = (it.action || 'edit').toLowerCase();
+              counts[k] = (counts[k] || 0) + 1;
+          }
+          const breakdown = Object.entries(counts).map(([k, n]) => `${n} ${k}`).join(', ');
+          summaryBadge.textContent = `${activeItems.length} item${activeItems.length === 1 ? '' : 's'}${breakdown ? ` · ${breakdown}` : ''}`;
+
+          const selectedCount = activeItems.filter(it => it._selected).length;
+          applyBtn.textContent = `Apply Selected (${selectedCount})`;
+          applyBtn.disabled = applying || selectedCount === 0;
+          selControls.style.display = activeItems.length > 1 ? 'flex' : 'none';
+      };
+
+      const _renderFilterBar = () => {
+          if (activeItems.length < 6) {
+              filterBar.style.display = 'none';
+              return;
+          }
+          filterBar.style.display = 'flex';
+          filterBar.innerHTML = '';
+
+          const actions = ['all', ...new Set(activeItems.map(it => (it.action || 'edit').toLowerCase()))];
+          const pillsWrap = document.createElement('div');
+          pillsWrap.className = 'scp-prop-pills';
+          for (const act of actions) {
+              const pill = document.createElement('button');
+              pill.className = `scp-prop-pill${activeFilter === act ? ' active' : ''}`;
+              const cnt = act === 'all' ? activeItems.length : activeItems.filter(i => (i.action || 'edit').toLowerCase() === act).length;
+              pill.textContent = `${act === 'all' ? 'All' : act.toUpperCase()} (${cnt})`;
+              pill.addEventListener('click', () => {
+                  activeFilter = act;
+                  _renderFilterBar();
+                  _renderList();
+              });
+              pillsWrap.appendChild(pill);
+          }
+
+          const searchInp = document.createElement('input');
+          searchInp.type = 'text';
+          searchInp.className = 'scp-prop-search';
+          searchInp.placeholder = 'Filter items…';
+          searchInp.value = searchQuery;
+          searchInp.addEventListener('input', () => {
+              searchQuery = searchInp.value;
+              _renderList();
+          });
+
+          filterBar.append(pillsWrap, searchInp);
+      };
+
+      const _getVisibleItems = () => {
+          const lq = searchQuery.trim().toLowerCase();
+          return activeItems.filter(it => {
+              if (activeFilter !== 'all' && (it.action || 'edit').toLowerCase() !== activeFilter) return false;
+              if (lq) {
+                  const hay = `${it.title || ''} ${it.subtitle || ''} ${it.preview || ''}`.toLowerCase();
+                  if (!hay.includes(lq)) return false;
+              }
+              return true;
+          });
+      };
+
+      const _renderList = () => {
+          listEl.innerHTML = '';
+          const visible = _getVisibleItems();
+          if (!visible.length) {
+              const empty = document.createElement('div');
+              empty.className = 'scp-prop-empty';
+              empty.textContent = activeItems.length ? 'No items match this filter.' : 'All items processed.';
+              listEl.appendChild(empty);
+              _updateSummary();
+              return;
+          }
+
+          const frag = document.createDocumentFragment();
+          for (const it of visible) {
+              const row = document.createElement('div');
+              const actCls = (it.action || 'edit').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+              row.className = `scp-prop-item${it._error ? ' scp-prop-item-error' : ''}`;
+
+              const top = document.createElement('div');
+              top.className = 'scp-prop-item-top';
+
+              const cb = document.createElement('input');
+              cb.type = 'checkbox';
+              cb.className = 'scp-prop-cb';
+              cb.checked = it._selected;
+              cb.addEventListener('change', () => {
+                  it._selected = cb.checked;
+                  _updateSummary();
+              });
+
+              const badge = document.createElement('span');
+              badge.className = `scp-prop-badge scp-prop-badge-${actCls}`;
+              badge.textContent = it.actionLabel || (it.action || 'edit').toUpperCase();
+
+              const info = document.createElement('div');
+              info.className = 'scp-prop-item-info';
+              const tEl = document.createElement('div');
+              tEl.className = 'scp-prop-item-title';
+              tEl.textContent = it.title || '';
+              info.appendChild(tEl);
+              if (it.subtitle) {
+                  const subEl = document.createElement('div');
+                  subEl.className = 'scp-prop-item-sub';
+                  subEl.textContent = it.subtitle;
+                  info.appendChild(subEl);
+              }
+
+              const itemBtns = document.createElement('div');
+              itemBtns.className = 'scp-prop-item-btns';
+
+              if (onDiff && it.hasDiff !== false) {
+                  const diffBtn = document.createElement('button');
+                  diffBtn.className = 'scp-prop-mini-btn';
+                  diffBtn.textContent = 'Diff';
+                  diffBtn.title = 'Compare before & after';
+                  diffBtn.addEventListener('click', e => { e.stopPropagation(); onDiff(it); });
+                  itemBtns.appendChild(diffBtn);
+              }
+
+              let editDrawer = null;
+              if (renderEditPanel) {
+                  const editBtn = document.createElement('button');
+                  editBtn.className = 'scp-prop-mini-btn';
+                  editBtn.textContent = 'Edit';
+                  editBtn.title = 'Modify before applying';
+                  editBtn.addEventListener('click', e => {
+                      e.stopPropagation();
+                      if (!editDrawer) {
+                          editDrawer = document.createElement('div');
+                          editDrawer.className = 'scp-prop-edit-drawer';
+                          renderEditPanel(it, editDrawer);
+                          row.appendChild(editDrawer);
+                          editBtn.classList.add('active');
+                      } else {
+                          const hidden = editDrawer.style.display === 'none';
+                          editDrawer.style.display = hidden ? '' : 'none';
+                          editBtn.classList.toggle('active', hidden);
+                      }
+                  });
+                  itemBtns.appendChild(editBtn);
+              }
+
+              top.append(cb, badge, info, itemBtns);
+              row.appendChild(top);
+
+              if (it.preview) {
+                  const prev = document.createElement('div');
+                  prev.className = 'scp-prop-item-preview';
+                  prev.textContent = it.preview;
+                  row.appendChild(prev);
+              }
+
+              if (it._error) {
+                  const errEl = document.createElement('div');
+                  errEl.className = 'scp-prop-item-err-msg';
+                  errEl.textContent = `⚠ ${it._error}`;
+                  row.appendChild(errEl);
+              }
+
+              frag.appendChild(row);
+          }
+          listEl.appendChild(frag);
+          _updateSummary();
+      };
+
+      collapseBtn.addEventListener('click', () => {
+          collapsed = !collapsed;
+          bodyWrap.style.display = collapsed ? 'none' : '';
+          collapseBtn.textContent = collapsed ? '▸' : '▾';
+      });
+
+      selAllBtn.addEventListener('click', () => {
+          for (const it of _getVisibleItems()) it._selected = true;
+          _renderList();
+      });
+      selNoneBtn.addEventListener('click', () => {
+          for (const it of _getVisibleItems()) it._selected = false;
+          _renderList();
+      });
+
+      dismissBtn.addEventListener('click', () => {
+          if (onDismiss) onDismiss();
+          card.remove();
+      });
+
+      applyBtn.addEventListener('click', async () => {
+          if (applying) return;
+          const selected = activeItems.filter(it => it._selected);
+          if (!selected.length) return;
+          applying = true;
+          applyBtn.disabled = true;
+          applyBtn.textContent = 'Applying…';
+
+          try {
+              const res = await onApply(selected);
+              const appliedList = Array.isArray(res?.applied) ? res.applied : [];
+              const failedList = Array.isArray(res?.failed) ? res.failed : [];
+              const backupId = res?.backupId || null;
+
+              const appliedKeys = new Set(appliedList.map(a => a.item?._key));
+              const failedMap = new Map(failedList.map(f => [f.item?._key, f.error || 'Failed to apply']));
+
+              // Retain unselected items AND failed items (with error banners) so nothing is silently lost.
+              activeItems = activeItems
+                  .filter(it => !appliedKeys.has(it._key))
+                  .map(it => failedMap.has(it._key) ? { ...it, _error: failedMap.get(it._key), _selected: true } : it);
+
+              // Show result + 1-click Undo banner when anything was applied
+              if (appliedList.length > 0) {
+                  resultBanner.style.display = 'flex';
+                  resultBanner.innerHTML = '';
+                  const msgSpan = document.createElement('span');
+                  msgSpan.className = 'scp-prop-result-text';
+                  msgSpan.textContent = `✓ Applied ${appliedList.length} change${appliedList.length === 1 ? '' : 's'}${failedList.length ? ` (${failedList.length} failed — kept below)` : ''}.`;
+                  resultBanner.appendChild(msgSpan);
+
+                  if (backupId && onUndo) {
+                      const undoBtn = document.createElement('button');
+                      undoBtn.className = 'scp-prop-btn scp-prop-btn-undo';
+                      undoBtn.textContent = 'Undo';
+                      undoBtn.addEventListener('click', async () => {
+                          undoBtn.disabled = true;
+                          undoBtn.textContent = 'Undoing…';
+                          const ok = await onUndo(backupId);
+                          if (ok) {
+                              msgSpan.textContent = '↺ Changes undone and previous state restored.';
+                              undoBtn.remove();
+                          } else {
+                              undoBtn.disabled = false;
+                              undoBtn.textContent = 'Undo failed — retry';
+                          }
+                      });
+                      resultBanner.appendChild(undoBtn);
+                  }
+              }
+
+              if (activeItems.length === 0) {
+                  bodyWrap.style.display = 'none';
+                  collapseBtn.style.display = 'none';
+                  summaryBadge.textContent = 'Applied';
+              } else {
+                  _renderFilterBar();
+                  _renderList();
+              }
+          } catch (err) {
+              resultBanner.style.display = 'flex';
+              resultBanner.innerHTML = `<span class="scp-prop-result-text scp-prop-result-err">⚠ ${escHtml(err?.message || String(err))}</span>`;
+          } finally {
+              applying = false;
+              _updateSummary();
+          }
+      });
+
+      _renderFilterBar();
+      _renderList();
+      return card;
   }
 
   const SM = { msg:0, regen:1, sess:2, tokIn:3, tokOut:4, qp:5, lb:6, edit:7 };
@@ -3911,52 +5282,57 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           svgEl2.appendChild(hlDot);
       }
 
-      let _lastI = -1;
-      let _rafTt = null;
-      
-      svgEl2.addEventListener('pointermove', e => {
-          if (_rafTt) return;
-          _rafTt = requestAnimationFrame(() => {
-              _rafTt = null;
-              const r = svgEl2.getBoundingClientRect();
-              const svgX = (e.clientX - r.left) / r.width * W;
-              
-              let closestIdx = 0;
-              let minDist = Infinity;
-              for (let i = 0; i < buckets.length; i++) {
-                  const dist = Math.abs(px(i) - svgX);
-                  if (dist < minDist) { minDist = dist; closestIdx = i; }
-              }
-              const idx = closestIdx;
+      svgEl2._chartState = { buckets, vals, px, py, meta, W, H, tt, hlDot, lastI: -1, rafTt: null };
 
-              if (idx === _lastI) return;
-              _lastI = idx;
-              
-              const val = vals[idx];
-              tt.style.display = '';
-              tt.innerHTML = `<span class="scp-stats-tt-label">${escHtml(buckets[idx].label)}</span><span class="scp-stats-tt-val" style="color:${meta.color}">${_fmtNum(val)}</span>`;
-              
-              const dotPxX = px(idx) / W * r.width;
-              const dotPxY = py(val) / H * r.height;
-              const ttW = 90;
-              let left = dotPxX - ttW / 2;
-              left = Math.max(0, Math.min(left, r.width - ttW));
-              
-              tt.style.left = `${left}px`;
-              tt.style.top = `${Math.max(0, dotPxY - 42)}px`;
+      if (!svgEl2._chartListenersBound) {
+          svgEl2._chartListenersBound = true;
+          svgEl2.addEventListener('pointermove', e => {
+              const cs = svgEl2._chartState;
+              if (!cs || cs.rafTt) return;
+              cs.rafTt = requestAnimationFrame(() => {
+                  cs.rafTt = null;
+                  const r = svgEl2.getBoundingClientRect();
+                  const svgX = (e.clientX - r.left) / r.width * cs.W;
+                  
+                  let closestIdx = 0;
+                  let minDist = Infinity;
+                  for (let i = 0; i < cs.buckets.length; i++) {
+                      const dist = Math.abs(cs.px(i) - svgX);
+                      if (dist < minDist) { minDist = dist; closestIdx = i; }
+                  }
+                  const idx = closestIdx;
 
-              hlDot.setAttribute('cx', px(idx).toFixed(2));
-              hlDot.setAttribute('cy', py(val).toFixed(2));
-              hlDot.setAttribute('fill', meta.color);
-              hlDot.style.display = '';
+                  if (idx === cs.lastI) return;
+                  cs.lastI = idx;
+                  
+                  const val = cs.vals[idx];
+                  cs.tt.style.display = '';
+                  cs.tt.innerHTML = `<span class="scp-stats-tt-label">${escHtml(cs.buckets[idx].label)}</span><span class="scp-stats-tt-val" style="color:${cs.meta.color}">${_fmtNum(val)}</span>`;
+                  
+                  const dotPxX = cs.px(idx) / cs.W * r.width;
+                  const dotPxY = cs.py(val) / cs.H * r.height;
+                  const ttW = 90;
+                  let left = dotPxX - ttW / 2;
+                  left = Math.max(0, Math.min(left, r.width - ttW));
+                  
+                  cs.tt.style.left = `${left}px`;
+                  cs.tt.style.top = `${Math.max(0, dotPxY - 42)}px`;
+
+                  cs.hlDot.setAttribute('cx', cs.px(idx).toFixed(2));
+                  cs.hlDot.setAttribute('cy', cs.py(val).toFixed(2));
+                  cs.hlDot.setAttribute('fill', cs.meta.color);
+                  cs.hlDot.style.display = '';
+              });
           });
-      });
-      
-      svgEl2.addEventListener('pointerleave', () => {
-          tt.style.display = 'none';
-          if (hlDot) hlDot.style.display = 'none';
-          _lastI = -1;
-      });
+          
+          svgEl2.addEventListener('pointerleave', () => {
+              const cs = svgEl2._chartState;
+              if (!cs) return;
+              cs.tt.style.display = 'none';
+              if (cs.hlDot) cs.hlDot.style.display = 'none';
+              cs.lastI = -1;
+          });
+      }
 
       if ('ontouchstart' in window || window.innerWidth <= 900) {
           requestAnimationFrame(() => {
@@ -4073,6 +5449,8 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       
       if (msg.isCharEditHistory) {
           avatar.innerHTML = '<i class="fa-solid fa-user-pen" style="font-size:14px; padding-left:1px;"></i>';
+      } else if (msg.isPersonaEditHistory) {
+          avatar.innerHTML = '<i class="fa-solid fa-id-card" style="font-size:14px; padding-left:1px;"></i>';
       } else if (msg.isChatEditHistory) {
           avatar.innerHTML = '<i class="fa-solid fa-comments" style="font-size:14px; padding-left:1px;"></i>';
       } else {
@@ -4119,13 +5497,16 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       if (!changes || !changes.length) return;
       try {
           const session = getCurrentSession();
-          const icons = { add: '✚', edit: '✎', patch: '✂', delete: '✕' };
+          const icons = { add: '✚', edit: '✎', update: '⚙', bulk_update: '⚙', patch: '✂', prepend: '⬆', append: '⬇', delete: '✕' };
           const statusIcon = statusStr === 'Accepted' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
           const actionText = statusStr === 'Accepted' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED (ignored)');
 
           const newLines = changes.map(c => {
               const act = (c.action || 'edit').toUpperCase();
-              return `${statusIcon} **${actionText}**: ${icons[c.action] || '·'} ${act} "${escHtml(c.name || c.originalName || `Entry #${c.uid || '?'}`)}" in \`${escHtml(c.worldName || '?')}\``;
+              const label = c.action === 'bulk_update'
+                  ? `${(c.uids || []).length} entries`
+                  : `"${escHtml(c.name || c.originalName || `Entry #${c.uid ?? '?'}`)}"`;
+              return `${statusIcon} **${actionText}**: ${icons[c.action] || '·'} ${act} ${label} in \`${escHtml(c.worldName || '?')}\``;
           });
 
           if (afterMsgId && addHistoryToSwipe(afterMsgId, newLines)) return;
@@ -4137,656 +5518,321 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
   }
 
   async function applyLBChanges(changes, afterMsgId = null) {
-      console.log(`[${EXT_DISPLAY}] applyLBChanges: processing ${changes.length} change(s)`, JSON.parse(JSON.stringify(changes)));
-      const bookCache = {};
-      const successfulChanges =[];
-
-      for (const change of changes) {
-          let { bookName, data, origEntry } = await resolveLBChangeTarget(change);
-
-          if (change.worldName && change.action !== 'delete') {
-              const activeBooks = getActiveLorebookNames();
-              
-              if (!activeBooks.includes(change.worldName)) {
-                  await bindNewLorebookToCharacter(change.worldName);
-                  
-                  const resolved = await resolveLBChangeTarget(change);
-                  bookName = resolved.bookName;
-                  data = resolved.data;
-                  origEntry = resolved.origEntry;
-              }
-          }
-
-          if (!data) {
-              const msg = `Lorebook not found: "${change.worldName || '(empty)'}" — is it active in this chat?`;
-              toastr.error(`[LB] ${msg}`, EXT_DISPLAY, { timeOut: 10000 });
-              console.error(`[${EXT_DISPLAY}] applyLBChanges: ${msg}`, change);
-              continue;
-          }
-          if (!bookName) {
-              toastr.error(`[LB] Could not resolve book name for change: "${change.name || change.uid || '?'}"`, EXT_DISPLAY, { timeOut: 10000 });
-              continue;
-          }
-
-          if (change.action === 'add' && data) {
-              const exists = Object.values(data.entries).find(e => e.comment && e.comment.toLowerCase() === (change.name || '').toLowerCase());
-              if (exists) {
-                  _dbgAdd('LB_ADD_CONVERTED_TO_EDIT', { bookName, change, originalUid: exists.uid });
-                  change.action = 'edit';
-                  change.uid = exists.uid;
-                  origEntry = exists;
-              }
-          }
-
-          if (change.action === 'add') {
-              const uids = Object.keys(data.entries).map(Number);
-              const newUid = uids.length ? Math.max(...uids) + 1 : 1;
-              const isOutlet = !!(change.outlet || change.outlet_name);
-              const outletName = (change.outlet_name || '').trim();
-              const addTriggers = isOutlet ? [] : (Array.isArray(change.triggers) ? change.triggers : []);
-              const autoConstant = !isOutlet && (addTriggers.length === 0) && change.constant !== false;
-              data.entries[newUid] = {
-                  uid: newUid,
-                  key: addTriggers,
-                  keysecondary: [],
-                  content: change.content || '',
-                  comment: change.name || '',
-                  disable: false,
-                  selective: false,
-                  constant: !isOutlet && (change.constant === true || autoConstant),
-                  position: isOutlet ? 7 : (change.position ?? 0),
-                  displayIndex: newUid,
-                  automation_id: outletName,
-                  outletName: outletName,
-                  group: change.group || (isOutlet ? outletName : ''),
-                  role: null,
-                  extensions: {
-                      outlet_name: outletName
-                  }
-              };
-              bookCache[bookName] = data;
-              wiCache[bookName] = data;
-              successfulChanges.push(change);
-          } else if (change.action === 'edit') {
-              if (!origEntry) {
-                  toastr.error(`[LB] Entry not found for edit: "${change.name || change.uid || '?'}" in "${bookName}"`, EXT_DISPLAY, { timeOut: 10000 });
-                  continue;
-              }
-              if (change.name !== undefined) origEntry.comment = change.name;
-              if (change.triggers !== null && change.triggers !== undefined) {
-                  origEntry.key = change.triggers;
-                  if (change.triggers.length === 0 && origEntry.key.length === 0 && change.constant !== false) origEntry.constant = true;
-              }
-              if (change.content !== undefined) origEntry.content = change.content;
-              if (change.constant !== undefined) origEntry.constant = !!change.constant;
-              if (change.outlet !== undefined || change.outlet_name !== undefined) {
-                  const oName = (change.outlet_name || '').trim();
-                  if (!origEntry.extensions) origEntry.extensions = {};
-                  if (change.outlet || oName) {
-                      origEntry.position = 7;
-                      origEntry.automation_id = oName;
-                      origEntry.outletName = oName;
-                      origEntry.group = oName;
-                      origEntry.constant = false;
-                      origEntry.extensions.outlet_name = oName;
-                  } else {
-                      origEntry.position = change.position ?? 0;
-                      origEntry.automation_id = '';
-                      origEntry.outletName = '';
-                      origEntry.group = '';
-                      origEntry.extensions.outlet_name = '';
-                  }
-              }
-              bookCache[bookName] = data;
-              wiCache[bookName] = data;
-              successfulChanges.push(change);
-          } else if (change.action === 'patch') {
-              if (!origEntry) {
-                  toastr.error(`[LB] Entry not found for patch: "${change.name || change.uid || '?'}" in "${bookName}"`, EXT_DISPLAY, { timeOut: 10000 });
-                  continue;
-              }
-              let current = origEntry.content || '';
-              let allMatched = true;
-              for (const patch of (change.patches || [])) {
-                  const { result, matched } = applySearchReplaceToField(current, patch.search || '', patch.replace || '');
-                  if (!matched) {
-                      toastr.warning(`[LB] SEARCH not found in "${origEntry.comment}": "${(patch.search || '').slice(0, 60)}"`, EXT_DISPLAY, { timeOut: 8000 });
-                      allMatched = false;
-                      break;
-                  }
-                  current = result;
-              }
-              if (!allMatched) continue;
-              origEntry.content = current;
-              if (change.name !== undefined) origEntry.comment = change.name;
-              if (change.triggers !== null && change.triggers !== undefined) {
-                  origEntry.key = change.triggers;
-                  if (change.triggers.length === 0 && change.constant !== false) origEntry.constant = true;
-              }
-              if (change.constant !== undefined) origEntry.constant = !!change.constant;
-              bookCache[bookName] = data;
-              wiCache[bookName] = data;
-              successfulChanges.push(change);
-          } else if (change.action === 'prepend' || change.action === 'append') {
-              if (!origEntry) continue;
-              let current = origEntry.content || '';
-              origEntry.content = change.action === 'prepend' ? (change.content || '') + current : current + (change.content || '');
-              if (change.name !== undefined) origEntry.comment = change.name;
-              if (change.triggers !== null && change.triggers !== undefined) {
-                  origEntry.key = change.triggers;
-                  if (change.triggers.length === 0 && change.constant !== false) origEntry.constant = true;
-              }
-              if (change.constant !== undefined) origEntry.constant = !!change.constant;
-              bookCache[bookName] = data;
-              wiCache[bookName] = data;
-              successfulChanges.push(change);
-          } else if (change.action === 'delete') {
-              if (!origEntry) continue;
-              delete data.entries[origEntry.uid];
-              bookCache[bookName] = data;
-              wiCache[bookName] = data;
-              successfulChanges.push(change);
+      const result = await applyLBChangesEngine(changes, { createMissingBook: true });
+      if (result.failed.length > 0) {
+          for (const f of result.failed.slice(0, 3)) {
+              toastr.warning(`[LB] ${f.error}`, EXT_DISPLAY, { timeOut: 8000 });
           }
       }
-
-      if (changes.length > 0 && !Object.keys(bookCache).length) {
-          toastr.warning('[LB] No changes were applied — see browser console (F12) for details', EXT_DISPLAY, { timeOut: 10000 });
-          return;
+      if (result.applied.length > 0) {
+          recordStat(SM.lb, result.applied.length);
+          logLBHistoryChanges(result.applied.map(a => a.change), 'Accepted', afterMsgId);
       }
+      return result;
+  }
 
-      for (const [name, data] of Object.entries(bookCache)) {
-          try {
-              await saveWorldInfoBook(name, data);
-          } catch (e) {
-              toastr.error(`[LB] Save failed for "${name}": ${e.message}`, EXT_DISPLAY, { timeOut: 12000 });
-          }
+  function _summarizeLBChange(c) {
+      const parts = [];
+      if (c.worldName) parts.push(`in ${getDisplayName(c.worldName)}`);
+      if (c.action === 'bulk_update') {
+          parts.push(`UIDs: ${(c.uids || []).slice(0, 8).join(', ')}${(c.uids || []).length > 8 ? ` (+${c.uids.length - 8})` : ''}`);
+          const setKeys = Object.entries(c.set || {}).map(([k, v]) => `${k}=${JSON.stringify(v)}`);
+          if (setKeys.length) parts.push(setKeys.join(', '));
+      } else {
+          if (c.uid != null) parts.push(`uid #${c.uid}`);
+          if (Array.isArray(c.triggers) && c.triggers.length) parts.push(`keys: ${c.triggers.slice(0, 4).join(', ')}`);
+          if (c.constant) parts.push('constant');
+          if (c.disable) parts.push('disabled');
+          if (c.outlet || c.outlet_name) parts.push(`outlet: ${c.outlet_name || '(auto)'}`);
+          if (c.order !== undefined) parts.push(`order ${c.order}`);
+          if (c.position !== undefined) parts.push(`pos ${c.position}`);
+          if (c.depth !== undefined) parts.push(`depth ${c.depth}`);
+          if (c.probability !== undefined) parts.push(`prob ${c.probability}%`);
       }
+      return parts.join(' · ');
+  }
 
-      if (successfulChanges.length > 0) {
-          recordStat(SM.lb, successfulChanges.length);
-          logLBHistoryChanges(successfulChanges, 'Accepted', afterMsgId);
+  function _previewLBChange(c) {
+      if (c.action === 'bulk_update') {
+          const setStr = Object.entries(c.set || {}).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join(', ');
+          return `Apply to ${(c.uids || []).length} entries: ${setStr}`;
       }
+      if (c.action === 'patch' && Array.isArray(c.patches) && c.patches.length) {
+          const first = c.patches[0];
+          return `${c.patches.length} patch(es): "${(first.search || first.anchor || '').slice(0, 60)}" → "${(first.replace || '').slice(0, 60)}"`;
+      }
+      if (c.content) {
+          const s = String(c.content);
+          return s.length > 160 ? s.slice(0, 160) + '…' : s;
+      }
+      return '';
   }
 
   function renderProposalCard(changes, msgEl) {
       if (!changes?.length) return;
-      _dbgAdd('LB_PROPOSAL_CARD_RENDER', { msgId: msgEl.dataset.id, changesCount: changes.length });
+      const msgId = msgEl.dataset.id;
+      _dbgAdd('LB_PROPOSAL_CARD_RENDER', { msgId, changesCount: changes.length });
 
-      document.querySelector(`.scp-lb-proposal-card[data-for="${msgEl.dataset.id}"]`)?.remove();
+      document.querySelector(`.scp-lb-proposal-card[data-for="${msgId}"]`)?.remove();
 
-      const editableChanges = changes.map(c => ({ ...c }));
-      const itemStates = editableChanges.map(() => 'pending');
-      const actionLabels = { add: '+ Add', edit: '✎ Edit', patch: '✂ Patch', prepend: '⬆ Prepend', append: '⬇ Append', delete: '✕ Remove' };
+      const actionLabels = {
+          add: '+ Add',
+          edit: '✎ Edit',
+          update: '⚙ Update',
+          bulk_update: '⚙ Bulk',
+          patch: '✂ Patch',
+          prepend: '⬆ Prepend',
+          append: '⬇ Append',
+          delete: '✕ Delete',
+      };
 
-      const card = document.createElement('div');
-      card.className = 'scp-lb-proposal-card';
-      card.dataset.for = msgEl.dataset.id;
-      card.style.margin = '8px 0 0 0';
+      const items = changes.map((c, idx) => {
+          const copy = { ...c };
+          const title = copy.action === 'bulk_update'
+              ? `Bulk update (${(copy.uids || []).length} entries)`
+              : (copy.name || copy.originalName || `Entry #${copy.uid ?? '?'}`);
+          return {
+              id: `lb_${idx}`,
+              action: copy.action || 'edit',
+              actionLabel: actionLabels[copy.action] || (copy.action || 'edit').toUpperCase(),
+              title,
+              subtitle: _summarizeLBChange(copy),
+              preview: _previewLBChange(copy),
+              selected: true,
+              hasDiff: ['edit', 'update', 'patch', 'prepend', 'append'].includes(copy.action),
+              data: copy,
+          };
+      });
 
-      const syncBlockToMessage = () => {
+      const syncPendingToMessage = (remainingChanges) => {
           const session = getCurrentSession();
-          const msg = session.messages.find(m => m.id === card.dataset.for);
+          const msg = session.messages.find(m => m.id === msgId);
           if (!msg) return;
-          const pending = editableChanges.filter((_, i) => itemStates[i] === 'pending');
           const stripped = stripLBChangesBlock(msg.content);
-          if (pending.length === 0) {
-              msg.content = stripped;
-          } else {
-              msg.content = stripped + '\n\n' + reconstructLBChangesBlock(pending);
-          }
+          msg.content = remainingChanges.length === 0
+              ? stripped
+              : stripped + '\n\n' + reconstructLBChangesBlock(remainingChanges);
           if (msg.swipes) msg.swipes[msg.swipeIndex || 0].content = msg.content;
           saveSessionsToMetadata();
       };
 
-      const getPendingCount = () => itemStates.filter(s => s === 'pending').length;
-      const getAppliedCount = () => itemStates.filter(s => s === 'applied').length;
-      const checkAllResolved = () => { if (getPendingCount() === 0) { syncBlockToMessage(); card.remove(); } };
+      // Track remaining pending changes & book backups for 1-click Undo.
+      let pendingSet = new Set(items.map(it => it.id));
+      let lastBackupsByBook = {};
 
-      const header = document.createElement('div');
-      header.className = 'scp-lb-proposal-header';
-      const headerLeft = document.createElement('div');
-      headerLeft.style.cssText = 'display:flex;align-items:center;gap:8px;flex:1;min-width:0';
-      headerLeft.innerHTML = `<span class="scp-lb-proposal-icon">${I.book}</span><span class="scp-lb-proposal-title">Proposed Lorebook Changes</span>`;
-
-      const countBadge = document.createElement('span');
-      countBadge.className = 'scp-lb-proposal-count';
-      countBadge.textContent = `${editableChanges.length} pending`;
-      headerLeft.appendChild(countBadge);
-
-      const dismissBtn = document.createElement('button');
-      dismissBtn.className = 'scp-lb-proposal-dismiss';
-      dismissBtn.innerHTML = I.x; dismissBtn.title = 'Dismiss';
-      dismissBtn.addEventListener('click', () => {
-          const dismissedChanges = editableChanges.filter((_, i) => itemStates[i] === 'pending');
-          _dbgAdd('LB_PROPOSAL_ACTION', { action: 'dismissed', msgId: card.dataset.for, dismissedCount: dismissedChanges.length });
-          if (dismissedChanges.length > 0) logLBHistoryChanges(dismissedChanges, 'Dismissed', card.dataset.for);
-          itemStates.forEach((s, i) => { if (s === 'pending') itemStates[i] = 'dismissed'; });
-          syncBlockToMessage(); card.remove();
-      });
-
-      header.appendChild(headerLeft); header.appendChild(dismissBtn);
-
-      const list = document.createElement('div');
-      list.className = 'scp-lb-proposal-list';
-      const itemEls = [];
-
-      editableChanges.forEach((c, ci) => {
-          const item = document.createElement('div');
-          item.className = `scp-lb-proposal-item scp-lb-proposal-${c.action || 'edit'}`;
-
-          const itemHeader = document.createElement('div');
-          itemHeader.className = 'scp-lb-proposal-item-header';
-
-          const itemMeta = document.createElement('div');
-          itemMeta.style.cssText = 'display:flex;align-items:center;gap:8px;flex:1;min-width:0;flex-wrap:wrap';
-          itemMeta.innerHTML = `<span class="scp-lb-proposal-action">${escHtml(actionLabels[c.action] || c.action || '?')}</span><span class="scp-lb-proposal-name scp-lb-pn-target">${escHtml(c.name || c.originalName || `Entry #${c.uid || '?'}`)}</span>${c.constant ? '<span class="scp-lb-src-badge scp-lb-src-global" style="font-size:9px;padding:1px 5px" title="Constant entry">★</span>' : ''}`;
-
-          const warnEl = document.createElement('div');
-          warnEl.style.cssText = 'font-size:10px;color:var(--scp-danger);margin-top:4px;width:100%;display:none;cursor:pointer;';
-          warnEl.title = 'Click to open the edit panel and fix manually';
-          itemMeta.appendChild(warnEl);
-
-          const _activeBooks = getActiveLorebookNames();
-          const _currentBook = editableChanges[ci].worldName || '';
-
-          const worldDd = document.createElement('div');
-          worldDd.className = 'scp-lb-proposal-world-dd';
-
-          const worldTrigger = document.createElement('button');
-          worldTrigger.className = 'scp-lb-proposal-world-trigger';
-          worldTrigger.type = 'button';
-
-          const worldTriggerText = document.createElement('span');
-          worldTriggerText.className = 'scp-lb-proposal-world-trigger-text';
-          worldTriggerText.textContent = `in ${getDisplayName(_currentBook) || '?'}`;
-
-          const worldChevronEl = document.createElement('span');
-          worldChevronEl.className = 'scp-lb-proposal-world-chevron';
-          worldChevronEl.innerHTML = I.chevron;
-
-          worldTrigger.appendChild(worldTriggerText);
-          worldTrigger.appendChild(worldChevronEl);
-
-          const worldPanel = document.createElement('div');
-          worldPanel.className = 'scp-lb-proposal-world-panel';
-
-          let _selectedBook = _currentBook;
-
-          const buildWorldPanelItems = (items) => {
-              worldPanel.innerHTML = '';
-              if (!items.length) {
-                  const empty = document.createElement('div');
-                  empty.className = 'scp-lb-proposal-world-empty';
-                  empty.textContent = 'No active lorebooks';
-                  worldPanel.appendChild(empty);
+      const card = createGroupedProposalCard({
+          cardClass: 'scp-lb-proposal-card',
+          msgId,
+          iconHtml: I.book,
+          title: 'Proposed Lorebook Changes',
+          items,
+          onDiff: async (item) => {
+              const c = item.data;
+              const { origEntry } = await resolveLBChangeTarget(c);
+              if (!origEntry) {
+                  toastr.warning('Could not find original entry to compare against.', EXT_DISPLAY);
+                  return;
               }
-              items.forEach(name => {
-                  const item2 = document.createElement('div');
-                  item2.className = `scp-lb-proposal-world-item${name === _selectedBook ? ' active' : ''}`;
-                  item2.dataset.value = name;
-                  item2.innerHTML = `<span class="scp-lb-proposal-world-item-dot"></span><span>${getDisplayName(name)}</span>`;
-                  item2.addEventListener('click', () => selectBook(name));
-                  worldPanel.appendChild(item2);
-              });
-              if (c.action === 'add') {
-                  const sep = document.createElement('div'); sep.className = 'scp-lb-proposal-world-sep';
-                  worldPanel.appendChild(sep);
-                  const newItem = document.createElement('div');
-                  newItem.className = 'scp-lb-proposal-world-item scp-lb-proposal-world-new';
-                  newItem.innerHTML = `<span>${I.plus}</span><span>Create new lorebook…</span>`;
-                  newItem.addEventListener('click', async () => {
-                      worldPanel.classList.remove('open'); worldTrigger.classList.remove('open');
-                      const name = await showCustomDialog({ type: 'prompt', title: 'New Lorebook Name', message: 'Enter name for the new lorebook:', placeholder: 'My Lorebook' });
-                      if (name?.trim()) {
-                          const n = name.trim();
-                          if (!_activeBooks.includes(n)) _activeBooks.push(n);
-                          buildWorldPanelItems(_activeBooks);
-                          selectBook(n);
-                      }
-                  });
-                  worldPanel.appendChild(newItem);
+              openDiffModal(c, origEntry);
+          },
+          renderEditPanel: (item, container) => {
+              const c = item.data;
+              if (c.action === 'delete') {
+                  container.textContent = 'This item will delete the target entry (pre-write backup is saved for 1-click Undo).';
+                  return;
               }
-          };
-
-          const _validateBookEntry = async (bookName) => {
-              worldTrigger.classList.add('loading');
-              const checkChange = { ...editableChanges[ci], worldName: bookName };
-              if (bookName !== editableChanges[ci].worldName) delete checkChange.uid;
-              
-              const resolved = await resolveLBChangeTarget(checkChange, true);
-              worldTrigger.classList.remove('loading');
-
-              const found = !!resolved.origEntry;
-              if (found) {
-                  const orig = resolved.origEntry;
-                  const n = orig.comment || `Entry #${orig.uid}`;
-                  editableChanges[ci].originalName = n;
-                  if (!editableChanges[ci].name) editableChanges[ci].name = n;
-                  
-                  const nameEl = item.querySelector('.scp-lb-pn-target');
-                  if (nameEl) nameEl.textContent = n;
-
-                  const nameInput = item.querySelector('.scp-lb-name-input');
-                  if (nameInput && !nameInput.value) nameInput.value = n;
-
-                  if (editableChanges[ci].triggers === null) {
-                      const origKeys = orig.key || [];
-                      editableChanges[ci].triggers = [...origKeys];
-                      const tEl = item.querySelector('.scp-lb-proposal-triggers');
-                      if (tEl) tEl.textContent = origKeys.length ? `Keys: ${origKeys.join(', ')}` : 'Keys: none';
-                      const tInput = item.querySelector('.scp-lb-trig-input');
-                      if (tInput && !tInput.value) { tInput.value = origKeys.join(', '); tInput.placeholder = ''; }
-                  }
-              }
-
-              if (found && resolved.bookName && resolved.bookName !== bookName) {
-                  editableChanges[ci].worldName = resolved.bookName;
-                  _selectedBook = resolved.bookName;
-                  worldPanel.querySelectorAll('.scp-lb-proposal-world-item').forEach(el => el.classList.toggle('active', el.dataset.value === resolved.bookName));
-                  worldTriggerText.textContent = `in ${getDisplayName(resolved.bookName)}`;
-                  toastr.info(`Entry found in "<b>${escHtml(getDisplayName(resolved.bookName))}</b>" instead — lorebook switched automatically.`, EXT_DISPLAY, { escapeHtml: false });
-              } else {
-                  worldTriggerText.textContent = found ? `in ${getDisplayName(bookName)}` : `in ${getDisplayName(bookName)} ⚠`;
-              }
-
-              let isValid = found;
-              let reason = found ? '' : 'Entry not found in selected lorebook';
-              if (found && editableChanges[ci].action === 'patch') {
-                  const orig = resolved.origEntry;
-                  let current = orig?.content || '';
-                  for (const patch of (editableChanges[ci].patches || [])) {
-                      const { result, matched } = applySearchReplaceToField(current, patch.search || patch.anchor || '', patch.replace || '');
-                      if (!matched) { isValid = false; reason = `ANCHOR not found: "${(patch.search || patch.anchor || '').slice(0, 40)}..."`; break; }
-                      current = result;
-                  }
-              }
-
-              if (!isValid) {
-                  applyItemBtn.disabled = true; applyItemBtn.title = reason;
-                  item.style.borderLeftColor = 'var(--scp-danger)';
-                  warnEl.textContent = `⚠ ${reason}`; warnEl.style.display = 'block';
-              } else {
-                  applyItemBtn.disabled = false; applyItemBtn.title = 'Apply this change';
-                  item.style.borderLeftColor = ''; warnEl.style.display = 'none';
-              }
-              worldTrigger.classList.toggle('warn', !found);
-          };
-
-          const selectBook = async (name) => {
-              _selectedBook = name;
-              editableChanges[ci].worldName = name;
-              worldTriggerText.textContent = `in ${getDisplayName(name)}`;
-              worldTrigger.classList.remove('warn');
-              worldPanel.querySelectorAll('.scp-lb-proposal-world-item').forEach(el => el.classList.toggle('active', el.dataset.value === name));
-              worldPanel.classList.remove('open'); worldTrigger.classList.remove('open');
-              if (c.action !== 'add') await _validateBookEntry(name);
-          };
-
-          worldTrigger.addEventListener('click', e => {
-              e.stopPropagation();
-              const isOpen = worldPanel.classList.contains('open');
-              document.querySelectorAll('.scp-lb-proposal-world-panel.open').forEach(p => { p.classList.remove('open'); p.previousElementSibling?.classList.remove('open'); });
-              if (!isOpen) {
-                  const rect = worldTrigger.getBoundingClientRect();
-                  worldPanel.style.top = `${rect.bottom + 4}px`; worldPanel.style.left = `${rect.left}px`;
-                  worldPanel.classList.add('open'); worldTrigger.classList.add('open');
-              }
-          });
-
-          const _allBooks = [..._activeBooks];
-          if (_currentBook && !_activeBooks.includes(_currentBook)) _allBooks.unshift(_currentBook);
-          buildWorldPanelItems(_allBooks);
-          worldDd.appendChild(worldTrigger); worldDd.appendChild(worldPanel);
-
-          const itemBtns = document.createElement('div');
-          itemBtns.className = 'scp-lb-proposal-item-btns';
-
-          let editToggleBtn = null;
-          if (c.action !== 'delete') {
-              editToggleBtn = document.createElement('button');
-              editToggleBtn.className = 'scp-lb-proposal-edit-toggle';
-              editToggleBtn.title = 'Edit before applying'; editToggleBtn.textContent = '✎';
-              itemBtns.appendChild(editToggleBtn);
-          }
-
-          if (['edit', 'patch', 'prepend', 'append'].includes(c.action)) {
-              const diffBtn = document.createElement('button');
-              diffBtn.className = 'scp-lb-proposal-diff-btn';
-              diffBtn.title = 'View diff'; diffBtn.innerHTML = I.diff;
-              diffBtn.addEventListener('click', async e => {
-                  e.stopPropagation();
-                  const change = editableChanges[ci];
-                  const { origEntry } = await resolveLBChangeTarget(change);
-                  if (!origEntry) { toastr.warning('Could not find original entry to compare against.', EXT_DISPLAY); return; }
-                  openDiffModal(change, origEntry);
-              });
-              itemBtns.appendChild(diffBtn);
-          }
-
-          const closeEditPanel = () => {
-              const editPanel = item.querySelector('.scp-lb-proposal-edit-panel');
-              if (editPanel && editPanel.style.display !== 'none') {
-                  editPanel.style.display = 'none';
-                  if (previewEl) previewEl.style.display = '';
-                  if (triggersEl) triggersEl.style.display = '';
-                  if (editToggleBtn) editToggleBtn.classList.remove('active');
-              }
-          };
-
-          const applyItemBtn = document.createElement('button');
-          applyItemBtn.className = 'scp-lb-proposal-item-apply';
-          applyItemBtn.title = 'Apply this change'; applyItemBtn.textContent = '✓';
-          applyItemBtn.addEventListener('click', async e => {
-              e.stopPropagation();
-              if (itemStates[ci] !== 'pending') return;
-              closeEditPanel();
-              applyItemBtn.disabled = true; applyItemBtn.textContent = '…';
-              try {
-                  await applyLBChanges([editableChanges[ci]], card.dataset.for);
-                  itemStates[ci] = 'applied'; item.classList.add('scp-lb-item-applied');
-                  itemBtns.querySelectorAll('button').forEach(b => { b.disabled = true; });
-                  updateCountBadge(); updateFooterBtns(); syncBlockToMessage(); checkAllResolved();
-                  toastr.success('[LB] Change applied.', EXT_DISPLAY);
-              } catch (err) {
-                  toastr.error(`Failed: ${err.message}`, EXT_DISPLAY);
-                  applyItemBtn.disabled = false; applyItemBtn.textContent = '✓';
-              }
-          });
-
-          const rejectItemBtn = document.createElement('button');
-          rejectItemBtn.className = 'scp-lb-proposal-item-reject';
-          rejectItemBtn.title = 'Reject this change'; rejectItemBtn.textContent = '✕';
-          rejectItemBtn.addEventListener('click', e => {
-              e.stopPropagation();
-              if (itemStates[ci] !== 'pending') return;
-              closeEditPanel(); itemStates[ci] = 'rejected';
-              item.classList.add('scp-lb-item-rejected');
-              itemBtns.querySelectorAll('button').forEach(b => { b.disabled = true; });
-              logLBHistoryChanges([editableChanges[ci]], 'Rejected', card.dataset.for);
-              updateCountBadge(); updateFooterBtns(); syncBlockToMessage(); checkAllResolved();
-          });
-
-          itemBtns.appendChild(applyItemBtn); itemBtns.appendChild(rejectItemBtn);
-          itemHeader.appendChild(itemMeta); itemHeader.appendChild(itemBtns);
-          item.appendChild(itemHeader); item.appendChild(worldDd);
-
-          let previewEl = null, triggersEl = null;
-          if (c.content) {
-              previewEl = document.createElement('div');
-              previewEl.className = 'scp-lb-proposal-preview';
-              const isLong = c.content.length > 120;
-              previewEl.textContent = isLong ? c.content.slice(0, 120) + '…' : c.content;
-              if (isLong) {
-                  let _expanded = false;
-                  previewEl.title = 'Click to expand'; previewEl.style.cursor = 'pointer';
-                  previewEl.addEventListener('click', e => {
-                      e.stopPropagation();
-                      if (window.getSelection()?.toString()) return;
-                      _expanded = !_expanded;
-                      previewEl.textContent = _expanded ? c.content : c.content.slice(0, 120) + '…';
-                      previewEl.style.whiteSpace = _expanded ? 'pre-wrap' : '';
-                  });
-              }
-              item.appendChild(previewEl);
-          }
-          if (c.triggers !== null && c.triggers?.length) {
-              triggersEl = document.createElement('div'); triggersEl.className = 'scp-lb-proposal-triggers';
-              triggersEl.textContent = 'Keys: ' + c.triggers.join(', '); item.appendChild(triggersEl);
-          } else if (c.triggers === null) {
-              triggersEl = document.createElement('div'); triggersEl.className = 'scp-lb-proposal-triggers';
-              triggersEl.style.opacity = '0.5'; triggersEl.textContent = 'Keys: keep original'; item.appendChild(triggersEl);
-          }
-
-          if (c.action !== 'delete') {
-              const editPanel = document.createElement('div');
-              editPanel.className = 'scp-lb-proposal-edit-panel';
-              editPanel.style.display = 'none';
-
-              const mkRow = (labelHtml, el) => {
-                  const row = document.createElement('div'); row.className = 'scp-lb-pe-row';
-                  const lbl = document.createElement('label'); lbl.className = 'scp-lb-pe-label'; lbl.innerHTML = labelHtml;
-                  row.appendChild(lbl); row.appendChild(el); return row;
+              const mkRow = (labelText, el) => {
+                  const row = document.createElement('div');
+                  row.className = 'scp-lb-pe-row';
+                  const lbl = document.createElement('label');
+                  lbl.className = 'scp-lb-pe-label';
+                  lbl.textContent = labelText;
+                  row.append(lbl, el);
+                  return row;
               };
 
+              const activeBooks = getActiveLorebookNames();
+              const bookSelect = document.createElement('select');
+              bookSelect.className = 'scp-lb-pe-input';
+              const opts = [...new Set([c.worldName, ...activeBooks].filter(Boolean))];
+              for (const b of opts) {
+                  const o = document.createElement('option');
+                  o.value = b;
+                  o.textContent = getDisplayName(b);
+                  if (b === c.worldName) o.selected = true;
+                  bookSelect.appendChild(o);
+              }
+              bookSelect.addEventListener('change', () => { c.worldName = bookSelect.value; });
+              container.appendChild(mkRow('Lorebook', bookSelect));
+
+              if (c.action === 'bulk_update') {
+                  const uidsInp = document.createElement('input');
+                  uidsInp.type = 'text';
+                  uidsInp.className = 'scp-lb-pe-input';
+                  uidsInp.value = (c.uids || []).join(', ');
+                  uidsInp.addEventListener('input', () => {
+                      c.uids = uidsInp.value.split(',').map(s => Number(s.trim())).filter(Number.isFinite);
+                  });
+                  container.appendChild(mkRow('UIDs', uidsInp));
+
+                  const setTa = document.createElement('textarea');
+                  setTa.className = 'scp-lb-pe-textarea';
+                  setTa.rows = 3;
+                  setTa.value = JSON.stringify(c.set || {}, null, 2);
+                  setTa.addEventListener('input', () => {
+                      try { c.set = JSON.parse(setTa.value); } catch (_) {}
+                  });
+                  container.appendChild(mkRow('Fields (JSON)', setTa));
+                  return;
+              }
+
               const nameInput = document.createElement('input');
-              nameInput.type = 'text'; nameInput.className = 'scp-lb-pe-input scp-lb-name-input';
+              nameInput.type = 'text';
+              nameInput.className = 'scp-lb-pe-input';
               nameInput.value = c.name || '';
-              nameInput.addEventListener('input', () => { editableChanges[ci].name = nameInput.value; });
-              editPanel.appendChild(mkRow('Name', nameInput));
+              nameInput.addEventListener('input', () => { c.name = nameInput.value; });
+              container.appendChild(mkRow('Name', nameInput));
 
               const trigInput = document.createElement('input');
-              trigInput.type = 'text'; trigInput.className = 'scp-lb-pe-input scp-lb-trig-input';
+              trigInput.type = 'text';
+              trigInput.className = 'scp-lb-pe-input';
               trigInput.value = Array.isArray(c.triggers) ? c.triggers.join(', ') : '';
+              trigInput.placeholder = c.triggers === null ? '(keep existing)' : 'comma-separated keywords';
               trigInput.addEventListener('input', () => {
-                  const val = trigInput.value.trim();
-                  editableChanges[ci].triggers = val === '' ? [] : val.split(',').map(t => t.trim()).filter(Boolean);
+                  const v = trigInput.value.trim();
+                  c.triggers = v === '' ? null : v.split(',').map(s => s.trim()).filter(Boolean);
               });
-              editPanel.appendChild(mkRow('Keys', trigInput));
+              container.appendChild(mkRow('Keys', trigInput));
 
               if (c.action === 'patch') {
-                  const rebuildPatches = () => {
-                      const existing = editPanel.querySelector('.scp-lb-patches-wrap');
-                      if (existing) existing.remove();
-                      const patchWrap = document.createElement('div');
-                      patchWrap.className = 'scp-lb-patches-wrap';
-                      patchWrap.style.cssText = 'display:flex;flex-direction:column;gap:8px;margin-top:4px';
-                      (editableChanges[ci].patches || []).forEach((patch, pi) => {
-                          const searchTa = document.createElement('textarea');
-                          searchTa.className = 'scp-lb-pe-textarea'; searchTa.rows = 2; searchTa.value = patch.search || '';
-                          searchTa.addEventListener('input', () => { editableChanges[ci].patches[pi].search = searchTa.value; });
-                          const replaceTa = document.createElement('textarea');
-                          replaceTa.className = 'scp-lb-pe-textarea'; replaceTa.rows = 3; replaceTa.value = patch.replace || '';
-                          replaceTa.addEventListener('input', () => { editableChanges[ci].patches[pi].replace = replaceTa.value; });
-                          patchWrap.appendChild(mkRow('Anchor (range)', searchTa));
-                          patchWrap.appendChild(mkRow('Replace', replaceTa));
-                      });
-                      editPanel.appendChild(patchWrap);
-                  };
-                  rebuildPatches();
+                  (c.patches || []).forEach((patch) => {
+                      const searchTa = document.createElement('textarea');
+                      searchTa.className = 'scp-lb-pe-textarea';
+                      searchTa.rows = 2;
+                      searchTa.value = patch.search || patch.anchor || '';
+                      searchTa.addEventListener('input', () => { patch.search = searchTa.value; });
+                      const replaceTa = document.createElement('textarea');
+                      replaceTa.className = 'scp-lb-pe-textarea';
+                      replaceTa.rows = 3;
+                      replaceTa.value = patch.replace || '';
+                      replaceTa.addEventListener('input', () => { patch.replace = replaceTa.value; });
+                      container.appendChild(mkRow('Anchor', searchTa));
+                      container.appendChild(mkRow('Replace', replaceTa));
+                  });
               } else {
                   const contentTa = document.createElement('textarea');
-                  contentTa.className = 'scp-lb-pe-textarea'; contentTa.value = c.content || '';
-                  contentTa.addEventListener('input', () => { editableChanges[ci].content = contentTa.value; });
-                  editPanel.appendChild(mkRow('Content', contentTa));
+                  contentTa.className = 'scp-lb-pe-textarea';
+                  contentTa.rows = 4;
+                  contentTa.value = c.content || '';
+                  contentTa.addEventListener('input', () => { c.content = contentTa.value; });
+                  container.appendChild(mkRow('Content', contentTa));
               }
 
-              const constWrap = document.createElement('label');
-              constWrap.className = 'scp-sp-check'; constWrap.style.marginTop = '6px';
-              const constCb = document.createElement('input');
-              constCb.type = 'checkbox'; constCb.checked = !!c.constant;
-              constCb.addEventListener('change', () => { editableChanges[ci].constant = constCb.checked; });
-              constWrap.appendChild(constCb); constWrap.appendChild(Object.assign(document.createElement('span'), { textContent: 'Constant (always inject)' }));
-              
-              const outletWrap = document.createElement('label');
-              outletWrap.className = 'scp-sp-check'; outletWrap.style.marginTop = '6px';
-              const outletCb = document.createElement('input');
-              outletCb.type = 'checkbox'; outletCb.checked = !!c.outlet;
-              outletWrap.appendChild(outletCb); outletWrap.appendChild(Object.assign(document.createElement('span'), { textContent: 'Outlet Entry' }));
+              // Compact row for Order / Depth / Position / Probability
+              const settingsRow = document.createElement('div');
+              settingsRow.style.cssText = 'display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:4px;';
+              const mkNum = (ph, key) => {
+                  const inp = document.createElement('input');
+                  inp.type = 'number';
+                  inp.className = 'scp-lb-pe-input';
+                  inp.placeholder = ph;
+                  if (c[key] !== undefined && c[key] !== null) inp.value = String(c[key]);
+                  inp.addEventListener('input', () => {
+                      if (inp.value === '') delete c[key];
+                      else c[key] = Number(inp.value);
+                  });
+                  return inp;
+              };
+              settingsRow.append(
+                  mkNum('Order', 'order'),
+                  mkNum('Depth', 'depth'),
+                  mkNum('Pos 0-7', 'position'),
+                  mkNum('Prob %', 'probability'),
+              );
+              container.appendChild(mkRow('Settings', settingsRow));
 
-              const outletNameRow = document.createElement('div');
-              outletNameRow.className = 'scp-lb-pe-row';
-              outletNameRow.style.display = c.outlet ? 'flex' : 'none';
-              const oNameInp = document.createElement('input');
-              oNameInp.type = 'text'; oNameInp.className = 'scp-lb-pe-input';
-              oNameInp.value = c.outlet_name || '';
-              oNameInp.placeholder = 'Outlet macro name...';
-              oNameInp.addEventListener('input', () => { editableChanges[ci].outlet_name = oNameInp.value; });
-              outletNameRow.innerHTML = '<label class="scp-lb-pe-label">Outlet Name</label>';
-              outletNameRow.appendChild(oNameInp);
+              const flagsWrap = document.createElement('div');
+              flagsWrap.style.cssText = 'display:flex;gap:12px;flex-wrap:wrap;margin-top:4px;';
+              const mkCb = (lbl, checked, onChange) => {
+                  const w = document.createElement('label');
+                  w.className = 'scp-sp-check';
+                  const cb = document.createElement('input');
+                  cb.type = 'checkbox';
+                  cb.checked = !!checked;
+                  cb.addEventListener('change', () => onChange(cb.checked));
+                  w.append(cb, Object.assign(document.createElement('span'), { textContent: lbl }));
+                  return w;
+              };
+              flagsWrap.append(
+                  mkCb('Constant', c.constant, v => { c.constant = v; }),
+                  mkCb('Disabled', c.disable, v => { c.disable = v; }),
+                  mkCb('Outlet', c.outlet || !!c.outlet_name, v => { c.outlet = v; }),
+              );
+              container.appendChild(flagsWrap);
+          },
+          onApply: async (selectedItems) => {
+              const selectedChanges = selectedItems.map(it => it.data);
+              const res = await applyLBChanges(selectedChanges, msgId);
 
-              outletCb.addEventListener('change', () => { 
-                  editableChanges[ci].outlet = outletCb.checked; 
-                  outletNameRow.style.display = outletCb.checked ? 'flex' : 'none';
-              });
+              // Map results back to their exact card item instances.
+              const changeToItem = new Map(selectedItems.map(it => [it.data, it]));
+              const appliedItems = [];
+              const failedItems = [];
+              const appliedDataSet = new Set();
 
-              editPanel.appendChild(constWrap);
-              editPanel.appendChild(outletWrap);
-              editPanel.appendChild(outletNameRow);
-
-              item.appendChild(editPanel);
-
-              if (editToggleBtn) {
-                  const toggleEditPanel = (e) => {
-                      e.stopPropagation();
-                      const isOpen = editPanel.style.display !== 'none';
-                      editPanel.style.display = isOpen ? 'none' : 'flex';
-                      if (previewEl) previewEl.style.display = isOpen ? '' : 'none';
-                      if (triggersEl) triggersEl.style.display = isOpen ? '' : 'none';
-                      editToggleBtn.classList.toggle('active', !isOpen);
-                  };
-                  editToggleBtn.addEventListener('click', toggleEditPanel);
-                  warnEl.addEventListener('click', (e) => { if (editPanel.style.display === 'none') toggleEditPanel(e); });
+              for (const a of res.applied) {
+                  const origItem = selectedItems.find(it => it.data === a.change)
+                      || selectedItems.find(it => it.data.action === a.change.action && it.data.name === a.change.name && it.data.worldName === a.change.worldName);
+                  if (origItem) {
+                      appliedItems.push({ item: origItem, summary: a.summary });
+                      appliedDataSet.add(origItem.id);
+                      pendingSet.delete(origItem.id);
+                  }
               }
-          }
-
-          list.appendChild(item);
-          itemEls.push(item);
-          if (c.action !== 'add' && itemStates[ci] === 'pending') _validateBookEntry(_selectedBook).catch(() => {});
-      });
-
-      const footer = document.createElement('div');
-      footer.className = 'scp-lb-proposal-footer';
-      const applyAllBtn = document.createElement('button');
-      applyAllBtn.className = 'scp-lb-proposal-apply'; applyAllBtn.textContent = 'Apply All';
-      const rejectAllBtn = document.createElement('button');
-      rejectAllBtn.className = 'scp-lb-proposal-reject'; rejectAllBtn.textContent = 'Reject All';
-
-      const updateCountBadge = () => { countBadge.textContent = getPendingCount() > 0 ? `${getPendingCount()} pending` : `${getAppliedCount()} applied`; };
-      const updateFooterBtns = () => {
-          applyAllBtn.style.display = getPendingCount() > 0 ? '' : 'none';
-          rejectAllBtn.style.display = getPendingCount() > 0 ? '' : 'none';
-      };
-
-      applyAllBtn.addEventListener('click', async () => {
-          const pending = editableChanges.filter((_, i) => itemStates[i] === 'pending');
-          if (!pending.length) return;
-          applyAllBtn.disabled = true; applyAllBtn.textContent = 'Applying…';
-          try {
-              await applyLBChanges(pending, card.dataset.for);
-              itemStates.forEach((s, i) => { if (s === 'pending') { itemStates[i] = 'applied'; itemEls[i].classList.add('scp-lb-item-applied'); itemEls[i].querySelectorAll('button').forEach(b => { b.disabled = true; }); } });
-              updateCountBadge(); updateFooterBtns(); checkAllResolved();
-              toastr.success(`[LB] ${pending.length} changes applied.`, EXT_DISPLAY);
-          } catch (e) {
-              toastr.error(`Failed: ${e.message}`, EXT_DISPLAY);
-              applyAllBtn.disabled = false; applyAllBtn.textContent = 'Apply All';
-          }
-      });
-
-      rejectAllBtn.addEventListener('click', () => {
-          const rejectedChanges = [];
-          itemStates.forEach((s, i) => {
-              if (s === 'pending') {
-                  itemStates[i] = 'rejected'; itemEls[i].classList.add('scp-lb-item-rejected');
-                  itemEls[i].querySelectorAll('button').forEach(b => { b.disabled = true; });
-                  rejectedChanges.push(editableChanges[i]);
+              for (const f of res.failed) {
+                  const origItem = changeToItem.get(f.change)
+                      || selectedItems.find(it => !appliedDataSet.has(it.id) && it.data.worldName === f.bookName);
+                  if (origItem) failedItems.push({ item: origItem, error: f.error });
               }
-          });
-          if (rejectedChanges.length > 0) logLBHistoryChanges(rejectedChanges, 'Rejected', card.dataset.for);
-          updateCountBadge(); updateFooterBtns(); checkAllResolved();
+
+              const remaining = items.filter(it => pendingSet.has(it.id)).map(it => it.data);
+              syncPendingToMessage(remaining);
+
+              lastBackupsByBook = { ...lastBackupsByBook, ...(res.backupsByBook || {}) };
+              const backupKeys = Object.keys(lastBackupsByBook);
+              if (appliedItems.length > 0) {
+                  toastr.success(`[LB] Applied ${appliedItems.length} change${appliedItems.length === 1 ? '' : 's'}.`, EXT_DISPLAY);
+              }
+
+              return {
+                  applied: appliedItems,
+                  failed: failedItems,
+                  backupId: backupKeys.length ? JSON.stringify(lastBackupsByBook) : null,
+              };
+          },
+          onUndo: async (backupToken) => {
+              let map = {};
+              try { map = JSON.parse(backupToken); } catch (_) { return false; }
+              let allOk = true;
+              for (const [bookName, bId] of Object.entries(map)) {
+                  const ok = await undoLorebookEdit(bookName, bId);
+                  if (!ok) allOk = false;
+              }
+              if (allOk) {
+                  toastr.info('[LB] Reverted lorebook changes from backup.', EXT_DISPLAY);
+              }
+              return allOk;
+          },
+          onDismiss: () => {
+              const dismissed = items.filter(it => pendingSet.has(it.id)).map(it => it.data);
+              _dbgAdd('LB_PROPOSAL_ACTION', { action: 'dismissed', msgId, dismissedCount: dismissed.length });
+              if (dismissed.length > 0) logLBHistoryChanges(dismissed, 'Dismissed', msgId);
+              pendingSet.clear();
+              syncPendingToMessage([]);
+          },
       });
 
-      footer.appendChild(applyAllBtn); footer.appendChild(rejectAllBtn);
-      card.appendChild(header); card.appendChild(list); card.appendChild(footer);
+      card.style.margin = '8px 0 0 0';
       const body = msgEl.querySelector('.scp-msg-body');
       if (body) body.insertBefore(card, body.querySelector('.scp-swipe-bar'));
       else msgEl.after(card);
@@ -4850,11 +5896,12 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       
       await Promise.all(activeNamesArray.map(name => fetchWorldInfoBook(name)));
       
-      const { ST_WorldInfo, ST_Utils } = await Promise.resolve().then(function () { return index; });
-      
+      const ST_WorldInfo = getHostWorldInfoModule();
+      const ST_Utils = getHostUtilsModule();
+
       // (G)
       const globalBooks = ST_WorldInfo?.selected_world_info || (ctx.worldInfoSettings?.globalSelect || []);
-          
+
       // (Ch)
       const chatMetadata = window.chat_metadata || ctx.chatMetadata || {};
       const chatBook = chatMetadata.world_info || null;
@@ -4863,36 +5910,39 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       const pu = window.power_user || ctx.powerUserSettings || {};
       let personaBook = pu.persona_description_lorebook || null;
       if (!personaBook) {
-          let personaId = window.user_avatar || ctx.user_avatar || ctx.userAvatar || ctx.personaId || ctx.activePersonaId || ctx.active_persona_id;
-          if (typeof personaId === 'object' && personaId !== null) personaId = personaId.avatarId || personaId.id;
+          const personaId = getActivePersonaId();
           if (personaId && pu.persona_descriptions?.[personaId]?.lorebook) {
               personaBook = pu.persona_descriptions[personaId].lorebook;
           }
       }
 
-      //(C) - Primary + Additional
+      // (C) - Active character (or active group members) only, avoiding O(all characters) scans
       const charBooks = new Set();
       const chars = window.characters || ctx.characters || [];
-      
-      chars.forEach((char, idx) => {
-          if (!char) return;
-          
-          if (char.data?.extensions?.world) {
-              charBooks.add(char.data.extensions.world);
-          }
-          
+      const targetIndices = [];
+      if (ctx.groupId && Array.isArray(ctx.groups)) {
+          const grp = ctx.groups.find(g => g.id === ctx.groupId);
+          const members = new Set(grp?.members || []);
+          chars.forEach((c, idx) => { if (c && members.has(c.avatar)) targetIndices.push(idx); });
+      } else if (ctx.characterId !== undefined && ctx.characterId !== null && chars[ctx.characterId]) {
+          targetIndices.push(ctx.characterId);
+      }
+
+      for (const idx of targetIndices) {
+          const char = chars[idx];
+          if (!char) continue;
+          if (char.data?.extensions?.world) charBooks.add(char.data.extensions.world);
           if (ST_WorldInfo?.world_info?.charLore && Array.isArray(ST_WorldInfo.world_info.charLore)) {
               let fileName = char.avatar ? char.avatar.replace(/\.[^/.]+$/, '') : null;
               if (ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
                   fileName = ST_Utils.getCharaFilename(idx);
               }
-              
               const charLore = ST_WorldInfo.world_info.charLore.find(e => e.name === fileName);
               if (charLore && Array.isArray(charLore.extraBooks)) {
                   charLore.extraBooks.forEach(b => charBooks.add(b));
               }
           }
-      });
+      }
 
       const getSourceInfo = (name) => {
           if (name === EMBEDDED_BOOK_KEY) return { cls: 'scp-lb-src-character', label: 'C', title: 'Embedded Character Lorebook' };
@@ -5467,10 +6517,6 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       if (!settings.charEditAIEnabled) return '';
       const baseFields = ['name', 'tags', 'description', 'personality', 'scenario', 'first_mes', 'mes_example', 'authors_note', 'alternate_greetings', 'system_prompt', 'post_history_instructions', 'creator_notes'];
       const fieldsList = baseFields.filter(k => k === 'name' || getEffectiveCharField(settings, k));
-      
-      if (settings.includeUserPersonality && !fieldsList.includes('user_persona')) {
-          fieldsList.push('user_persona');
-      }
       const enabledFields = fieldsList.join(', ') || 'all fields';
       
       const aeCharFields = settings.useAspectEvolutia ? _getAspectEvolutiaCharFields() : null;
@@ -5496,13 +6542,29 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       return _ensureWrapped(`${base}${evolutiaDocs}`, 'character_management');
   }
 
+  function getEffectiveCardGuideMode(settings) {
+      if (!settings?.charEditAIEnabled) return 'off';
+      if (settings.cardGuideMode === 'always' || settings.cardGuideMode === 'on_demand' || settings.cardGuideMode === 'off') {
+          return settings.cardGuideMode;
+      }
+      return settings.cardGuideEnabled === false ? 'off' : 'always';
+  }
+
+  function getCardCraftGuideText(settings) {
+      return (typeof settings?.cardGuidePrompt === 'string' && settings.cardGuidePrompt.trim())
+          ? settings.cardGuidePrompt.trim()
+          : DEFAULT_CARD_GUIDE_PROMPT.trim();
+  }
+
   // The card craft guide rides along with character editing: it only shapes how cards are
   // written and reviewed, so it is pointless (and costs tokens) when editing is off.
   function buildCardGuideInstructions(settings) {
-      if (!settings.charEditAIEnabled || !settings.cardGuideEnabled) return '';
-      const text = (typeof settings.cardGuidePrompt === 'string' && settings.cardGuidePrompt.trim())
-          ? settings.cardGuidePrompt : DEFAULT_CARD_GUIDE_PROMPT;
-      return _ensureWrapped(text, 'card_craft_guide');
+      const mode = getEffectiveCardGuideMode(settings);
+      if (mode === 'off') return '';
+      if (mode === 'on_demand') {
+          return `<card_craft_guide_available>\nBefore creating, reviewing, or heavily rewriting a character card, call the \`get_card_craft_guide\` tool to load the user's card-craft standards.\n</card_craft_guide_available>`;
+      }
+      return _ensureWrapped(getCardCraftGuideText(settings), 'card_craft_guide');
   }
 
   function _levenshtein(a, b) {
@@ -5646,9 +6708,157 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       return patches;
   }
 
+  function _normalizeStructuredOp(rawOp, defaultChar) {
+      if (!rawOp || typeof rawOp !== 'object') return null;
+      const charName = rawOp.char || rawOp.character || defaultChar || null;
+      const op = String(rawOp.op || rawOp.action || '').trim().toLowerCase();
+      const field = rawOp.field ? _normalizeFieldName(rawOp.field) : null;
+
+      const normPatches = (arr, singleAnchor, singleReplace) => {
+          if (Array.isArray(arr)) {
+              return arr
+                  .filter(p => p && typeof p === 'object')
+                  .map(p => ({ search: String(p.search || p.anchor || ''), replace: String(p.replace ?? '') }))
+                  .filter(p => p.search);
+          }
+          if (singleAnchor) return [{ search: String(singleAnchor), replace: String(singleReplace ?? '') }];
+          return [];
+      };
+
+      const normTagsArr = (t) => {
+          if (Array.isArray(t)) return t.map(x => String(x || '').trim()).filter(Boolean);
+          if (typeof t === 'string') return _sanitizeProposedTags(t).split(',').map(s => s.trim()).filter(Boolean);
+          return [];
+      };
+
+      switch (op) {
+          case 'set_field':
+          case 'overwrite': {
+              if (!field) return null;
+              if (field === 'tags') {
+                  return { field: 'tags', action: 'set_tags', tags: normTagsArr(rawOp.value ?? rawOp.tags), value: normTagsArr(rawOp.value ?? rawOp.tags).join(', '), char: charName };
+              }
+              const item = { field, action: 'overwrite', value: rawOp.value ?? '', char: charName };
+              if (rawOp.index !== undefined) item.index = parseInt(rawOp.index, 10);
+              return item;
+          }
+          case 'patch_field':
+          case 'replace': {
+              if (!field) return null;
+              const patches = normPatches(rawOp.patches, rawOp.anchor || rawOp.search, rawOp.replace);
+              if (!patches.length) return null;
+              const item = { field, action: 'replace', patches, char: charName };
+              if (rawOp.index !== undefined) item.index = parseInt(rawOp.index, 10);
+              return item;
+          }
+          case 'prepend_field':
+          case 'prepend': {
+              if (!field) return null;
+              const item = { field, action: 'prepend', value: String(rawOp.value ?? rawOp.text ?? ''), char: charName };
+              if (rawOp.index !== undefined) item.index = parseInt(rawOp.index, 10);
+              return item;
+          }
+          case 'append_field':
+          case 'append_text': {
+              if (!field) return null;
+              const item = { field, action: 'append_text', value: String(rawOp.value ?? rawOp.text ?? ''), char: charName };
+              if (rawOp.index !== undefined) item.index = parseInt(rawOp.index, 10);
+              return item;
+          }
+          case 'add_greeting':
+          case 'append': {
+              if (op === 'append' && field && field !== 'alternate_greetings') {
+                  return { field, action: 'append_text', value: String(rawOp.value ?? rawOp.text ?? ''), char: charName };
+              }
+              return { field: 'alternate_greetings', action: 'add_greeting', value: String(rawOp.text ?? rawOp.value ?? ''), char: charName };
+          }
+          case 'replace_greeting': {
+              const index = parseInt(rawOp.index, 10);
+              if (!Number.isFinite(index) || index < 1) return null;
+              return { field: 'alternate_greetings', action: 'replace_greeting', index, value: String(rawOp.text ?? rawOp.value ?? ''), char: charName };
+          }
+          case 'patch_greeting': {
+              const index = parseInt(rawOp.index, 10);
+              const patches = normPatches(rawOp.patches, rawOp.anchor || rawOp.search, rawOp.replace);
+              if (!Number.isFinite(index) || index < 1 || !patches.length) return null;
+              return { field: 'alternate_greetings', action: 'patch_greeting', index, patches, char: charName };
+          }
+          case 'remove_greeting':
+          case 'delete_greeting': {
+              const index = parseInt(rawOp.index, 10);
+              if (!Number.isFinite(index) || index < 1) return null;
+              return { field: 'alternate_greetings', action: 'remove_greeting', index, char: charName };
+          }
+          case 'reorder_greetings': {
+              if (!Array.isArray(rawOp.order) || !rawOp.order.length) return null;
+              const order = rawOp.order.map(n => parseInt(n, 10)).filter(Number.isFinite);
+              if (!order.length) return null;
+              return { field: 'alternate_greetings', action: 'reorder_greetings', order, char: charName };
+          }
+          case 'add_tags':
+              return { field: 'tags', action: 'add_tags', tags: normTagsArr(rawOp.tags ?? rawOp.value), char: charName };
+          case 'remove_tags':
+              return { field: 'tags', action: 'remove_tags', tags: normTagsArr(rawOp.tags ?? rawOp.value), char: charName };
+          case 'set_tags':
+              return { field: 'tags', action: 'set_tags', tags: normTagsArr(rawOp.tags ?? rawOp.value), char: charName };
+          case 'rename_character':
+          case 'rename': {
+              const newName = String(rawOp.name ?? rawOp.value ?? '').trim();
+              if (!newName) return null;
+              return { field: 'name', action: 'rename_character', value: newName, char: charName };
+          }
+          default:
+              return null;
+      }
+  }
+
+  function _parseStructuredCharChangesJSON(raw) {
+      const trimmed = raw.trim();
+      if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return null;
+      let parsed = null;
+      try { parsed = JSON.parse(trimmed); } catch (_) {
+          try { parsed = JSON.parse(_repairJSON(trimmed)); } catch (_2) { return null; }
+      }
+      if (!parsed || typeof parsed !== 'object') return null;
+
+      const out = [];
+      const consumeGroup = (grp) => {
+          if (!grp || typeof grp !== 'object') return;
+          const defaultChar = grp.character || grp.char || null;
+          if (Array.isArray(grp.ops)) {
+              for (const op of grp.ops) {
+                  const n = _normalizeStructuredOp(op, defaultChar);
+                  if (n) out.push(n);
+              }
+          } else if (Array.isArray(grp.changes)) {
+              for (const op of grp.changes) {
+                  const n = _normalizeStructuredOp(op, defaultChar);
+                  if (n) out.push(n);
+              }
+          } else if (grp.op || grp.action) {
+              const n = _normalizeStructuredOp(grp, defaultChar);
+              if (n) out.push(n);
+          }
+      };
+
+      if (Array.isArray(parsed)) {
+          for (const entry of parsed) consumeGroup(entry);
+      } else if (Array.isArray(parsed.characters)) {
+          for (const entry of parsed.characters) consumeGroup(entry);
+      } else {
+          consumeGroup(parsed);
+      }
+      return out.length ? out : null;
+  }
+
   function parseCharChangesFromText(text) {
       const raw = _extractFencedBlock(text, CHAR_CHANGES_BLOCK);
       if (!raw) return null;
+
+      // Prefer structured JSON format when the block is JSON; fall back to legacy XML.
+      const structured = _parseStructuredCharChangesJSON(raw);
+      if (structured) return structured;
+
       const xml = _repairCharChangesXML(raw);
       const changes = [];
 
@@ -5802,7 +7012,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
   function getCharFieldValue(char, fieldId) {
       if (fieldId === 'user_persona') return getUserPersona();
       if (fieldId === 'tags') return getTagsForCharacter(char).join(', ');
-      
+
       if (fieldId.startsWith('evolutia_char:')) {
           const aeName = fieldId.split('evolutia_char:')[1];
           const fields = _getAspectEvolutiaCharFields();
@@ -5815,30 +7025,24 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           const f = fields?.find(x => String(x.name).trim().toLowerCase() === String(aeName).trim().toLowerCase());
           return f ? f.content : '';
       }
-      
+
+      if (!char) return '';
       if (fieldId === 'name') return char.name || '';
       const d = char.data || {};
       if (fieldId === 'authors_note') return getAuthorsNote();
-      if (fieldId === 'alternate_greetings') return d.alternate_greetings || [];
+      if (fieldId === 'alternate_greetings') return Array.isArray(d.alternate_greetings) ? [...d.alternate_greetings] : [];
       if (fieldId === 'system_prompt') return d.system_prompt || char.system_prompt || '';
       if (fieldId === 'post_history_instructions') return d.post_history_instructions || char.post_history_instructions || '';
       if (fieldId === 'creator_notes') return d.creator_notes || char.creator_notes || char.creatorcomment || '';
+      if (fieldId === 'creator') return d.creator || char.creator || '';
+      if (fieldId === 'character_version') return d.character_version || char.character_version || '';
+      if (fieldId === 'depth_prompt') return d.extensions?.depth_prompt || null;
       return d[fieldId] || char[fieldId] || '';
   }
 
-  // True when `char` is the character loaded in SillyTavern's character editor. Writing into
-  // the editor's textareas (and firing input) makes ST autosave the form for that character,
-  // so doing it for any other character would overwrite the wrong card.
-  function _isOpenInEditor(ctx, char) {
-      if (ctx.menuType === 'create') return false;
-      if (typeof document !== 'undefined' && document.getElementById('form_create')?.getAttribute('actiontype') === 'createcharacter') return false;
-      const open = ctx.characterId !== undefined && ctx.characterId !== null ? ctx.characters?.[ctx.characterId] : null;
-      return !!open && open.avatar === char.avatar;
-  }
-
   function _emitCharacterEdited(ctx, char) {
-      const es = ctx.eventSource || window.eventSource;
-      const et = ctx.event_types || window.event_types;
+      const es = ctx.eventSource || (typeof window !== 'undefined' ? window.eventSource : null);
+      const et = ctx.event_types || (typeof window !== 'undefined' ? window.event_types : null);
       if (!es || !et?.CHARACTER_EDITED) return;
       const id = (ctx.characters || []).findIndex(c => c.avatar === char.avatar);
       es.emit(et.CHARACTER_EDITED, { detail: { id: id >= 0 ? id : ctx.characterId, character: char } });
@@ -5862,65 +7066,519 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       if (char.data) char.data.name = newName;
   }
 
-  async function saveCharacterField(char, fieldId, newValue) {
-      const ctx = SillyTavern.getContext();
-      
-      if (fieldId.startsWith('evolutia_char:')) {
-          const aeName = fieldId.split('evolutia_char:')[1];
-          const AE_KEY = 'st-description-swap-fields';
-          if (!char.data.extensions) char.data.extensions = {};
-          const state = char.data.extensions[AE_KEY];
-          if (!state) throw new Error('Evolutia state missing');
-          const activeId = state.activeAlterEgoId || 'base';
-          const alterEgos = Array.isArray(state.alterEgos) ? state.alterEgos : [];
-          const activeEgo = alterEgos.find(a => a.id === activeId) || alterEgos[0];
-          const fields = Array.isArray(activeEgo?.fields) ? activeEgo.fields : (Array.isArray(state.fields) ? state.fields : []);
-          
-          const f = fields.find(x => {
-              const rawName = String(x.name || '').trim().toLowerCase();
-              const rawId = String(x.id || '').trim().toLowerCase();
-              const searchTarget = String(aeName).trim().toLowerCase();
-              return rawName === searchTarget || rawId === searchTarget;
-          });
-          if (!f) throw new Error(`Aspect field "${aeName}" not found`);
-          
-          f.content = newValue;
-          
-          const payload = {
-              name: char.name,
-              avatar: char.avatar,
-              data: {
-                  extensions: {
-                      [AE_KEY]: state
-                  }
+  const V1_MIRROR_FIELDS = new Set(['description', 'personality', 'scenario', 'first_mes', 'mes_example']);
+
+  /**
+   * Validate a character card object before committing to SillyTavern.
+   * Rejects corrupted shapes (such as non-array alternate_greetings or non-string items)
+   * and checks V1/V2 mirror consistency.
+   */
+  function validateCharacterCard(card) {
+      const errors = [];
+      if (!card || typeof card !== 'object') {
+          return { ok: false, errors: ['Card object is missing'] };
+      }
+      if (typeof card.name !== 'string' || !card.name.trim()) {
+          errors.push('Character name must be a non-empty string');
+      }
+      if (!card.data || typeof card.data !== 'object') {
+          errors.push('Card V2 data object is missing');
+      } else {
+          if (card.data.alternate_greetings !== undefined) {
+              if (!Array.isArray(card.data.alternate_greetings)) {
+                  errors.push('data.alternate_greetings must be an array of strings');
+              } else if (!card.data.alternate_greetings.every(g => typeof g === 'string')) {
+                  errors.push('Every entry in data.alternate_greetings must be a string');
               }
-          };
-          
-          const res = await fetch('/api/characters/merge-attributes', {
-              method: 'POST',
-              headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-              body: JSON.stringify(payload)
-          });
-          
-          if (!res.ok) {
-              const errText = await res.text().catch(() => res.statusText);
-              throw new Error(`HTTP ${res.status}: ${errText}`);
           }
-          
-          _emitCharacterEdited(ctx, char);
+          if (card.data.tags !== undefined) {
+              if (!Array.isArray(card.data.tags)) {
+                  errors.push('data.tags must be an array of strings');
+              } else if (!card.data.tags.every(t => typeof t === 'string')) {
+                  errors.push('Every entry in data.tags must be a string');
+              }
+          }
+          for (const f of V1_MIRROR_FIELDS) {
+              if (card[f] !== undefined && card.data[f] !== undefined && card[f] !== card.data[f]) {
+                  errors.push(`V1/V2 mismatch on "${f}"`);
+              }
+          }
+          if (card.creatorcomment !== undefined && card.data.creator_notes !== undefined && card.creatorcomment !== card.data.creator_notes) {
+              errors.push('V1/V2 mismatch between creatorcomment and data.creator_notes');
+          }
+      }
+      return { ok: errors.length === 0, errors };
+  }
+
+  function _deepCloneSafe(obj) {
+      try { return JSON.parse(JSON.stringify(obj)); } catch (_) { return {}; }
+  }
+
+  function _snapshotCard(char) {
+      const d = char?.data && typeof char.data === 'object' ? _deepCloneSafe(char.data) : {};
+      return {
+          avatar: char.avatar,
+          name: char.name || '',
+          description: char.description ?? d.description ?? '',
+          personality: char.personality ?? d.personality ?? '',
+          scenario: char.scenario ?? d.scenario ?? '',
+          first_mes: char.first_mes ?? d.first_mes ?? '',
+          mes_example: char.mes_example ?? d.mes_example ?? '',
+          creatorcomment: char.creatorcomment ?? d.creator_notes ?? '',
+          tags: Array.isArray(d.tags) ? [...d.tags] : getTagsForCharacter(char),
+          data: d,
+      };
+  }
+
+  function _syncTagsInHost(ctx, char, newTagsNames) {
+      const avatar = char.avatar;
+      if (ctx.tagMap && ctx.tags) {
+          const currentTagIds = ctx.tagMap[avatar] || [];
+          const toUnlink = currentTagIds.filter(id => {
+              const tagObj = ctx.tags.find(t => t.id === id);
+              if (!tagObj) return false;
+              return !newTagsNames.some(n => n.toLowerCase() === tagObj.name.toLowerCase());
+          });
+          if (toUnlink.length > 0) {
+              ctx.tagMap[avatar] = currentTagIds.filter(id => !toUnlink.includes(id));
+              if (typeof ctx.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
+              else if (typeof window !== 'undefined' && typeof window.saveSettingsDebounced === 'function') window.saveSettingsDebounced();
+          }
+      }
+  }
+
+  async function _renameCharacterOnServer(ctx, char, trimmedName) {
+      const isSelected = ctx.characters?.[ctx.characterId]?.avatar === char.avatar;
+      if (isSelected && typeof ctx.executeSlashCommandsWithOptions === 'function') {
+          const safeName = trimmedName.replace(/"/g, '\\"');
+          await ctx.executeSlashCommandsWithOptions(`/rename-char silent=true chats=true "${safeName}"`);
+          const fresh = SillyTavern.getContext();
+          const renamed = fresh.characters?.[fresh.characterId];
+          _adoptRenamedCard(char, renamed?.name === trimmedName ? renamed.avatar : null, trimmedName);
           return;
       }
 
+      const renameRes = await fetch('/api/characters/rename', {
+          method: 'POST',
+          headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ avatar_url: char.avatar, new_name: trimmedName }),
+      });
+      if (!renameRes.ok) {
+          const errText = await renameRes.text().catch(() => renameRes.statusText);
+          throw new Error(`Rename failed: HTTP ${renameRes.status}: ${errText}`);
+      }
+      const renameBody = await renameRes.json().catch(() => null);
+      if (typeof ctx.getCharacters === 'function') await ctx.getCharacters().catch(() => {});
+      else if (typeof window !== 'undefined' && typeof window.getCharacters === 'function') await window.getCharacters().catch(() => {});
+      _adoptRenamedCard(char, renameBody?.avatar || null, trimmedName);
+      _emitCharacterEdited(ctx, char);
+      if (typeof window !== 'undefined' && typeof window.PrintCharacterList === 'function') window.PrintCharacterList();
+  }
+
+  /**
+   * Atomically apply a batch of character card operations:
+   * - Captures a pre-write backup for 1-click Undo
+   * - Computes all field, tag, and alternate_greetings edits on a cloned working card
+   * - Preserves data.character_book and unknown data.extensions untouched
+   * - Runs validateCharacterCard() before writing
+   * - Commits all card-file edits in ONE POST /api/characters/merge-attributes call
+   * - Runs rename_character last so file paths remain valid throughout
+   */
+  async function applyCardOpsEngine(char, ops) {
+      if (!char || !Array.isArray(ops) || !ops.length) {
+          return { applied: [], failed: Array.isArray(ops) ? ops.map(op => ({ op, error: 'No active character' })) : [], backupId: null, char };
+      }
+
+      const ctx = SillyTavern.getContext();
+      const origAvatar = char.avatar;
+      const preSnapshot = _snapshotCard(char);
+      const backupId = createBackup(`card:${origAvatar}`, `${ops.length} edit(s) to "${char.name || origAvatar}"`, preSnapshot);
+
+      const applied = [];
+      const failed = [];
+
+      // Clone working card state so failed validation never mutates the live card.
+      const working = _deepCloneSafe({
+          avatar: char.avatar,
+          name: char.name || '',
+          description: char.description ?? char.data?.description ?? '',
+          personality: char.personality ?? char.data?.personality ?? '',
+          scenario: char.scenario ?? char.data?.scenario ?? '',
+          first_mes: char.first_mes ?? char.data?.first_mes ?? '',
+          mes_example: char.mes_example ?? char.data?.mes_example ?? '',
+          creatorcomment: char.creatorcomment ?? char.data?.creator_notes ?? '',
+          tags: Array.isArray(char.data?.tags) ? [...char.data.tags] : getTagsForCharacter(char),
+          data: char.data && typeof char.data === 'object' ? char.data : {},
+      });
+      if (!Array.isArray(working.data.alternate_greetings)) {
+          working.data.alternate_greetings = typeof working.data.alternate_greetings === 'string' && working.data.alternate_greetings
+              ? [working.data.alternate_greetings]
+              : [];
+      }
+      if (!Array.isArray(working.data.tags)) {
+          working.data.tags = [...working.tags];
+      }
+
+      const mergePayload = { avatar: char.avatar, data: {} };
+      let hasCardMutation = false;
+      let tagsMutated = false;
+      const pendingCardOps = [];
+      const renameOps = [];
+      const sideChannelOps = [];
+
+      for (const op of ops) {
+          if (!op || !op.field) {
+              failed.push({ op, error: 'Missing field' });
+              continue;
+          }
+          if (op.field === 'name' || op.action === 'rename_character') {
+              renameOps.push(op);
+          } else if (op.field === 'authors_note' || op.field === 'user_persona' || op.field.startsWith('evolutia_user:')) {
+              sideChannelOps.push(op);
+          } else {
+              pendingCardOps.push(op);
+          }
+      }
+
+      const setFieldOnWorking = (field, value) => {
+          if (field === 'creator_notes') {
+              const s = String(value ?? '');
+              working.data.creator_notes = s;
+              working.creatorcomment = s;
+              mergePayload.data.creator_notes = s;
+              mergePayload.creatorcomment = s;
+          } else if (V1_MIRROR_FIELDS.has(field)) {
+              const s = String(value ?? '');
+              working.data[field] = s;
+              working[field] = s;
+              mergePayload.data[field] = s;
+              mergePayload[field] = s;
+          } else if (field === 'depth_prompt') {
+              if (!working.data.extensions || typeof working.data.extensions !== 'object') working.data.extensions = {};
+              const dp = typeof value === 'object' && value !== null
+                  ? { ...(working.data.extensions.depth_prompt || {}), ...value }
+                  : { ...(working.data.extensions.depth_prompt || { depth: 4, role: 'system' }), prompt: String(value ?? '') };
+              working.data.extensions.depth_prompt = dp;
+              if (!mergePayload.data.extensions) mergePayload.data.extensions = {};
+              mergePayload.data.extensions.depth_prompt = dp;
+          } else {
+              const s = String(value ?? '');
+              working.data[field] = s;
+              mergePayload.data[field] = s;
+          }
+          hasCardMutation = true;
+      };
+
+      const cardOpsSucceeded = [];
+
+      for (const op of pendingCardOps) {
+          const { field, action } = op;
+          try {
+              if (field.startsWith('evolutia_char:')) {
+                  const aeName = field.split('evolutia_char:')[1];
+                  const AE_KEY = 'st-description-swap-fields';
+                  if (!working.data.extensions) working.data.extensions = {};
+                  const aeState = working.data.extensions[AE_KEY];
+                  if (!aeState) throw new Error('Evolutia state missing');
+                  const activeId = aeState.activeAlterEgoId || 'base';
+                  const alterEgos = Array.isArray(aeState.alterEgos) ? aeState.alterEgos : [];
+                  const activeEgo = alterEgos.find(a => a.id === activeId) || alterEgos[0];
+                  const fields = Array.isArray(activeEgo?.fields) ? activeEgo.fields : (Array.isArray(aeState.fields) ? aeState.fields : []);
+                  const target = fields.find(x => {
+                      const targetKey = String(aeName).trim().toLowerCase();
+                      return String(x.name || '').trim().toLowerCase() === targetKey || String(x.id || '').trim().toLowerCase() === targetKey;
+                  });
+                  if (!target) throw new Error(`Aspect field "${aeName}" not found`);
+
+                  let nextVal = String(target.content || '');
+                  if (action === 'overwrite') nextVal = String(op.value ?? '');
+                  else if (action === 'prepend') nextVal = String(op.value ?? '') + (nextVal ? '\n\n' + nextVal : '');
+                  else if (action === 'append_text') nextVal = (nextVal ? nextVal + '\n\n' : '') + String(op.value ?? '');
+                  else if (action === 'replace') {
+                      for (const p of (op.patches || [])) {
+                          const { result, matched } = applySearchReplaceToField(nextVal, p.search || p.anchor || '', p.replace ?? '');
+                          if (!matched) throw new Error(`Anchor not found in "${field}": "${(p.search || '').slice(0, 50)}"`);
+                          nextVal = result;
+                      }
+                  }
+                  target.content = nextVal;
+                  if (!mergePayload.data.extensions) mergePayload.data.extensions = {};
+                  mergePayload.data.extensions[AE_KEY] = aeState;
+                  hasCardMutation = true;
+                  cardOpsSucceeded.push(op);
+                  continue;
+              }
+
+              if (field === 'alternate_greetings') {
+                  const greetings = working.data.alternate_greetings;
+                  if (action === 'append' || action === 'add_greeting') {
+                      greetings.push(String(op.value ?? op.text ?? ''));
+                  } else if (action === 'remove_greeting') {
+                      const idx = (parseInt(op.index, 10) || 0) - 1;
+                      if (idx < 0 || idx >= greetings.length) throw new Error(`Greeting index ${op.index} out of range (1..${greetings.length})`);
+                      greetings.splice(idx, 1);
+                  } else if (action === 'reorder_greetings') {
+                      const order = Array.isArray(op.order) ? op.order : [];
+                      if (order.length !== greetings.length) throw new Error(`reorder_greetings length (${order.length}) must match greetings count (${greetings.length})`);
+                      const seen = new Set();
+                      const reordered = [];
+                      for (const pos of order) {
+                          const idx = pos - 1;
+                          if (idx < 0 || idx >= greetings.length || seen.has(idx)) throw new Error(`Invalid greeting index ${pos} in reorder_greetings`);
+                          seen.add(idx);
+                          reordered.push(greetings[idx]);
+                      }
+                      working.data.alternate_greetings = reordered;
+                  } else if (action === 'set_all_greetings' && Array.isArray(op.value)) {
+                      working.data.alternate_greetings = op.value.map(g => String(g ?? ''));
+                  } else {
+                      const idx = (parseInt(op.index, 10) || 1) - 1;
+                      if (idx < 0 || idx >= greetings.length) throw new Error(`Greeting index ${op.index} out of range (1..${greetings.length})`);
+                      if (action === 'overwrite' || action === 'replace_greeting') {
+                          greetings[idx] = String(op.value ?? op.text ?? '');
+                      } else if (action === 'prepend') {
+                          greetings[idx] = String(op.value ?? '') + (greetings[idx] ? '\n\n' + greetings[idx] : '');
+                      } else if (action === 'append_text') {
+                          greetings[idx] = (greetings[idx] ? greetings[idx] + '\n\n' : '') + String(op.value ?? '');
+                      } else if (action === 'replace' || action === 'patch_greeting') {
+                          let current = greetings[idx];
+                          for (const patch of (op.patches || [])) {
+                              const { result, matched } = applySearchReplaceToField(current, patch.search || patch.anchor || '', patch.replace ?? '');
+                              if (!matched) throw new Error(`Anchor not found in greeting #${op.index}`);
+                              current = result;
+                          }
+                          greetings[idx] = current;
+                      } else {
+                          throw new Error(`Unsupported alternate_greetings action "${action}"`);
+                      }
+                  }
+                  mergePayload.data.alternate_greetings = [...working.data.alternate_greetings];
+                  hasCardMutation = true;
+                  cardOpsSucceeded.push(op);
+                  continue;
+              }
+
+              if (field === 'tags') {
+                  let currentTags = [...working.data.tags];
+                  const toArr = (v) => Array.isArray(v)
+                      ? v.map(x => String(x || '').trim()).filter(Boolean)
+                      : _sanitizeProposedTags(String(v || '')).split(',').map(s => s.trim()).filter(Boolean);
+
+                  if (action === 'set_tags' || action === 'overwrite') {
+                      currentTags = toArr(op.tags ?? op.value);
+                  } else if (action === 'add_tags' || action === 'append_text') {
+                      const existingLower = new Set(currentTags.map(t => t.toLowerCase()));
+                      for (const t of toArr(op.tags ?? op.value)) {
+                          if (!existingLower.has(t.toLowerCase())) {
+                              currentTags.push(t);
+                              existingLower.add(t.toLowerCase());
+                          }
+                      }
+                  } else if (action === 'remove_tags') {
+                      const rmLower = new Set(toArr(op.tags ?? op.value).map(t => t.toLowerCase()));
+                      currentTags = currentTags.filter(t => !rmLower.has(t.toLowerCase()));
+                  } else if (action === 'prepend') {
+                      const toAdd = toArr(op.tags ?? op.value);
+                      const addLower = new Set(toAdd.map(t => t.toLowerCase()));
+                      currentTags = [...toAdd, ...currentTags.filter(t => !addLower.has(t.toLowerCase()))];
+                  } else if (action === 'replace') {
+                      let tagStr = currentTags.join(', ');
+                      for (const patch of (op.patches || [])) {
+                          const { result, matched } = applySearchReplaceToField(tagStr, patch.search || patch.anchor || '', patch.replace ?? '');
+                          if (!matched) throw new Error(`Anchor not found in tags`);
+                          tagStr = result;
+                      }
+                      currentTags = toArr(tagStr);
+                  }
+                  working.data.tags = currentTags;
+                  working.tags = [...currentTags];
+                  mergePayload.data.tags = [...currentTags];
+                  mergePayload.tags = [...currentTags];
+                  hasCardMutation = true;
+                  tagsMutated = true;
+                  cardOpsSucceeded.push(op);
+                  continue;
+              }
+
+              // Standard text/V2 fields
+              const currentVal = field === 'creator_notes'
+                  ? String(working.data.creator_notes ?? working.creatorcomment ?? '')
+                  : String(working.data[field] ?? working[field] ?? '');
+
+              if (action === 'overwrite' || action === 'set_field') {
+                  setFieldOnWorking(field, op.value ?? '');
+              } else if (action === 'prepend' || action === 'prepend_field') {
+                  setFieldOnWorking(field, String(op.value ?? '') + (currentVal ? '\n\n' + currentVal : ''));
+              } else if (action === 'append_text' || action === 'append_field') {
+                  setFieldOnWorking(field, (currentVal ? currentVal + '\n\n' : '') + String(op.value ?? ''));
+              } else if (action === 'replace' || action === 'patch_field') {
+                  let nextVal = currentVal;
+                  for (const patch of (op.patches || [])) {
+                      const { result, matched } = applySearchReplaceToField(nextVal, patch.search || patch.anchor || '', patch.replace ?? '');
+                      if (!matched) throw new Error(`Anchor not found in "${field}": "${(patch.search || '').slice(0, 60)}"`);
+                      nextVal = result;
+                  }
+                  setFieldOnWorking(field, nextVal);
+              } else {
+                  throw new Error(`Unsupported action "${action}" on "${field}"`);
+              }
+              cardOpsSucceeded.push(op);
+          } catch (err) {
+              failed.push({ op, error: err.message });
+          }
+      }
+
+      // Validate & commit ALL card-file mutations in ONE atomic request.
+      if (hasCardMutation) {
+          const validation = validateCharacterCard(working);
+          if (!validation.ok) {
+              const msg = `Card validation failed: ${validation.errors.join('; ')}`;
+              for (const op of cardOpsSucceeded) failed.push({ op, error: msg });
+          } else {
+              try {
+                  const res = await fetch('/api/characters/merge-attributes', {
+                      method: 'POST',
+                      headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
+                      body: JSON.stringify(mergePayload),
+                  });
+                  if (!res.ok) {
+                      const errText = await res.text().catch(() => res.statusText);
+                      throw new Error(`HTTP ${res.status}: ${errText}`);
+                  }
+
+                  // Sync live in-memory char object cleanly (preserving character_book & unknown extensions).
+                  if (!char.data) char.data = {};
+                  for (const [k, v] of Object.entries(mergePayload.data)) {
+                      if (k === 'extensions' && v && typeof v === 'object') {
+                          char.data.extensions = { ...(char.data.extensions || {}), ...v };
+                      } else {
+                          char.data[k] = v;
+                      }
+                  }
+                  for (const f of V1_MIRROR_FIELDS) {
+                      if (mergePayload[f] !== undefined) char[f] = mergePayload[f];
+                  }
+                  if (mergePayload.creatorcomment !== undefined) char.creatorcomment = mergePayload.creatorcomment;
+                  if (tagsMutated) {
+                      char.tags = [...working.tags];
+                      _syncTagsInHost(ctx, char, working.tags);
+                      if (typeof ctx.importTags === 'function') {
+                          try { await ctx.importTags(char, { importSetting: 3 }); } catch (_) {}
+                      }
+                  }
+
+                  await refreshCharacter(char.avatar);
+                  _emitCharacterEdited(ctx, char);
+                  applied.push(...cardOpsSucceeded);
+              } catch (e) {
+                  for (const op of cardOpsSucceeded) failed.push({ op, error: e.message });
+              }
+          }
+      }
+
+      // Side-channel ops (authors_note, evolutia_user, legacy user_persona)
+      for (const op of sideChannelOps) {
+          try {
+              let nextVal = String(getCharFieldValue(char, op.field) || '');
+              if (op.action === 'overwrite') nextVal = String(op.value ?? '');
+              else if (op.action === 'prepend') nextVal = String(op.value ?? '') + (nextVal ? '\n\n' + nextVal : '');
+              else if (op.action === 'append_text') nextVal = (nextVal ? nextVal + '\n\n' : '') + String(op.value ?? '');
+              else if (op.action === 'replace') {
+                  for (const patch of (op.patches || [])) {
+                      const { result, matched } = applySearchReplaceToField(nextVal, patch.search || patch.anchor || '', patch.replace ?? '');
+                      if (!matched) throw new Error(`Anchor not found in "${op.field}"`);
+                      nextVal = result;
+                  }
+              }
+              await saveCharacterField(char, op.field, nextVal);
+              applied.push(op);
+          } catch (e) {
+              failed.push({ op, error: e.message });
+          }
+      }
+
+      // Rename ops LAST so all preceding merge-attributes calls target the original avatar filename.
+      for (const op of renameOps) {
+          try {
+              let nextName = String(op.value ?? '').trim();
+              if (op.action === 'prepend') nextName = String(op.value ?? '') + (char.name || '');
+              else if (op.action === 'append_text') nextName = (char.name || '') + String(op.value ?? '');
+              else if (op.action === 'replace') {
+                  let cur = char.name || '';
+                  for (const patch of (op.patches || [])) {
+                      const { result, matched } = applySearchReplaceToField(cur, patch.search || patch.anchor || '', patch.replace ?? '');
+                      if (!matched) throw new Error('Anchor not found in name');
+                      cur = result;
+                  }
+                  nextName = cur.trim();
+              }
+              if (!nextName) throw new Error('Character name cannot be empty');
+              await _renameCharacterOnServer(ctx, char, nextName);
+              applied.push(op);
+          } catch (e) {
+              failed.push({ op, error: e.message });
+          }
+      }
+
+      return { applied, failed, backupId: applied.length > 0 ? backupId : null, char };
+  }
+
+  async function undoCardEdit(char, backupId) {
+      if (!char || !backupId) return false;
+      const record = getBackup(`card:${char.avatar}`, backupId);
+      if (!record || !record.snapshot) return false;
+
+      const ctx = SillyTavern.getContext();
+      const snap = record.snapshot;
+      const mergePayload = {
+          avatar: char.avatar,
+          description: snap.description,
+          personality: snap.personality,
+          scenario: snap.scenario,
+          first_mes: snap.first_mes,
+          mes_example: snap.mes_example,
+          creatorcomment: snap.creatorcomment,
+          tags: Array.isArray(snap.tags) ? [...snap.tags] : [],
+          data: _deepCloneSafe(snap.data || {}),
+      };
+
+      try {
+          const res = await fetch('/api/characters/merge-attributes', {
+              method: 'POST',
+              headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
+              body: JSON.stringify(mergePayload),
+          });
+          if (!res.ok) return false;
+
+          char.description = snap.description;
+          char.personality = snap.personality;
+          char.scenario = snap.scenario;
+          char.first_mes = snap.first_mes;
+          char.mes_example = snap.mes_example;
+          char.creatorcomment = snap.creatorcomment;
+          char.tags = Array.isArray(snap.tags) ? [...snap.tags] : [];
+          char.data = _deepCloneSafe(snap.data || {});
+
+          _syncTagsInHost(ctx, char, char.tags);
+          if (typeof ctx.importTags === 'function') {
+              try { await ctx.importTags(char, { importSetting: 3 }); } catch (_) {}
+          }
+          await refreshCharacter(char.avatar);
+          _emitCharacterEdited(ctx, char);
+          return true;
+      } catch (e) {
+          _dbgAdd('CARD_UNDO_FAILED', { avatar: char.avatar, backupId, error: e.message });
+          return false;
+      }
+  }
+
+  async function saveCharacterField(char, fieldId, newValue) {
+      const ctx = SillyTavern.getContext();
+
       if (fieldId.startsWith('evolutia_user:')) {
           const aeName = fieldId.split('evolutia_user:')[1];
-          const pu = window.power_user || ctx.powerUserSettings || {};
-          let personaId = window.user_avatar || ctx.user_avatar || ctx.userAvatar || ctx.personaId || ctx.activePersonaId || ctx.active_persona_id;
-          if (!personaId && typeof document !== 'undefined') {
-              const selected = document.querySelector('#user_avatar_block .avatar-container.selected, #persona_container .avatar-container.selected, .persona_selected');
-              if (selected) personaId = selected.getAttribute('data-avatar-id') || selected.dataset?.avatarId;
-          }
-          if (typeof personaId === 'object' && personaId !== null) personaId = personaId.avatarId || personaId.avatar_id || personaId.user_avatar || personaId.userAvatar || personaId.id;
-          
+          const pu = (typeof window !== 'undefined' && window.power_user) || ctx.powerUserSettings || {};
+          const personaId = getActivePersonaId();
           const AE_KEY = 'st-description-swap-fields';
           const personaState = pu[AE_KEY]?.personaDynamicFields?.[personaId];
           if (!personaState) throw new Error('Evolutia persona state missing');
@@ -5928,94 +7586,33 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           const alterEgos = Array.isArray(personaState.alterEgos) ? personaState.alterEgos : [];
           const activeEgo = alterEgos.find(a => a.id === activeId) || alterEgos[0];
           const fields = Array.isArray(activeEgo?.fields) ? activeEgo.fields : (Array.isArray(personaState.fields) ? personaState.fields : []);
-          
           const f = fields.find(x => {
-              const rawName = String(x.name || '').trim().toLowerCase();
-              const rawId = String(x.id || '').trim().toLowerCase();
               const searchTarget = String(aeName).trim().toLowerCase();
-              return rawName === searchTarget || rawId === searchTarget;
+              return String(x.name || '').trim().toLowerCase() === searchTarget || String(x.id || '').trim().toLowerCase() === searchTarget;
           });
           if (!f) throw new Error(`Aspect persona field "${aeName}" not found`);
-          
           f.content = newValue;
-          
           if (typeof ctx.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
-          else if (typeof window.saveSettingsDebounced === 'function') window.saveSettingsDebounced();
+          else if (typeof window !== 'undefined' && typeof window.saveSettingsDebounced === 'function') window.saveSettingsDebounced();
           return;
       }
 
-      if (fieldId === 'name') {
-          const trimmedName = (newValue || '').trim();
-          if (!trimmedName) throw new Error('Character name cannot be empty');
-          
-          // /rename-char renames the selected character, so only use it for that one.
-          const isSelected = ctx.characters?.[ctx.characterId]?.avatar === char.avatar;
-          if (isSelected && typeof ctx.executeSlashCommandsWithOptions === 'function') {
-              const safeName = trimmedName.replace(/"/g, '\\"');
-              await ctx.executeSlashCommandsWithOptions(`/rename-char silent=true chats=true "${safeName}"`);
-              const fresh = SillyTavern.getContext();
-              const renamed = fresh.characters?.[fresh.characterId];
-              _adoptRenamedCard(char, renamed?.name === trimmedName ? renamed.avatar : null, trimmedName);
-              return;
-          }
-
-          const renameRes = await fetch('/api/characters/rename', {
-              method: 'POST',
-              headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-              body: JSON.stringify({ avatar_url: char.avatar, new_name: trimmedName }),
-          });
-          if (!renameRes.ok) {
-              const errText = await renameRes.text().catch(() => renameRes.statusText);
-              throw new Error(`Rename failed: HTTP ${renameRes.status}: ${errText}`);
-          }
-          const renameBody = await renameRes.json().catch(() => null);
-          if (typeof ctx.getCharacters === 'function') await ctx.getCharacters().catch(() => {});
-          else if (typeof window.getCharacters === 'function') await window.getCharacters().catch(() => {});
-          _adoptRenamedCard(char, renameBody?.avatar || null, trimmedName);
-          _emitCharacterEdited(ctx, char);
-          if (typeof window.PrintCharacterList === 'function') window.PrintCharacterList();
-          return;
-      }
-      
       if (fieldId === 'user_persona') {
-          const pu = window.power_user || ctx.powerUserSettings || {};
-          
-          let avatar = window.user_avatar || ctx.user_avatar || ctx.userAvatar || ctx.personaId || ctx.activePersonaId || ctx.active_persona_id;
-          if (!avatar && typeof document !== 'undefined') {
-              const selected = document.querySelector('#user_avatar_block .avatar-container.selected, #persona_container .avatar-container.selected, .persona_selected');
-              if (selected) avatar = selected.getAttribute('data-avatar-id') || selected.dataset?.avatarId;
-          }
-          if (typeof avatar === 'object' && avatar !== null) {
-              avatar = avatar.avatarId || avatar.avatar_id || avatar.user_avatar || avatar.userAvatar || avatar.id;
-          }
-
+          // Safe persona fallback (no broken /api/characters/merge-attributes call).
+          const pu = (typeof window !== 'undefined' && window.power_user) || ctx.powerUserSettings || {};
+          const avatar = getActivePersonaId();
           if (avatar) {
-              try {
-                  const res = await fetch('/api/characters/merge-attributes', {
-                      method: 'POST',
-                      headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ avatar: avatar, data: { description: newValue }, is_persona: true })
-                  });
-              } catch(e) { console.warn("Failed to merge persona API:", e); }
-              
-              if (pu.persona_descriptions && typeof pu.persona_descriptions === 'object') {
-                  if (typeof pu.persona_descriptions[avatar] === 'object') {
-                      pu.persona_descriptions[avatar].description = newValue;
-                  } else {
-                      pu.persona_descriptions[avatar] = newValue;
-                  }
+              if (!pu.persona_descriptions || typeof pu.persona_descriptions !== 'object') pu.persona_descriptions = {};
+              const existing = pu.persona_descriptions[avatar];
+              if (existing && typeof existing === 'object') {
+                  existing.description = newValue;
+              } else {
+                  pu.persona_descriptions[avatar] = { description: newValue, position: 0, depth: 2, role: 0, lorebook: '', title: '' };
               }
-          } else {
-              pu.persona_description = newValue;
           }
-          
+          pu.persona_description = newValue;
           if (typeof ctx.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
-          else if (typeof window.saveSettingsDebounced === 'function') window.saveSettingsDebounced();
-          
-          ['persona_description', 'user_persona_edit', 'user_persona_textarea', 'persona_description_textarea'].forEach(id => {
-              const el = document.getElementById(id);
-              if (el) { el.value = newValue; el.dispatchEvent(new Event('input', {bubbles:true})); }
-          });
+          else if (typeof window !== 'undefined' && typeof window.saveSettingsDebounced === 'function') window.saveSettingsDebounced();
           return;
       }
 
@@ -6024,146 +7621,45 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           ctx.chatMetadata.note_prompt = newValue;
           if (typeof ctx.saveMetadata === 'function') ctx.saveMetadata();
           else saveSettings();
-          
-          ['note_prompt', 'note_textarea', 'chat_anote_textarea', 'anote_textarea', 'extension_floating_prompt'].forEach(id => {
-              const el = document.getElementById(id);
-              if (el) { el.value = newValue; el.dispatchEvent(new Event('input', {bubbles:true})); }
-          });
+          if (typeof document !== 'undefined') {
+              ['note_prompt', 'note_textarea', 'chat_anote_textarea', 'anote_textarea', 'extension_floating_prompt'].forEach(id => {
+                  const el = document.getElementById(id);
+                  if (el) { el.value = newValue; el.dispatchEvent(new Event('input', { bubbles: true })); }
+              });
+          }
           return;
       }
 
-      if (fieldId === 'tags') {
-          const newTagsNames = typeof newValue === 'string' 
-              ? newValue.split(',').map(t => t.trim()).filter(Boolean) 
-              : (Array.isArray(newValue) ? newValue : []);
-          
-          const avatar = char.avatar;
-          
-          if (ctx.tagMap && ctx.tags) {
-              const currentTagIds = ctx.tagMap[avatar] || [];
-              const toUnlink = currentTagIds.filter(id => {
-                  const tagObj = ctx.tags.find(t => t.id === id);
-                  if (!tagObj) return false;
-                  return !newTagsNames.some(n => n.toLowerCase() === tagObj.name.toLowerCase());
-              });
-
-              if (toUnlink.length > 0) {
-                  ctx.tagMap[avatar] = currentTagIds.filter(id => !toUnlink.includes(id));
-                  if (typeof ctx.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
-                  else if (typeof window.saveSettingsDebounced === 'function') window.saveSettingsDebounced();
-              }
-          }
-          
-          if (!char.data) char.data = {};
-          char.data.tags = newTagsNames;
-          char.tags = newTagsNames;
-          
-          const payload = {
-              avatar_url: avatar,
-              ch_name: char.name || 'Unknown',
-              field: 'tags',
-              value: newTagsNames
-          };
-          
-          try {
-              const res = await fetch('/api/characters/edit-attribute', {
-                  method: 'POST',
-                  headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-                  body: JSON.stringify(payload)
-              });
-              if (!res.ok) console.warn("[ST-Copilot] Tags edit-attribute failed:", res.status);
-          } catch (e) { console.warn("[ST-Copilot] Failed to edit tags API:", e); }
-
-          if (typeof ctx.importTags === 'function') {
-              try {
-                  await ctx.importTags(char, { importSetting: 3 }); 
-              } catch(e) { console.warn("[ST-Copilot] Failed to import tags via core context:", e); }
-          }
-
-          _emitCharacterEdited(ctx, char);
+      if (fieldId === 'name') {
+          const trimmedName = (newValue || '').trim();
+          if (!trimmedName) throw new Error('Character name cannot be empty');
+          await _renameCharacterOnServer(ctx, char, trimmedName);
           return;
       }
-      
-      if (!char.data) char.data = {};
-      
-      const payload = { 
-          avatar_url: char.avatar, 
-          ch_name: char.name || 'Unknown',
-          field: fieldId,
-          value: newValue 
-      };
 
-      if (fieldId === 'alternate_greetings') {
-          char.data.alternate_greetings = newValue;
-      } else if (fieldId === 'creator_notes') {
-          // V1 cards keep creator notes in the top-level "creatorcomment"; keep both in step.
-          char.data.creator_notes = newValue;
-          char.creatorcomment = newValue;
-      } else {
-          char.data[fieldId] = newValue;
-          char[fieldId] = newValue;
+      // Route all other card fields through the atomic validated engine.
+      const op = fieldId === 'alternate_greetings'
+          ? { field: 'alternate_greetings', action: 'set_all_greetings', value: Array.isArray(newValue) ? newValue : [] }
+          : (fieldId === 'tags'
+              ? { field: 'tags', action: 'set_tags', tags: Array.isArray(newValue) ? newValue : String(newValue || '').split(',').map(s => s.trim()).filter(Boolean) }
+              : { field: fieldId, action: 'overwrite', value: newValue });
+      const res = await applyCardOpsEngine(char, [op]);
+      if (res.failed.length) {
+          throw new Error(res.failed[0].error || `Failed to save "${fieldId}"`);
       }
-      
-      const res = await fetch('/api/characters/edit-attribute', {
-          method: 'POST',
-          headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-      });
-      if (!res.ok) {
-          // edit-attribute rejects fields missing from the stored card (e.g. older cards
-          // without system_prompt); merge-attributes can add them.
-          const errText = await res.text().catch(() => '');
-          if (res.status !== 400 || !/invalid field/i.test(errText)) throw new Error(`HTTP ${res.status}: ${errText}`);
-          const mergeRes = await fetch('/api/characters/merge-attributes', {
-              method: 'POST',
-              headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-              body: JSON.stringify({ avatar: char.avatar, data: { [fieldId]: newValue } }),
-          });
-          if (!mergeRes.ok) {
-              const mergeErr = await mergeRes.text().catch(() => mergeRes.statusText);
-              throw new Error(`HTTP ${mergeRes.status}: ${mergeErr}`);
-          }
-      }
-
-      const domMap = {
-          description: 'description_textarea',
-          personality: 'personality_textarea',
-          scenario: 'scenario_pole',
-          first_mes: 'firstmessage_textarea',
-          mes_example: 'mes_example_textarea',
-          system_prompt: 'system_prompt_textarea',
-          post_history_instructions: 'post_history_instructions_textarea',
-          creator_notes: 'creator_notes_textarea',
-      };
-
-      if (_isOpenInEditor(ctx, char)) {
-          if (domMap[fieldId]) {
-              const el = document.getElementById(domMap[fieldId]);
-              if (el) {
-                  el.value = newValue;
-                  el.dispatchEvent(new Event('input', { bubbles: true }));
-              }
-          } else if (fieldId === 'alternate_greetings') {
-              if (typeof window.printAlternateGreetings === 'function') {
-                  window.printAlternateGreetings();
-              }
-          }
-      }
-
-      _emitCharacterEdited(ctx, char);
   }
 
   async function createCharacterAPI(data) {
       const ctx = SillyTavern.getContext();
-      
       _dbgAdd('CHAR_CREATE_START', { data });
 
-      const tagsString = Array.isArray(data.tags) 
-          ? data.tags.join(', ') 
-          : (typeof data.tags === 'string' ? data.tags : '');
+      const tagsArray = Array.isArray(data.tags)
+          ? data.tags.map(t => String(t || '').trim()).filter(Boolean)
+          : (typeof data.tags === 'string' ? _sanitizeProposedTags(data.tags).split(',').map(t => t.trim()).filter(Boolean) : []);
+      const tagsString = tagsArray.join(', ');
 
       const formData = new FormData();
-      formData.append('ch_name', data.name || 'New Character');
+      formData.append('ch_name', data.name || data.name_suggestion || 'New Character');
       formData.append('description', data.description || '');
       formData.append('personality', data.personality || '');
       formData.append('scenario', data.scenario || '');
@@ -6172,9 +7668,9 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       formData.append('tags', tagsString);
       if (data.creator_notes) formData.append('creator_notes', data.creator_notes);
 
-      const headers = ctx.getRequestHeaders();
+      const headers = { ...(ctx.getRequestHeaders ? ctx.getRequestHeaders() : {}) };
       delete headers['Content-Type'];
-      
+
       let res;
       try {
           res = await fetch('/api/characters/create', {
@@ -6184,70 +7680,80 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
               cache: 'no-cache',
           });
       } catch (err) {
-          console.error('[ST-Copilot-Debug] Network error during character post:', err);
           _dbgAdd('CHAR_CREATE_NET_ERR', { error: err.message, stack: err.stack });
           throw err;
       }
 
       if (!res.ok) {
           const errText = await res.text().catch(() => res.statusText);
-          console.error(`[ST-Copilot-Debug] API returned HTTP Error ${res.status}: ${errText}`);
           _dbgAdd('CHAR_CREATE_HTTP_ERR', { status: res.status, text: errText });
           throw new Error(`HTTP ${res.status}: ${errText}`);
       }
 
-      const newAvatar = await res.text();
+      const newAvatar = (await res.text()).trim();
       _dbgAdd('CHAR_CREATE_SERVER_OK', { avatar: newAvatar });
 
-      await new Promise(r => setTimeout(r, 400));
+      // Follow up with /api/characters/merge-attributes for full V2 fields that /api/characters/create ignores.
+      const v2Data = {};
+      const mergePayload = { avatar: newAvatar, data: v2Data };
+      let needsMerge = false;
+
+      if (Array.isArray(data.alternate_greetings) && data.alternate_greetings.length) {
+          v2Data.alternate_greetings = data.alternate_greetings.map(g => String(g ?? ''));
+          needsMerge = true;
+      }
+      if (data.system_prompt) { v2Data.system_prompt = String(data.system_prompt); needsMerge = true; }
+      if (data.post_history_instructions) { v2Data.post_history_instructions = String(data.post_history_instructions); needsMerge = true; }
+      if (data.creator) { v2Data.creator = String(data.creator); needsMerge = true; }
+      if (data.character_version) { v2Data.character_version = String(data.character_version); needsMerge = true; }
+      if (data.creator_notes) {
+          v2Data.creator_notes = String(data.creator_notes);
+          mergePayload.creatorcomment = String(data.creator_notes);
+          needsMerge = true;
+      }
+      if (data.depth_prompt && typeof data.depth_prompt === 'object') {
+          v2Data.extensions = { depth_prompt: data.depth_prompt };
+          needsMerge = true;
+      }
+      if (tagsArray.length) {
+          v2Data.tags = tagsArray;
+          mergePayload.tags = tagsArray;
+          needsMerge = true;
+      }
+
+      if (needsMerge && newAvatar) {
+          const mergeRes = await fetch('/api/characters/merge-attributes', {
+              method: 'POST',
+              headers: { ...(ctx.getRequestHeaders ? ctx.getRequestHeaders() : {}), 'Content-Type': 'application/json' },
+              body: JSON.stringify(mergePayload),
+          });
+          if (!mergeRes.ok) {
+              const errText = await mergeRes.text().catch(() => mergeRes.statusText);
+              _dbgAdd('CHAR_CREATE_V2_MERGE_ERR', { avatar: newAvatar, status: mergeRes.status, errText });
+          }
+      }
 
       try {
-          if (typeof ctx.getCharacters === 'function') {
-              await ctx.getCharacters();
-          } else if (typeof window.getCharacters === 'function') {
-              await window.getCharacters();
-          }
-      } catch(e) {
-          console.warn('[ST-Copilot-Debug] Failed to reload list of characters:', e);
+          if (typeof ctx.getCharacters === 'function') await ctx.getCharacters();
+          else if (typeof window !== 'undefined' && typeof window.getCharacters === 'function') await window.getCharacters();
+      } catch (e) {
           _dbgAdd('CHAR_CREATE_RELOAD_ERR', { error: e.message });
       }
 
-      const chars = ctx.characters || window.characters || [];
-      
+      const chars = ctx.characters || (typeof window !== 'undefined' ? window.characters : []) || [];
       const foundChar = chars.find(c => c.avatar === newAvatar);
-      if (foundChar) {
-          _dbgAdd('CHAR_CREATE_CACHE_FOUND', { name: foundChar.name, tags: foundChar.tags });
-
-          if (typeof ctx.importTags === 'function') {
-              try {
-                  const importResult = await ctx.importTags(foundChar, { importSetting: 3 });
-                  _dbgAdd('CHAR_CREATE_IMPORT_TAGS_DONE', { result: importResult });
-              } catch (importErr) {
-                  console.error('[ST-Copilot-Debug] Exception inside importTags():', importErr);
-                  _dbgAdd('CHAR_CREATE_IMPORT_TAGS_FAIL', { error: importErr.message, stack: importErr.stack });
-              }
-          } else {
-              _dbgAdd('CHAR_CREATE_IMPORT_TAGS_MISSING', { reason: 'ctx.importTags is not a function' });
-          }
-      } else {
-          console.error(`[ST-Copilot-Debug] Character "${newAvatar}" is missing from ST cache!`);
-          _dbgAdd('CHAR_CREATE_CACHE_MISSING', { avatar: newAvatar });
+      if (foundChar && typeof ctx.importTags === 'function') {
+          try { await ctx.importTags(foundChar, { importSetting: 3 }); } catch (_) {}
       }
 
       try {
-          if (typeof window.PrintCharacterList === 'function') {
-              window.PrintCharacterList();
-          }
-          const es = ctx.eventSource || window.eventSource;
-          const et = ctx.event_types || window.event_types;
-          if (es && et?.CHARACTERS_UPDATED) {
-              es.emit(et.CHARACTERS_UPDATED);
-          }
-      } catch(e) {
-          console.warn('[ST-Copilot-Debug] UI redraw error:', e);
-      }
+          if (typeof window !== 'undefined' && typeof window.PrintCharacterList === 'function') window.PrintCharacterList();
+          const es = ctx.eventSource || (typeof window !== 'undefined' ? window.eventSource : null);
+          const et = ctx.event_types || (typeof window !== 'undefined' ? window.event_types : null);
+          if (es && et?.CHARACTERS_UPDATED) es.emit(et.CHARACTERS_UPDATED);
+      } catch (_) {}
 
-      return true;
+      return newAvatar || true;
   }
 
   function buildAltGreetingsPicker(container, isOverride = false) {
@@ -6366,107 +7872,67 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       buildAltGreetingsPicker(document.getElementById('scp-sp-ov-ce-alt-greetings-picker'), true);
   }
 
+  async function applyCharChangesDetailed(changes, char, afterMsgId = null) {
+      if (!char) {
+          toastr.error('[CharEdit] No active character.', EXT_DISPLAY);
+          return { applied: [], failed: changes.map(op => ({ op, error: 'No active character' })), backupId: null };
+      }
+      const res = await applyCardOpsEngine(char, changes);
+      if (res.applied.length > 0) {
+          logCharEditHistory(res.applied, 'Applied', afterMsgId, char.name);
+          toastr.success(`[CharEdit] ${res.applied.length} change(s) applied to ${char.name}.`, EXT_DISPLAY);
+      }
+      if (res.failed.length > 0) {
+          for (const f of res.failed.slice(0, 3)) {
+              toastr.warning(`[CharEdit] ${f.error}`, EXT_DISPLAY, { timeOut: 8000 });
+          }
+          toastr.warning(`[CharEdit] ${res.failed.length} change(s) failed and were kept as pending.`, EXT_DISPLAY, { timeOut: 8000 });
+      }
+      return res;
+  }
+
   // Returns the changes that failed, so callers can keep them pending.
   async function applyCharChanges(changes, char, afterMsgId = null) {
-      if (!char) { toastr.error('[CharEdit] No active character.', EXT_DISPLAY); return [...changes]; }
-      const successLog = [];
-      const failed = [];
+      const res = await applyCharChangesDetailed(changes, char, afterMsgId);
+      return res.failed.map(f => f.op);
+  }
 
-      // Rename last: it renames the card file, and the other edits are addressed by file name.
-      const ordered = [...changes.filter(c => c.field !== 'name'), ...changes.filter(c => c.field === 'name')];
+  const CHAR_FIELD_LABELS = {
+      name: 'Name',
+      tags: 'Tags',
+      description: 'Description',
+      personality: 'Personality',
+      scenario: 'Scenario',
+      first_mes: 'First Message',
+      mes_example: 'Example Dialogue',
+      authors_note: "Author's Note",
+      user_persona: 'User Persona',
+      alternate_greetings: 'Alternate Greetings',
+      system_prompt: 'Main Prompt Override',
+      post_history_instructions: 'Post-History Instructions',
+      creator_notes: 'Creator Notes',
+      creator: 'Creator',
+      character_version: 'Version',
+      depth_prompt: 'Depth Prompt',
+  };
 
-      for (const change of ordered) {
-          const { field, action } = change;
-          if (!field) continue;
-          try {
-              if (field === 'alternate_greetings') {
-                  const greetings = [...(char.data?.alternate_greetings || [])];
-                  if (action === 'append') {
-                      greetings.push(change.value || '');
-                      await saveCharacterField(char, 'alternate_greetings', greetings);
-                      successLog.push(change);
-                  } else {
-                      const idx = (change.index || 1) - 1;
-                      if (idx < 0 || idx >= greetings.length) { toastr.warning(`[CharEdit] Greeting index ${change.index} out of range.`, EXT_DISPLAY); failed.push(change); continue; }
-
-                      if (action === 'overwrite') {
-                          greetings[idx] = change.value || '';
-                      } else if (action === 'prepend') {
-                          greetings[idx] = (change.value || '') + (greetings[idx] ? '\n\n' + greetings[idx] : '');
-                      } else if (action === 'append_text') {
-                          greetings[idx] = (greetings[idx] ? greetings[idx] + '\n\n' : '') + (change.value || '');
-                      } else if (action === 'replace') {
-                          let current = greetings[idx];
-                          let allMatched = true;
-                          for (const patch of (change.patches || [])) {
-                              const { result, matched } = applySearchReplaceToField(current, patch.search || '', patch.replace || '');
-                              if (!matched) { toastr.warning(`[CharEdit] SEARCH not found in greeting #${change.index}.`, EXT_DISPLAY); allMatched = false; break; }
-                              current = result;
-                          }
-                          if (!allMatched) { failed.push(change); continue; }
-                          greetings[idx] = current;
-                      }
-
-                      await saveCharacterField(char, 'alternate_greetings', greetings);
-                      successLog.push(change);
-                  }
-              } else if (action === 'overwrite') {
-                  await saveCharacterField(char, field, change.value || '');
-                  successLog.push(change);
-              } else if (action === 'prepend') {
-                  const current = String(getCharFieldValue(char, field));
-                  await saveCharacterField(char, field, change.value + (current ? '\n\n' + current : ''));
-                  successLog.push(change);
-              } else if (action === 'append_text') {
-                  const current = String(getCharFieldValue(char, field));
-                  await saveCharacterField(char, field, (current ? current + '\n\n' : '') + change.value);
-                  successLog.push(change);
-              } else if (action === 'replace') {
-                  let current = String(getCharFieldValue(char, field));
-                  let allMatched = true;
-                  for (const patch of (change.patches || [])) {
-                      const { result, matched } = applySearchReplaceToField(current, patch.search || '', patch.replace || '');
-                      if (!matched) { toastr.warning(`[CharEdit] SEARCH not found in field "${field}": "${(patch.search || '').slice(0, 60)}…"`, EXT_DISPLAY, { timeOut: 8000 }); allMatched = false; break; }
-                      current = result;
-                  }
-                  if (!allMatched) { failed.push(change); continue; }
-                  await saveCharacterField(char, field, current);
-                  successLog.push(change);
-              }
-          } catch (e) {
-              console.error(`[ST-Copilot-Debug] Failed on char field "${field}":`, e);
-              toastr.error(`[CharEdit] Failed on "${field}": ${e.message}`, EXT_DISPLAY, { timeOut: 10000 });
-              failed.push(change);
-          }
-      }
-
-      if (successLog.length > 0) {
-          logCharEditHistory(successLog, 'Applied', afterMsgId, char.name);
-          toastr.success(`[CharEdit] ${successLog.length} change(s) applied to ${char.name}.`, EXT_DISPLAY);
-      }
-      if (failed.length > 0) {
-          toastr.warning(`[CharEdit] ${failed.length} change(s) failed and were kept as pending.`, EXT_DISPLAY, { timeOut: 8000 });
-      }
-      return failed;
+  function _getCharFieldLabel(f) {
+      if (CHAR_FIELD_LABELS[f]) return CHAR_FIELD_LABELS[f];
+      if (f && f.startsWith('evolutia_char:')) return `Aspect (Char): ${f.split('evolutia_char:')[1]}`;
+      if (f && f.startsWith('evolutia_user:')) return `Aspect (User): ${f.split('evolutia_user:')[1]}`;
+      return f || '?';
   }
 
   function logCharEditHistory(changes, statusStr, afterMsgId = null, charName = null) {
       if (!changes?.length) return;
       try {
-          const getFieldLabel = (f) => {
-              const LBLS = { name:'Name', tags:'Tags', description:'Description', personality:'Personality', scenario:'Scenario', first_mes:'First Message', mes_example:'Example Dialogue', authors_note:"Author's Note", user_persona:"User Persona", alternate_greetings:'Alternate Greetings', system_prompt:'Main Prompt Override', post_history_instructions:'Post-History Instructions', creator_notes:'Creator Notes' };
-              if (LBLS[f]) return LBLS[f];
-              if (f && f.startsWith('evolutia_char:')) return `Aspect (Char): ${f.split('evolutia_char:')[1]}`;
-              if (f && f.startsWith('evolutia_user:')) return `Aspect (User): ${f.split('evolutia_user:')[1]}`;
-              return f || '?';
-          };
           const session = getCurrentSession();
           const icon = statusStr === 'Applied' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
           const actionText = statusStr === 'Applied' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED (ignored)');
 
           const newLines = changes.map(c => {
               const patches = c.patches ? ` (${c.patches.length} patch${c.patches.length !== 1 ? 'es' : ''})` : '';
-              return `${icon} **${actionText}**: \`${escHtml(getFieldLabel(c.field))}\` — ${escHtml(c.action || '?')}${c.index ? ` #${c.index}` : ''}${patches}`;
+              return `${icon} **${actionText}**: \`${escHtml(_getCharFieldLabel(c.field))}\` — ${escHtml(c.action || '?')}${c.index ? ` #${c.index}` : ''}${patches}`;
           });
 
           if (afterMsgId && addHistoryToSwipe(afterMsgId, newLines, charName)) return;
@@ -6482,8 +7948,8 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           const session = getCurrentSession();
           const icon = statusStr === 'Applied' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
           const actionText = statusStr === 'Applied' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED (ignored)');
-          const newLines = [`${icon} **${actionText}**: Character Creation Proposal for "${escHtml(creationData.name_suggestion || 'New Character')}"`];
-          
+          const newLines = [`${icon} **${actionText}**: Character Creation Proposal for "${escHtml(creationData.name || creationData.name_suggestion || 'New Character')}"`];
+
           if (afterMsgId && addHistoryToSwipe(afterMsgId, newLines)) return;
 
           const histText = `**System Notification** — Character card edits:\n${newLines.join('\n')}`;
@@ -6492,44 +7958,48 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       } catch (_) {}
   }
 
+  function _changeToStructuredOp(c) {
+      const base = c.char ? { char: c.char } : {};
+      if (c.field === 'alternate_greetings') {
+          if (c.action === 'append' || c.action === 'add_greeting') return { ...base, op: 'add_greeting', text: c.value ?? '' };
+          if (c.action === 'overwrite' || c.action === 'replace_greeting') return { ...base, op: 'replace_greeting', index: c.index || 1, text: c.value ?? '' };
+          if (c.action === 'replace' || c.action === 'patch_greeting') return { ...base, op: 'patch_greeting', index: c.index || 1, patches: (c.patches || []).map(p => ({ anchor: p.search || p.anchor, replace: p.replace ?? '' })) };
+          if (c.action === 'remove_greeting') return { ...base, op: 'remove_greeting', index: c.index };
+          if (c.action === 'reorder_greetings') return { ...base, op: 'reorder_greetings', order: c.order };
+      }
+      if (c.field === 'tags' && ['add_tags', 'remove_tags', 'set_tags'].includes(c.action)) {
+          return { ...base, op: c.action, tags: c.tags || [] };
+      }
+      if (c.action === 'rename_character') return { ...base, op: 'rename_character', name: c.value ?? '' };
+      if (c.action === 'replace') return { ...base, op: 'patch_field', field: c.field, ...(c.index ? { index: c.index } : {}), patches: (c.patches || []).map(p => ({ anchor: p.search || p.anchor, replace: p.replace ?? '' })) };
+      if (c.action === 'prepend') return { ...base, op: 'prepend_field', field: c.field, ...(c.index ? { index: c.index } : {}), value: c.value ?? '' };
+      if (c.action === 'append_text') return { ...base, op: 'append_field', field: c.field, ...(c.index ? { index: c.index } : {}), value: c.value ?? '' };
+      return { ...base, op: 'set_field', field: c.field, ...(c.index ? { index: c.index } : {}), value: c.value ?? '' };
+  }
+
   function reconstructCharChangesBlock(pendingChanges) {
       if (!pendingChanges.length) return '';
-      let xml = '```character-changes\n';
-      for (const c of pendingChanges) {
-          // Keep the routing attribute, or group-chat edits lose their target after a reload.
-          const ch = c.char ? ` char="${String(c.char).replace(/"/g, "'")}"` : '';
-          if (c.action === 'replace') {
-              xml += `<replace${ch} field="${c.field}"${c.index ? ` index="${c.index}"` : ''}>\n`;
-              for (const p of c.patches) {
-                  xml += `<<<<<<< SEARCH\n${p.search}\n=======\n${p.replace}\n>>>>>>> REPLACE\n`;
-              }
-              xml += `</replace>\n`;
-          } else if (c.action === 'overwrite') {
-              xml += `<overwrite${ch} field="${c.field}"${c.index ? ` index="${c.index}"` : ''}>${c.value}</overwrite>\n`;
-          } else if (c.action === 'append') {
-              xml += `<append${ch} field="${c.field}">${c.value}</append>\n`;
-          } else if (c.action === 'prepend') {
-              xml += `<prepend${ch} field="${c.field}"${c.index ? ` index="${c.index}"` : ''}>${c.value}</prepend>\n`;
-          } else if (c.action === 'append_text') {
-              xml += `<append_text${ch} field="${c.field}"${c.index ? ` index="${c.index}"` : ''}>${c.value}</append_text>\n`;
-          }
-      }
-      xml += '```';
-      return xml;
+      const ops = pendingChanges.map(_changeToStructuredOp);
+      return '```character-changes\n' + JSON.stringify({ ops }, null, 2) + '\n```';
   }
 
   function renderCharCreationCard(creationData, msgEl) {
       document.querySelector(`.scp-char-creation-card[data-for="${msgEl.dataset.id}"]`)?.remove();
 
       const editableData = {
-          name: creationData.name_suggestion || '',
+          name: creationData.name || creationData.name_suggestion || '',
           description: creationData.description || '',
           personality: creationData.personality || '',
           scenario: creationData.scenario || '',
           first_mes: creationData.first_mes || '',
           mes_example: creationData.mes_example || '',
           tags: Array.isArray(creationData.tags) ? creationData.tags.join(', ') : (creationData.tags || ''),
+          alternate_greetings: Array.isArray(creationData.alternate_greetings) ? [...creationData.alternate_greetings] : [],
+          system_prompt: creationData.system_prompt || '',
+          post_history_instructions: creationData.post_history_instructions || '',
           creator_notes: creationData.creator_notes || '',
+          creator: creationData.creator || '',
+          character_version: creationData.character_version || '',
       };
 
       const FIELDS = [
@@ -6540,7 +8010,11 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           { key: 'scenario',    label: 'Scenario',         multiline: true, rows: 3 },
           { key: 'first_mes',   label: 'First Message',    multiline: true, rows: 3 },
           { key: 'mes_example', label: 'Example Dialogue', multiline: true, rows: 3 },
-          { key: 'creator_notes', label: 'Creator Notes',  multiline: true, rows: 3, hint: 'not sent to the roleplay AI' },
+          { key: 'system_prompt', label: 'System Prompt Override', multiline: true, rows: 2 },
+          { key: 'post_history_instructions', label: 'Post-History Instructions', multiline: true, rows: 2 },
+          { key: 'creator_notes', label: 'Creator Notes',  multiline: true, rows: 2, hint: 'not sent to the roleplay AI' },
+          { key: 'creator',     label: 'Creator',          multiline: false },
+          { key: 'character_version', label: 'Version',    multiline: false },
       ];
 
       const card = document.createElement('div');
@@ -6550,10 +8024,10 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       const stripAndRemove = () => {
           const session = getCurrentSession();
           const msg = session.messages.find(m => m.id === card.dataset.for);
-          if (msg) { 
-              msg.content = stripCharCreationBlock(msg.content); 
+          if (msg) {
+              msg.content = stripCharCreationBlock(msg.content);
               if (msg.swipes) msg.swipes[msg.swipeIndex || 0].content = msg.content;
-              saveSessionsToMetadata(); 
+              saveSessionsToMetadata();
           }
           card.remove();
       };
@@ -6574,13 +8048,17 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
       const hint = document.createElement('div');
       hint.style.cssText = 'font-size:11px;color:var(--scp-text-muted);padding:6px 2px 4px;font-style:italic';
-      hint.textContent = 'Review and edit the proposed character. Name is required.';
+      hint.textContent = 'Review and edit the proposed V2 character card. Name is required.';
       card.appendChild(hint);
 
       const fieldsWrap = document.createElement('div');
       fieldsWrap.style.cssText = 'display:flex;flex-direction:column;gap:8px;margin-top:4px';
       const inputs = {};
       for (const f of FIELDS) {
+          // Hide optional empty advanced fields unless populated or core
+          const isOptionalAdv = ['system_prompt', 'post_history_instructions', 'creator', 'character_version'].includes(f.key);
+          if (isOptionalAdv && !editableData[f.key]) continue;
+
           const row = document.createElement('div');
           row.className = 'scp-lb-pe-row';
           const lbl = document.createElement('label');
@@ -6603,6 +8081,28 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           row.appendChild(lbl); row.appendChild(inp);
           fieldsWrap.appendChild(row);
       }
+
+      if (editableData.alternate_greetings.length) {
+          const agRow = document.createElement('div');
+          agRow.className = 'scp-lb-pe-row';
+          const lbl = document.createElement('label');
+          lbl.className = 'scp-lb-pe-label';
+          lbl.textContent = `Alternate Greetings (${editableData.alternate_greetings.length})`;
+          const agList = document.createElement('div');
+          agList.style.cssText = 'display:flex;flex-direction:column;gap:6px;width:100%';
+          editableData.alternate_greetings.forEach((g, idx) => {
+              const ta = document.createElement('textarea');
+              ta.rows = 2;
+              ta.className = 'scp-lb-pe-textarea';
+              ta.value = g;
+              ta.placeholder = `Alternate greeting #${idx + 1}`;
+              ta.addEventListener('input', () => { editableData.alternate_greetings[idx] = ta.value; });
+              agList.appendChild(ta);
+          });
+          agRow.append(lbl, agList);
+          fieldsWrap.appendChild(agRow);
+      }
+
       card.appendChild(fieldsWrap);
 
       const footer = document.createElement('div');
@@ -6620,23 +8120,17 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       createBtn.addEventListener('click', async () => {
           if (!editableData.name?.trim()) {
               toastr.warning('Character name is required.', EXT_DISPLAY);
-              inputs.name.focus();
+              inputs.name?.focus();
               return;
           }
           createBtn.disabled = true;
           createBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Creating…';
-          const session = getCurrentSession();
-          const msgForStrip = session.messages.find(m => m.id === card.dataset.for);
-          if (msgForStrip) { 
-              msgForStrip.content = stripCharCreationBlock(msgForStrip.content); 
-              if (msgForStrip.swipes) msgForStrip.swipes[msgForStrip.swipeIndex || 0].content = msgForStrip.content;
-              saveSessionsToMetadata(); 
-          }
           try {
               await createCharacterAPI(editableData);
+              // Strip block ONLY after character creation succeeds so failures never lose the draft.
               logCharCreationHistory(editableData, 'Applied', card.dataset.for);
               toastr.success(`Character "${escHtml(editableData.name)}" created!`, EXT_DISPLAY);
-              card.remove();
+              stripAndRemove();
           } catch (e) {
               console.error('[ST-Copilot-Debug] Character creation UI error:', e);
               toastr.error(`Failed: ${e.message}`, EXT_DISPLAY, { timeOut: 10000 });
@@ -6658,402 +8152,196 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       bringWindowToFront();
   }
 
-  // `extraCard` is included even when it is no longer in the DOM (a rename can re-render the chat).
-  function _syncAllCardsToMessage(msgId, extraCard = null) {
+  function _syncAllCharCardsToMessage(msgId) {
       const session = getCurrentSession();
       const msg = session.messages.find(m => m.id === msgId);
-      if (!msg) return null;
+      if (!msg) return;
       const cards = [...document.querySelectorAll(`.scp-char-proposal-card[data-for="${msgId}"]`)];
-      if (extraCard && !cards.includes(extraCard)) cards.push(extraCard);
       const pendingAll = [];
-      cards.forEach(c => {
-          const ec = c._editableChanges || [];
-          const states = c._itemStates || [];
-          ec.forEach((change, i) => {
-              if (states[i] !== 'pending') return;
-              if (c._char?.name) change.char = c._char.name;
-              pendingAll.push(change);
-          });
-      });
+      for (const c of cards) {
+          if (typeof c._getPendingChanges === 'function') {
+              pendingAll.push(...c._getPendingChanges());
+          }
+      }
       const stripped = stripCharChangesBlock(msg.content);
       msg.content = pendingAll.length ? stripped + '\n\n' + reconstructCharChangesBlock(pendingAll) : stripped;
       if (msg.swipes) msg.swipes[msg.swipeIndex || 0].content = msg.content;
       saveSessionsToMetadata();
-      return msg;
   }
 
-  // After a batch that included a rename: the card may have been re-rendered or removed,
-  // so write the failed edits back as pending and redraw the message from storage.
-  function _restoreFailedAfterRename(msgId, card) {
-      const msg = _syncAllCardsToMessage(msgId, card);
-      if (!msg) return;
-      const msgEl = document.querySelector(`.scp-msg[data-id="${msgId}"]`) || card.closest?.('[data-id]');
-      if (msgEl) _renderMsgBodyContent(msgEl, msg);
+  function _computeCharChangePreview(c, char) {
+      if (c.action === 'remove_greeting') return `Remove alternate greeting #${c.index}`;
+      if (c.action === 'reorder_greetings') return `Reorder greetings to [${(c.order || []).join(', ')}]`;
+      if (c.action === 'add_tags') return `+ ${(c.tags || []).join(', ')}`;
+      if (c.action === 'remove_tags') return `− ${(c.tags || []).join(', ')}`;
+      if (c.action === 'set_tags') return (c.tags || []).join(', ');
+      if (c.action === 'replace' || c.action === 'patch_greeting') {
+          return (c.patches || []).map((p, i) => `Patch ${i + 1}: "${(p.search || '').slice(0, 60)}" → "${(p.replace || '').slice(0, 60)}"`).join('\n');
+      }
+      const val = String(c.value ?? '');
+      return val.length > 160 ? val.slice(0, 160) + '…' : val;
+  }
+
+  function _computeCharDiff(c, char) {
+      if (c.field === 'alternate_greetings') {
+          const arr = Array.isArray(char.data?.alternate_greetings) ? char.data.alternate_greetings : [];
+          if (c.action === 'append' || c.action === 'add_greeting') return { original: '', next: String(c.value ?? '') };
+          const idx = (c.index || 1) - 1;
+          const orig = arr[idx] || '';
+          if (c.action === 'remove_greeting') return { original: orig, next: '' };
+          if (c.action === 'overwrite' || c.action === 'replace_greeting') return { original: orig, next: String(c.value ?? '') };
+          if (c.action === 'prepend') return { original: orig, next: String(c.value ?? '') + (orig ? '\n\n' + orig : '') };
+          if (c.action === 'append_text') return { original: orig, next: (orig ? orig + '\n\n' : '') + String(c.value ?? '') };
+          let cur = orig;
+          for (const p of (c.patches || [])) cur = applySearchReplaceToField(cur, p.search || p.anchor || '', p.replace ?? '').result;
+          return { original: orig, next: cur };
+      }
+      const orig = String(getCharFieldValue(char, c.field) || '');
+      if (c.action === 'overwrite' || c.action === 'rename_character') return { original: orig, next: String(c.value ?? '') };
+      if (c.action === 'prepend') return { original: orig, next: String(c.value ?? '') + (orig ? '\n\n' + orig : '') };
+      if (c.action === 'append_text') return { original: orig, next: (orig ? orig + '\n\n' : '') + String(c.value ?? '') };
+      if (c.action === 'set_tags') return { original: orig, next: (c.tags || []).join(', ') };
+      if (c.action === 'add_tags') return { original: orig, next: [...new Set([...orig.split(',').map(s => s.trim()).filter(Boolean), ...(c.tags || [])])].join(', ') };
+      if (c.action === 'remove_tags') {
+          const rm = new Set((c.tags || []).map(t => t.toLowerCase()));
+          return { original: orig, next: orig.split(',').map(s => s.trim()).filter(s => s && !rm.has(s.toLowerCase())).join(', ') };
+      }
+      let cur = orig;
+      for (const p of (c.patches || [])) cur = applySearchReplaceToField(cur, p.search || p.anchor || '', p.replace ?? '').result;
+      return { original: orig, next: cur };
   }
 
   function _buildCharProposalCardForCharacter(changes, msgEl, char) {
       const msgId = msgEl.dataset.id;
-      const editableChanges = changes.map(c => JSON.parse(JSON.stringify(c)));
-      editableChanges.forEach(c => { c.char = char.name; });
-      const itemStates = editableChanges.map(() => 'pending');
-
-      const getFieldLabel = (f) => {
-          const LBLS = { name:'Name', tags:'Tags', description:'Description', personality:'Personality', scenario:'Scenario', first_mes:'First Message', mes_example:'Example Dialogue', authors_note:"Author's Note", user_persona:"User Persona", alternate_greetings:'Alternate Greetings', system_prompt:'Main Prompt Override', post_history_instructions:'Post-History Instructions', creator_notes:'Creator Notes' };
-          if (LBLS[f]) return LBLS[f];
-          if (f && f.startsWith('evolutia_char:')) return `Aspect (Char): ${f.split('evolutia_char:')[1]}`;
-          if (f && f.startsWith('evolutia_user:')) return `Aspect (User): ${f.split('evolutia_user:')[1]}`;
-          return f || '?';
+      const actionBadges = {
+          overwrite: 'Set',
+          replace: 'Patch',
+          prepend: 'Prepend',
+          append_text: 'Append',
+          append: '+ Greeting',
+          add_greeting: '+ Greeting',
+          replace_greeting: 'Set Greeting',
+          patch_greeting: 'Patch Greeting',
+          remove_greeting: '− Greeting',
+          reorder_greetings: 'Reorder',
+          add_tags: '+ Tags',
+          remove_tags: '− Tags',
+          set_tags: 'Set Tags',
+          rename_character: 'Rename',
       };
 
-      const card = document.createElement('div');
-      card.className = 'scp-lb-proposal-card scp-char-proposal-card';
-      card.dataset.for = msgId;
-      card.style.margin = '8px 0 0 0';
-      card._editableChanges = editableChanges;
-      card._itemStates = itemStates;
-      card._char = char;
-
-      const getPending = () => itemStates.filter(s => s === 'pending').length;
-      const checkAllResolved = () => {
-          if (getPending() > 0) return;
-          card.remove();
-          const remaining = document.querySelectorAll(`.scp-char-proposal-card[data-for="${msgId}"]`);
-          if (!remaining.length) {
-              const msg = getCurrentSession().messages.find(m => m.id === msgId);
-              if (msg) _renderMsgBodyContent(msgEl, msg);
-          }
-      };
-
-      const validateReplaceChange = (change) => {
-          let current;
-          if (change.field === 'alternate_greetings') {
-              const idx = (change.index || 1) - 1;
-              current = (char.data?.alternate_greetings || [])[idx] || '';
-          } else {
-              current = String(getCharFieldValue(char, change.field));
-          }
-          for (const patch of (change.patches || [])) {
-              const { matched, result } = applySearchReplaceToField(current, patch.search || '', patch.replace || '');
-              if (!matched) return { valid: false, reason: `SEARCH not found: "${(patch.search || '').slice(0, 50)}"` };
-              current = result;
-          }
-          return { valid: true };
-      };
-
-      const getAppliedResult = (change) => {
-          if (change.action === 'overwrite') return change.value || '';
-          if (change.action === 'append' && change.field === 'alternate_greetings') return change.value || '';
-          let current;
-          if (change.field === 'alternate_greetings') {
-              const idx = (change.index || 1) - 1;
-              current = (char.data?.alternate_greetings || [])[idx] || '';
-          } else {
-              current = String(getCharFieldValue(char, change.field));
-          }
-          // Must mirror applyCharChanges.
-          if (change.action === 'prepend') return (change.value || '') + (current ? '\n\n' + current : '');
-          if (change.action === 'append_text') return (current ? current + '\n\n' : '') + (change.value || '');
-          for (const patch of (change.patches || [])) {
-              const { result } = applySearchReplaceToField(current, patch.search || patch.anchor || '', patch.replace || '');
-              current = result;
-          }
-          return current;
-      };
-
-      const header = document.createElement('div');
-      header.className = 'scp-lb-proposal-header';
-      const headerLeft = document.createElement('div');
-      headerLeft.style.cssText = 'display:flex;align-items:center;gap:8px;flex:1;min-width:0';
-      const countBadge = document.createElement('span');
-      countBadge.className = 'scp-lb-proposal-count';
-      countBadge.textContent = `${editableChanges.length} pending`;
-      headerLeft.innerHTML = `<span class="scp-lb-proposal-icon" style="color:var(--scp-accent);display:flex"><i class="fa-solid fa-user-pen"></i></span><span class="scp-lb-proposal-title">Proposed Edits: ${escHtml(char.name)}</span>`;
-      headerLeft.appendChild(countBadge);
-      const dismissBtn = document.createElement('button');
-      dismissBtn.className = 'scp-lb-proposal-dismiss'; dismissBtn.innerHTML = I.x; dismissBtn.title = 'Dismiss';
-      dismissBtn.addEventListener('click', () => {
-          const pending = editableChanges.filter((_, i) => itemStates[i] === 'pending');
-          if (pending.length > 0) logCharEditHistory(pending, 'Dismissed', msgId, char.name);
-          itemStates.forEach((s, i) => { if (s === 'pending') itemStates[i] = 'dismissed'; });
-          _syncAllCardsToMessage(msgId);
-          card.remove();
+      const items = changes.map((raw, idx) => {
+          const c = JSON.parse(JSON.stringify(raw));
+          c.char = char.name;
+          const label = _getCharFieldLabel(c.field) + (c.index ? ` #${c.index}` : '');
+          return {
+              id: `char_${char.avatar}_${idx}`,
+              action: c.action || 'edit',
+              actionLabel: actionBadges[c.action] || (c.action || 'edit'),
+              title: label,
+              subtitle: c.patches?.length ? `${c.patches.length} patch(es)` : '',
+              preview: _computeCharChangePreview(c),
+              selected: true,
+              hasDiff: c.action !== 'reorder_greetings',
+              data: c,
+          };
       });
-      header.appendChild(headerLeft); header.appendChild(dismissBtn);
 
-      const list = document.createElement('div');
-      list.className = 'scp-lb-proposal-list';
+      const pendingIds = new Set(items.map(it => it.id));
 
-      const itemEls = editableChanges.map((c, ci) => {
-          const item = document.createElement('div');
-          item.className = `scp-lb-proposal-item ${c.action === 'append' ? 'scp-lb-proposal-add' : 'scp-lb-proposal-edit'}`;
-
-          const hdr = document.createElement('div');
-          hdr.className = 'scp-lb-proposal-item-header';
-
-          const meta = document.createElement('div');
-          meta.style.cssText = 'display:flex;align-items:center;gap:8px;flex:1;flex-wrap:wrap;min-width:0';
-          const patchCount = c.patches?.length > 1 ? ` (${c.patches.length})` : '';
-          const actionLabel = c.action === 'append' ? '+ Append'
-              : c.action === 'overwrite' ? '↺ Overwrite'
-              : c.action === 'prepend' ? '⬆ Prepend'
-              : c.action === 'append_text' ? '⬇ Append'
-              : `✎ Replace${patchCount}`;
-          meta.innerHTML = `<span class="scp-lb-proposal-action">${escHtml(actionLabel)}</span><span class="scp-lb-proposal-name">${escHtml(getFieldLabel(c.field))}${c.index?` #${c.index}`:''}</span>`;
-
-          const btns = document.createElement('div');
-          btns.className = 'scp-lb-proposal-item-btns';
-
-          if (c.action === 'replace' || c.action === 'overwrite') {
-              const diffBtn = document.createElement('button');
-              diffBtn.className = 'scp-lb-proposal-diff-btn'; diffBtn.title = 'View diff'; diffBtn.innerHTML = I.diff;
-              diffBtn.addEventListener('click', e => {
-                  e.stopPropagation();
-                  const change = editableChanges[ci];
-                  let original;
-                  if (change.field === 'alternate_greetings') {
-                      const idx = (change.index || 1) - 1;
-                      original = (char.data?.alternate_greetings || [])[idx] || '';
-                  } else {
-                      original = String(getCharFieldValue(char, change.field));
-                  }
-                  const result = getAppliedResult(change);
-                  const title = `Diff: ${getFieldLabel(c.field)}${c.index?` #${c.index}`:''} (${char.name})`;
-                  openTextDiffModal(title, original, result);
-              });
-              btns.appendChild(diffBtn);
-          }
-
-          const editToggleBtn = document.createElement('button');
-          editToggleBtn.className = 'scp-lb-proposal-edit-toggle'; editToggleBtn.title = 'Edit before applying'; editToggleBtn.textContent = '✎';
-          btns.appendChild(editToggleBtn);
-
-          const applyBtn = document.createElement('button');
-          applyBtn.className = 'scp-lb-proposal-item-apply'; applyBtn.title = 'Apply'; applyBtn.textContent = '✓';
-
-          if (c.action === 'replace') {
-              const { valid, reason } = validateReplaceChange(editableChanges[ci]);
-              if (!valid) {
-                  applyBtn.disabled = true;
-                  applyBtn.title = reason || 'Cannot apply';
-                  item.style.borderLeftColor = 'var(--scp-danger)';
-                  const warn = document.createElement('div');
-                  warn.style.cssText = 'font-size:10px;color:var(--scp-danger);margin-top:4px';
-                  warn.textContent = `\u26A0 ${reason || 'SEARCH text not found — this edit may be outdated.'}`;
-                  meta.appendChild(warn);
+      const card = createGroupedProposalCard({
+          cardClass: 'scp-char-proposal-card',
+          msgId,
+          iconHtml: '<i class="fa-solid fa-user-pen"></i>',
+          title: `Proposed Card Edits: ${char.name}`,
+          items,
+          onDiff: (item) => {
+              const { original, next } = _computeCharDiff(item.data, char);
+              openTextDiffModal(`Diff: ${item.title} (${char.name})`, original, next);
+          },
+          renderEditPanel: (item, container) => {
+              const c = item.data;
+              const mkRow = (lblText, el) => {
+                  const row = document.createElement('div');
+                  row.className = 'scp-lb-pe-row';
+                  const lbl = document.createElement('label');
+                  lbl.className = 'scp-lb-pe-label';
+                  lbl.textContent = lblText;
+                  row.append(lbl, el);
+                  return row;
+              };
+              if (c.action === 'remove_greeting' || c.action === 'reorder_greetings') {
+                  container.textContent = _computeCharChangePreview(c);
+                  return;
               }
-          }
-
-          applyBtn.addEventListener('click', async e => {
-              e.stopPropagation();
-              if (itemStates[ci] !== 'pending' || applyBtn.disabled) return;
-              applyBtn.disabled = true; applyBtn.textContent = '\u2026';
-
-              const isNameField = editableChanges[ci].field === 'name';
-              if (isNameField) { itemStates[ci] = 'applied'; _syncAllCardsToMessage(msgId); }
-
-              try {
-                  const failed = await applyCharChanges([editableChanges[ci]], char, msgId);
-                  if (failed.length) {
-                      itemStates[ci] = 'pending';
-                      if (isNameField) _restoreFailedAfterRename(msgId, card);
-                      applyBtn.disabled = false; applyBtn.textContent = '\u2713';
-                      return;
-                  }
-                  if (!isNameField) { itemStates[ci] = 'applied'; _syncAllCardsToMessage(msgId); }
-
-                  item.classList.add('scp-lb-item-applied');
-                  btns.querySelectorAll('button').forEach(b => { b.disabled = true; });
-                  countBadge.textContent = `${getPending()} pending`; updateFooter();
-                  checkAllResolved();
-              } catch (err) {
-                  toastr.error(`Failed: ${err.message}`, EXT_DISPLAY);
-                  applyBtn.disabled = false; applyBtn.textContent = '\u2713';
-                  if (isNameField) { itemStates[ci] = 'pending'; _syncAllCardsToMessage(msgId); }
-              }
-          });
-
-          const rejectBtn = document.createElement('button');
-          rejectBtn.className = 'scp-lb-proposal-item-reject'; rejectBtn.title = 'Reject'; rejectBtn.textContent = '\u2715';
-          rejectBtn.addEventListener('click', e => {
-              e.stopPropagation();
-              if (itemStates[ci] !== 'pending') return;
-              itemStates[ci] = 'rejected';
-              item.classList.add('scp-lb-item-rejected');
-              btns.querySelectorAll('button').forEach(b => { b.disabled = true; });
-              logCharEditHistory([editableChanges[ci]], 'Rejected', msgId, char.name);
-              countBadge.textContent = `${getPending()} pending`; updateFooter();
-              _syncAllCardsToMessage(msgId);
-              checkAllResolved();
-          });
-
-          btns.appendChild(applyBtn); btns.appendChild(rejectBtn);
-          hdr.appendChild(meta); hdr.appendChild(btns);
-          item.appendChild(hdr);
-
-          const buildPreviewText = () => {
-              const change = editableChanges[ci];
-              if (change.action === 'replace' && change.patches?.length) {
-                  return change.patches.map((p, pi) => {
-                      const s = (p.search || '').replace(/\n/g, '\u21B5').slice(0, 80);
-                      const r = (p.replace || '').replace(/\n/g, '\u21B5').slice(0, 80);
-                      return `Patch ${pi+1}: "${s}" \u2192 "${r}"`;
-                  }).join('\n');
-              }
-              return change.value || '';
-          };
-
-          const previewEl = document.createElement('div');
-          previewEl.className = 'scp-lb-proposal-preview';
-          previewEl.style.whiteSpace = 'pre-wrap';
-          let _expanded = false;
-          const refreshPreview = () => {
-              const raw = buildPreviewText();
-              previewEl.textContent = (!_expanded && raw.length > 140) ? raw.slice(0, 140) + '\u2026' : raw;
-          };
-          refreshPreview();
-          previewEl.style.cursor = 'pointer';
-          previewEl.title = 'Click to expand/collapse';
-          previewEl.addEventListener('click', e => {
-              if (window.getSelection()?.toString().length > 0) return;
-              e.stopPropagation();
-              _expanded = !_expanded;
-              refreshPreview();
-          });
-          item.appendChild(previewEl);
-
-          const editPanel = document.createElement('div');
-          editPanel.className = 'scp-lb-proposal-edit-panel';
-          editPanel.style.display = 'none';
-
-          const mkRow = (labelHtml, el) => {
-              const row = document.createElement('div');
-              row.className = 'scp-lb-pe-row';
-              const lbl = document.createElement('label');
-              lbl.className = 'scp-lb-pe-label'; lbl.innerHTML = labelHtml;
-              row.appendChild(lbl); row.appendChild(el); return row;
-          };
-
-          const rebuildEditPanel = () => {
-              editPanel.innerHTML = '';
-              const change = editableChanges[ci];
-              if (change.action === 'replace') {
-                  (change.patches || []).forEach((patch, pi) => {
-                      const pHdr = document.createElement('div');
-                      pHdr.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:4px';
-                      pHdr.innerHTML = `<span style="font-size:10px;font-weight:700;color:var(--scp-accent);text-transform:uppercase;letter-spacing:.04em">Patch ${pi+1}</span>`;
-                      if (change.patches.length > 1) {
-                          const delP = document.createElement('button');
-                          delP.style.cssText = 'background:none;border:none;color:var(--scp-danger);cursor:pointer;font-size:11px;padding:0;font-family:var(--scp-font)';
-                          delP.textContent = '\u2715 Remove';
-                          delP.addEventListener('click', () => {
-                              change.patches.splice(pi, 1);
-                              rebuildEditPanel();
-                              const { valid } = validateReplaceChange(change); applyBtn.disabled = !valid;
-                              refreshPreview();
-                          });
-                          pHdr.appendChild(delP);
-                      }
-                      editPanel.appendChild(pHdr);
-
-                      const searchTa = document.createElement('textarea');
-                      searchTa.className = 'scp-lb-pe-textarea'; searchTa.rows = 2; searchTa.value = patch.search || '';
-                      searchTa.placeholder = 'first unique words || last unique words';
-                      searchTa.addEventListener('input', () => { editableChanges[ci].patches[pi].search = searchTa.value; });
-                      editPanel.appendChild(mkRow('Anchor', searchTa));
-
-                      const replaceTa = document.createElement('textarea');
-                      replaceTa.className = 'scp-lb-pe-textarea'; replaceTa.rows = 3; replaceTa.value = patch.replace || '';
-                      replaceTa.addEventListener('input', () => { change.patches[pi].replace = replaceTa.value; refreshPreview(); });
-                      editPanel.appendChild(mkRow('Replace', replaceTa));
-
-                      if (pi < change.patches.length - 1) {
-                          const sep = document.createElement('div');
-                          sep.style.cssText = 'height:1px;background:rgba(255,255,255,.07);margin:8px 0';
-                          editPanel.appendChild(sep);
-                      }
+              if (['add_tags', 'remove_tags', 'set_tags'].includes(c.action)) {
+                  const inp = document.createElement('input');
+                  inp.type = 'text';
+                  inp.className = 'scp-lb-pe-input';
+                  inp.value = (c.tags || []).join(', ');
+                  inp.addEventListener('input', () => {
+                      c.tags = inp.value.split(',').map(s => s.trim()).filter(Boolean);
                   });
-
-                  const addPatchBtn = document.createElement('button');
-                  addPatchBtn.className = 'scp-action-btn'; addPatchBtn.style.marginTop = '8px';
-                  addPatchBtn.innerHTML = `${I.plus}<span>Add Patch</span>`;
-                  addPatchBtn.addEventListener('click', () => { change.patches.push({ search: '', replace: '' }); rebuildEditPanel(); });
-                  editPanel.appendChild(addPatchBtn);
-              } else {
-                  const valueTa = document.createElement('textarea');
-                  valueTa.className = 'scp-lb-pe-textarea'; valueTa.rows = 5; valueTa.value = change.value || '';
-                  valueTa.addEventListener('input', () => { change.value = valueTa.value; refreshPreview(); });
-                  editPanel.appendChild(mkRow('Value', valueTa));
+                  container.appendChild(mkRow('Tags', inp));
+                  return;
               }
-          };
-          rebuildEditPanel();
-          item.appendChild(editPanel);
-
-          editToggleBtn.addEventListener('click', e => {
-              e.stopPropagation();
-              const isOpen = editPanel.style.display !== 'none';
-              editPanel.style.display = isOpen ? 'none' : 'flex';
-              previewEl.style.display = isOpen ? '' : 'none';
-              editToggleBtn.classList.toggle('active', !isOpen);
-              if (!isOpen) rebuildEditPanel();
-          });
-
-          list.appendChild(item);
-          return item;
+              if (c.action === 'replace' || c.action === 'patch_greeting') {
+                  (c.patches || []).forEach((p, pi) => {
+                      const sTa = document.createElement('textarea');
+                      sTa.className = 'scp-lb-pe-textarea'; sTa.rows = 2; sTa.value = p.search || '';
+                      sTa.addEventListener('input', () => { p.search = sTa.value; });
+                      const rTa = document.createElement('textarea');
+                      rTa.className = 'scp-lb-pe-textarea'; rTa.rows = 3; rTa.value = p.replace || '';
+                      rTa.addEventListener('input', () => { p.replace = rTa.value; });
+                      container.appendChild(mkRow(`Anchor ${pi + 1}`, sTa));
+                      container.appendChild(mkRow(`Replace ${pi + 1}`, rTa));
+                  });
+                  return;
+              }
+              const ta = document.createElement('textarea');
+              ta.className = 'scp-lb-pe-textarea';
+              ta.rows = 5;
+              ta.value = String(c.value ?? '');
+              ta.addEventListener('input', () => { c.value = ta.value; });
+              container.appendChild(mkRow('Value', ta));
+          },
+          onApply: async (selectedItems) => {
+              const ops = selectedItems.map(it => it.data);
+              const res = await applyCharChangesDetailed(ops, char, msgId);
+              const appliedSet = new Set(res.applied);
+              const appliedOut = [];
+              const failedOut = [];
+              for (const it of selectedItems) {
+                  if (appliedSet.has(it.data)) {
+                      appliedOut.push({ item: it, summary: it.title });
+                      pendingIds.delete(it.id);
+                  } else {
+                      const fRec = res.failed.find(f => f.op === it.data);
+                      failedOut.push({ item: it, error: fRec?.error || 'Failed to apply' });
+                  }
+              }
+              _syncAllCharCardsToMessage(msgId);
+              return {
+                  applied: appliedOut,
+                  failed: failedOut,
+                  backupId: res.backupId,
+              };
+          },
+          onUndo: async (backupId) => {
+              const ok = await undoCardEdit(char, backupId);
+              if (ok) toastr.info(`[CharEdit] Restored "${escHtml(char.name)}" from pre-edit backup.`, EXT_DISPLAY);
+              return ok;
+          },
+          onDismiss: () => {
+              const dismissed = items.filter(it => pendingIds.has(it.id)).map(it => it.data);
+              if (dismissed.length) logCharEditHistory(dismissed, 'Dismissed', msgId, char.name);
+              pendingIds.clear();
+              _syncAllCharCardsToMessage(msgId);
+          },
       });
 
-      const footer = document.createElement('div');
-      footer.className = 'scp-lb-proposal-footer';
-      const applyAllBtn = document.createElement('button');
-      applyAllBtn.className = 'scp-lb-proposal-apply'; applyAllBtn.textContent = 'Apply All';
-      const rejectAllBtn = document.createElement('button');
-      rejectAllBtn.className = 'scp-lb-proposal-reject'; rejectAllBtn.textContent = 'Reject All';
-
-      function updateFooter() {
-          const p = getPending();
-          applyAllBtn.style.display = p > 0 ? '' : 'none';
-          rejectAllBtn.style.display = p > 0 ? '' : 'none';
-      }
-      updateFooter();
-
-      applyAllBtn.addEventListener('click', async () => {
-          const pendingIndices = [];
-          editableChanges.forEach((_, i) => { if (itemStates[i] === 'pending') pendingIndices.push(i); });
-          const pending = pendingIndices.map(i => editableChanges[i]);
-          if (!pending.length) return;
-          applyAllBtn.disabled = true; applyAllBtn.textContent = 'Applying\u2026';
-
-          const hasNameField = pending.some(c => c.field === 'name');
-          if (hasNameField) { pendingIndices.forEach(i => { itemStates[i] = 'applied'; }); _syncAllCardsToMessage(msgId); }
-
-          try {
-              const failed = new Set(await applyCharChanges(pending, char, msgId));
-              const okIndices = pendingIndices.filter(i => !failed.has(editableChanges[i]));
-              pendingIndices.forEach(i => { itemStates[i] = failed.has(editableChanges[i]) ? 'pending' : 'applied'; });
-              if (hasNameField && failed.size) _restoreFailedAfterRename(msgId, card);
-              else _syncAllCardsToMessage(msgId);
-              okIndices.forEach(i => {
-                  if (itemEls[i]) { itemEls[i].classList.add('scp-lb-item-applied'); itemEls[i].querySelectorAll('button').forEach(b => { b.disabled = true; }); }
-              });
-              applyAllBtn.disabled = false; applyAllBtn.textContent = 'Apply All';
-              countBadge.textContent = `${getPending()} pending`; updateFooter();
-              checkAllResolved();
-          } catch (e) {
-              toastr.error(`Failed: ${e.message}`, EXT_DISPLAY);
-              applyAllBtn.disabled = false; applyAllBtn.textContent = 'Apply All';
-              if (hasNameField) { pendingIndices.forEach(i => { itemStates[i] = 'pending'; }); _syncAllCardsToMessage(msgId); }
-          }
-      });
-      rejectAllBtn.addEventListener('click', () => {
-          const pending = editableChanges.filter((_, i) => itemStates[i] === 'pending');
-          itemStates.forEach((s, i) => { if (s === 'pending') { itemStates[i] = 'rejected'; itemEls[i]?.classList.add('scp-lb-item-rejected'); itemEls[i]?.querySelectorAll('button').forEach(b => { b.disabled = true; }); } });
-          logCharEditHistory(pending, 'Rejected', msgId, char.name);
-          countBadge.textContent = `${getPending()} pending`; updateFooter();
-          _syncAllCardsToMessage(msgId);
-          checkAllResolved();
-      });
-
-      footer.appendChild(applyAllBtn); footer.appendChild(rejectAllBtn);
-      card.appendChild(header); card.appendChild(list); card.appendChild(footer);
+      card._getPendingChanges = () => items.filter(it => pendingIds.has(it.id)).map(it => ({ ...it.data, char: char.name }));
+      card.style.margin = '8px 0 0 0';
       return card;
   }
 
@@ -7079,6 +8367,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
   var featureCharacterUi = /*#__PURE__*/Object.freeze({
     __proto__: null,
     applyCharChanges: applyCharChanges,
+    applyCharChangesDetailed: applyCharChangesDetailed,
     buildAltGreetingsPicker: buildAltGreetingsPicker,
     logCharCreationHistory: logCharCreationHistory,
     logCharEditHistory: logCharEditHistory,
@@ -7087,6 +8376,923 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
     renderCharCreationCard: renderCharCreationCard,
     renderCharProposalCard: renderCharProposalCard
   });
+
+  // Persona management engine for SillyTavern & SillyBunny.
+  // Reads/writes power_user.personas, power_user.persona_descriptions, active mirrors,
+  // chat/character locks, and uploads new avatars via POST /api/avatars/upload.
+  // NEVER calls /api/avatars/delete so user avatar files are never destroyed.
+
+
+  const PERSONA_POSITION_LABELS = {
+      0: 'in_prompt',
+      2: 'top_an',
+      3: 'bottom_an',
+      4: 'at_depth',
+      9: 'none',
+  };
+
+  const PERSONA_ROLE_LABELS = {
+      0: 'system',
+      1: 'user',
+      2: 'assistant',
+  };
+
+  const POS_NAME_TO_NUM = {
+      in_prompt: 0, after_char: 0, prompt: 0,
+      top_an: 2, before_an: 2, an_top: 2,
+      bottom_an: 3, after_an: 3, an_bottom: 3,
+      at_depth: 4, depth: 4,
+      none: 9, disabled: 9,
+  };
+
+  const ROLE_NAME_TO_NUM = {
+      system: 0,
+      user: 1,
+      assistant: 2,
+  };
+
+  function normalizePersonaPosition(pos) {
+      if (pos === undefined || pos === null || pos === '') return undefined;
+      if (typeof pos === 'number' && Number.isFinite(pos)) return pos;
+      const s = String(pos).trim().toLowerCase();
+      if (/^\d+$/.test(s)) return Number(s);
+      return POS_NAME_TO_NUM[s];
+  }
+
+  function normalizePersonaRole(role) {
+      if (role === undefined || role === null || role === '') return undefined;
+      if (typeof role === 'number' && Number.isFinite(role)) return role;
+      const s = String(role).trim().toLowerCase();
+      if (/^\d+$/.test(s)) return Number(s);
+      return ROLE_NAME_TO_NUM[s];
+  }
+
+  function _deepClone(v) {
+      try { return JSON.parse(JSON.stringify(v)); } catch (_) { return {}; }
+  }
+
+  // Valid minimal 1x1 transparent PNG (67 bytes) used as fallback avatar when creating a persona without a supplied image.
+  const MINIMAL_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+
+  function _base64ToBlob(base64, mime = 'image/png') {
+      const clean = String(base64 || MINIMAL_PNG_BASE64).replace(/^data:[^;]+;base64,/, '');
+      if (typeof atob === 'function') {
+          const bin = atob(clean);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          return new Blob([bytes], { type: mime });
+      }
+      // Node.js fallback
+      const buf = Buffer.from(clean, 'base64');
+      return new Blob([buf], { type: mime });
+  }
+
+  function _normalizeDescObj(raw) {
+      if (typeof raw === 'string') {
+          return { description: raw, position: 0, depth: 2, role: 0, lorebook: '', title: '', connections: [] };
+      }
+      if (raw && typeof raw === 'object') {
+          return {
+              description: String(raw.description || ''),
+              position: raw.position ?? 0,
+              depth: raw.depth ?? 2,
+              role: raw.role ?? 0,
+              lorebook: String(raw.lorebook || ''),
+              title: String(raw.title || ''),
+              connections: Array.isArray(raw.connections) ? _deepClone(raw.connections) : [],
+          };
+      }
+      return { description: '', position: 0, depth: 2, role: 0, lorebook: '', title: '', connections: [] };
+  }
+
+  function _savePowerUser() {
+      const ctx = getSTContext();
+      if (typeof ctx.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
+      else if (typeof window !== 'undefined' && typeof window.saveSettingsDebounced === 'function') window.saveSettingsDebounced();
+  }
+
+  function _syncActivePersonaMirrors(avatarId, name, descObj) {
+      const ctx = getSTContext();
+      const pu = getPowerUserSettings();
+      const activeId = getActivePersonaId();
+      if (!activeId || activeId !== avatarId) return;
+
+      pu.persona_description = descObj.description;
+      pu.persona_description_position = descObj.position;
+      pu.persona_description_depth = descObj.depth;
+      pu.persona_description_role = descObj.role;
+      pu.persona_description_lorebook = descObj.lorebook;
+
+      if (name && ctx) {
+          try { ctx.name1 = name; } catch (_) {}
+      }
+
+      const hostMod = getHostPersonasModule();
+      try { hostMod?.setPersonaDescription?.(); } catch (_) {}
+  }
+
+  /**
+   * List all configured personas with summary metadata, active indicator, and chat/character locks.
+   */
+  function listPersonas() {
+      const ctx = getSTContext();
+      const pu = getPowerUserSettings();
+      const personasMap = pu.personas && typeof pu.personas === 'object' ? pu.personas : {};
+      const descsMap = pu.persona_descriptions && typeof pu.persona_descriptions === 'object' ? pu.persona_descriptions : {};
+      const activeAvatar = getActivePersonaId();
+      const chatLockedAvatar = ctx.chatMetadata?.persona || null;
+
+      const allIds = new Set([...Object.keys(personasMap), ...Object.keys(descsMap)]);
+      if (activeAvatar) allIds.add(activeAvatar);
+
+      const personas = [];
+      for (const avatarId of allIds) {
+          const name = personasMap[avatarId] || (avatarId === activeAvatar ? (ctx.name1 || avatarId) : avatarId.replace(/\.[^/.]+$/, ''));
+          const d = _normalizeDescObj(descsMap[avatarId]);
+          const descText = d.description || (avatarId === activeAvatar ? (pu.persona_description || '') : '');
+          personas.push({
+              avatarId,
+              name,
+              title: d.title || '',
+              descriptionPreview: descText.length > 140 ? descText.slice(0, 140) + '…' : descText,
+              charCount: descText.length,
+              position: d.position,
+              positionLabel: PERSONA_POSITION_LABELS[d.position] || String(d.position),
+              depth: d.depth,
+              role: d.role,
+              roleLabel: PERSONA_ROLE_LABELS[d.role] || String(d.role),
+              lorebook: d.lorebook || '',
+              isActive: avatarId === activeAvatar,
+              isChatLocked: avatarId === chatLockedAvatar,
+              connectionsCount: d.connections.length,
+          });
+      }
+
+      return {
+          activeAvatar: activeAvatar || null,
+          chatLockedAvatar,
+          total: personas.length,
+          personas,
+      };
+  }
+
+  /**
+   * Resolve a persona by avatarId or display name (defaults to the active persona).
+   */
+  function resolvePersonaAvatarId(identifier) {
+      const pu = getPowerUserSettings();
+      const personasMap = pu.personas && typeof pu.personas === 'object' ? pu.personas : {};
+      const descsMap = pu.persona_descriptions && typeof pu.persona_descriptions === 'object' ? pu.persona_descriptions : {};
+
+      if (!identifier) return getActivePersonaId() || null;
+      const raw = String(identifier).trim();
+      if (!raw) return getActivePersonaId() || null;
+      if (personasMap[raw] !== undefined || descsMap[raw] !== undefined) return raw;
+
+      const lower = raw.toLowerCase();
+      for (const [id, name] of Object.entries(personasMap)) {
+          if (String(id).toLowerCase() === lower || String(name || '').trim().toLowerCase() === lower) {
+              return id;
+          }
+      }
+      for (const id of Object.keys(descsMap)) {
+          if (String(id).toLowerCase() === lower) return id;
+      }
+      return null;
+  }
+
+  /**
+   * Fetch full details of a single persona (by avatarId or name; defaults to active persona).
+   */
+  function getPersona(identifier = null) {
+      const ctx = getSTContext();
+      const pu = getPowerUserSettings();
+      const avatarId = resolvePersonaAvatarId(identifier);
+      if (!avatarId) return { error: identifier ? `Persona "${identifier}" not found.` : 'No active persona found.' };
+
+      const activeAvatar = getActivePersonaId();
+      const chatLockedAvatar = ctx.chatMetadata?.persona || null;
+      const name = pu.personas?.[avatarId] || (avatarId === activeAvatar ? (ctx.name1 || avatarId) : avatarId.replace(/\.[^/.]+$/, ''));
+      const d = _normalizeDescObj(pu.persona_descriptions?.[avatarId]);
+      if (!d.description && avatarId === activeAvatar && pu.persona_description) {
+          d.description = String(pu.persona_description);
+      }
+
+      return {
+          avatarId,
+          name,
+          title: d.title,
+          description: d.description,
+          position: d.position,
+          positionLabel: PERSONA_POSITION_LABELS[d.position] || String(d.position),
+          depth: d.depth,
+          role: d.role,
+          roleLabel: PERSONA_ROLE_LABELS[d.role] || String(d.role),
+          lorebook: d.lorebook,
+          connections: d.connections,
+          isActive: avatarId === activeAvatar,
+          isChatLocked: avatarId === chatLockedAvatar,
+      };
+  }
+
+  /**
+   * Create a new persona by uploading an avatar PNG via POST /api/avatars/upload
+   * and registering its name + description metadata in power_user.
+   * Only switches to the new persona if switchTo === true.
+   * NEVER calls /api/avatars/delete.
+   */
+  async function createPersona({
+      name,
+      description = '',
+      position = 0,
+      depth = 2,
+      role = 0,
+      lorebook = '',
+      title = '',
+      avatarBase64 = null,
+      switchTo = false,
+  } = {}) {
+      const cleanName = String(name || '').trim();
+      if (!cleanName) throw new Error('Persona name is required.');
+
+      const pu = getPowerUserSettings();
+      if (!pu.personas || typeof pu.personas !== 'object') pu.personas = {};
+      if (!pu.persona_descriptions || typeof pu.persona_descriptions !== 'object') pu.persona_descriptions = {};
+
+      const slug = cleanName.toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'persona';
+      const baseName = `${slug}_${Date.now().toString(36)}.png`;
+
+      const formData = new FormData();
+      formData.append('avatar', _base64ToBlob(avatarBase64), baseName);
+      formData.append('overwrite_name', baseName);
+
+      const headers = { ...getRequestHeaders() };
+      delete headers['Content-Type'];
+
+      const res = await fetch('/api/avatars/upload', {
+          method: 'POST',
+          headers,
+          body: formData,
+      });
+      if (!res.ok) {
+          const errText = await res.text().catch(() => res.statusText);
+          throw new Error(`Avatar upload failed: HTTP ${res.status}: ${errText}`);
+      }
+      const body = await res.json().catch(() => ({}));
+      const avatarId = String(body?.path || body?.avatar || baseName).replace(/^\/?User Avatars\//i, '').trim() || baseName;
+
+      const normPos = normalizePersonaPosition(position) ?? 0;
+      const normRole = normalizePersonaRole(role) ?? 0;
+      const normDepth = Number.isFinite(Number(depth)) ? Math.max(0, Number(depth)) : 2;
+
+      pu.personas[avatarId] = cleanName;
+      pu.persona_descriptions[avatarId] = {
+          description: String(description || ''),
+          position: normPos,
+          depth: normDepth,
+          role: normRole,
+          lorebook: String(lorebook || ''),
+          title: String(title || ''),
+          connections: [],
+      };
+      _savePowerUser();
+
+      const hostMod = getHostPersonasModule();
+      try { await hostMod?.getUserAvatars?.(false); } catch (_) {}
+      try { hostMod?.initPersona?.(); } catch (_) {}
+
+      if (switchTo === true) {
+          try {
+              if (typeof hostMod?.setUserAvatar === 'function') {
+                  await hostMod.setUserAvatar(avatarId);
+              } else {
+                  const ctx = getSTContext();
+                  if (typeof window !== 'undefined') window.user_avatar = avatarId;
+                  ctx.name1 = cleanName;
+                  _syncActivePersonaMirrors(avatarId, cleanName, pu.persona_descriptions[avatarId]);
+              }
+          } catch (e) {
+              _dbgAdd('PERSONA_SWITCH_FAILED', { avatarId, error: e.message });
+          }
+      }
+
+      return {
+          avatarId,
+          name: cleanName,
+          switched: switchTo === true,
+          metadata: pu.persona_descriptions[avatarId],
+      };
+  }
+
+  /**
+   * Edit an existing persona with pre-write backup for 1-click Undo.
+   * Syncs live active-persona mirrors when editing the active persona.
+   */
+  async function editPersona(identifier, ops) {
+      if (!Array.isArray(ops) || !ops.length) {
+          return { applied: [], failed: [], backupId: null, avatarId: null };
+      }
+
+      const ctx = getSTContext();
+      const pu = getPowerUserSettings();
+      const avatarId = resolvePersonaAvatarId(identifier);
+      if (!avatarId) {
+          return {
+              applied: [],
+              failed: ops.map(op => ({ op, error: `Persona "${identifier || '(active)'}" not found` })),
+              backupId: null,
+              avatarId: null,
+          };
+      }
+
+      if (!pu.personas || typeof pu.personas !== 'object') pu.personas = {};
+      if (!pu.persona_descriptions || typeof pu.persona_descriptions !== 'object') pu.persona_descriptions = {};
+
+      const origName = pu.personas[avatarId] ?? (avatarId === getActivePersonaId() ? (ctx.name1 || '') : '');
+      const origDesc = _normalizeDescObj(pu.persona_descriptions[avatarId]);
+      if (!origDesc.description && avatarId === getActivePersonaId() && pu.persona_description) {
+          origDesc.description = String(pu.persona_description);
+      }
+      const origChatLock = ctx.chatMetadata?.persona ?? null;
+
+      const backupId = createBackup(
+          `persona:${avatarId}`,
+          `${ops.length} edit(s) to persona "${origName || avatarId}"`,
+          {
+              avatarId,
+              name: origName,
+              descObj: _deepClone(origDesc),
+              chatLock: origChatLock,
+          }
+      );
+
+      const nextDesc = _deepClone(origDesc);
+      let nextName = origName;
+      let chatLockMutated = false;
+      const applied = [];
+      const failed = [];
+
+      for (const rawOp of ops) {
+          const op = rawOp && typeof rawOp === 'object' ? rawOp : null;
+          if (!op) { failed.push({ op: rawOp, error: 'Invalid op' }); continue; }
+          const kind = String(op.op || op.action || '').trim().toLowerCase();
+          try {
+              switch (kind) {
+                  case 'set_name': {
+                      const n = String(op.name ?? op.value ?? '').trim();
+                      if (!n) throw new Error('Persona name cannot be empty');
+                      nextName = n;
+                      break;
+                  }
+                  case 'set_description':
+                  case 'overwrite':
+                      nextDesc.description = String(op.description ?? op.value ?? '');
+                      break;
+                  case 'prepend_description':
+                      nextDesc.description = String(op.value ?? op.text ?? '') + (nextDesc.description ? '\n\n' + nextDesc.description : '');
+                      break;
+                  case 'append_description':
+                      nextDesc.description = (nextDesc.description ? nextDesc.description + '\n\n' : '') + String(op.value ?? op.text ?? '');
+                      break;
+                  case 'patch_description':
+                  case 'replace': {
+                      let cur = nextDesc.description || '';
+                      const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
+                      if (!patches.length) throw new Error('No patches supplied');
+                      for (const p of patches) {
+                          const needle = p.search || p.anchor || '';
+                          const { result, matched } = applySearchReplaceToField(cur, needle, p.replace ?? '');
+                          if (!matched) throw new Error(`Anchor not found in persona description: "${needle.slice(0, 60)}"`);
+                          cur = result;
+                      }
+                      nextDesc.description = cur;
+                      break;
+                  }
+                  case 'set_position': {
+                      const p = normalizePersonaPosition(op.position ?? op.value);
+                      if (p === undefined) throw new Error(`Invalid persona position "${op.position ?? op.value}"`);
+                      nextDesc.position = p;
+                      break;
+                  }
+                  case 'set_depth': {
+                      const d = Number(op.depth ?? op.value);
+                      if (!Number.isFinite(d) || d < 0) throw new Error(`Invalid depth "${op.depth ?? op.value}"`);
+                      nextDesc.depth = Math.floor(d);
+                      break;
+                  }
+                  case 'set_role': {
+                      const r = normalizePersonaRole(op.role ?? op.value);
+                      if (r === undefined) throw new Error(`Invalid role "${op.role ?? op.value}"`);
+                      nextDesc.role = r;
+                      break;
+                  }
+                  case 'set_lorebook':
+                      nextDesc.lorebook = String(op.lorebook ?? op.value ?? '');
+                      break;
+                  case 'set_title':
+                      nextDesc.title = String(op.title ?? op.value ?? '');
+                      break;
+                  case 'lock_to_chat':
+                      if (!ctx.chatMetadata) ctx.chatMetadata = {};
+                      ctx.chatMetadata.persona = avatarId;
+                      chatLockMutated = true;
+                      break;
+                  case 'unlock_from_chat':
+                      if (ctx.chatMetadata && ctx.chatMetadata.persona === avatarId) {
+                          delete ctx.chatMetadata.persona;
+                          chatLockMutated = true;
+                      }
+                      break;
+                  case 'lock_to_character': {
+                      const charAvatar = String(op.character_avatar || op.avatar || ctx.characters?.[ctx.characterId]?.avatar || '').trim();
+                      if (!charAvatar) throw new Error('No target character avatar to lock persona to');
+                      if (!nextDesc.connections.some(c => c.type === 'character' && c.id === charAvatar)) {
+                          nextDesc.connections.push({ type: 'character', id: charAvatar });
+                      }
+                      break;
+                  }
+                  case 'unlock_from_character': {
+                      const charAvatar = String(op.character_avatar || op.avatar || ctx.characters?.[ctx.characterId]?.avatar || '').trim();
+                      nextDesc.connections = nextDesc.connections.filter(c => !(c.type === 'character' && c.id === charAvatar));
+                      break;
+                  }
+                  default:
+                      throw new Error(`Unknown persona op "${kind}"`);
+              }
+              applied.push(op);
+          } catch (err) {
+              failed.push({ op, error: err.message });
+          }
+      }
+
+      if (applied.length > 0) {
+          if (nextName) pu.personas[avatarId] = nextName;
+          pu.persona_descriptions[avatarId] = nextDesc;
+          _syncActivePersonaMirrors(avatarId, nextName, nextDesc);
+          _savePowerUser();
+          if (chatLockMutated && typeof ctx.saveMetadata === 'function') {
+              try { await ctx.saveMetadata(); } catch (_) {}
+          }
+          try { getHostPersonasModule()?.initPersona?.(); } catch (_) {}
+      }
+
+      return {
+          applied,
+          failed,
+          backupId: applied.length > 0 ? backupId : null,
+          avatarId,
+      };
+  }
+
+  /**
+   * Restore a persona to its exact pre-edit snapshot from backup.
+   */
+  async function undoPersonaEdit(avatarId, backupId) {
+      if (!avatarId || !backupId) return false;
+      const record = getBackup(`persona:${avatarId}`, backupId);
+      if (!record || !record.snapshot) return false;
+
+      const ctx = getSTContext();
+      const pu = getPowerUserSettings();
+      const snap = record.snapshot;
+      if (!pu.personas || typeof pu.personas !== 'object') pu.personas = {};
+      if (!pu.persona_descriptions || typeof pu.persona_descriptions !== 'object') pu.persona_descriptions = {};
+
+      if (snap.name) pu.personas[avatarId] = snap.name;
+      pu.persona_descriptions[avatarId] = _deepClone(snap.descObj);
+      _syncActivePersonaMirrors(avatarId, snap.name, pu.persona_descriptions[avatarId]);
+      _savePowerUser();
+
+      if (ctx.chatMetadata) {
+          if (snap.chatLock === null || snap.chatLock === undefined) delete ctx.chatMetadata.persona;
+          else ctx.chatMetadata.persona = snap.chatLock;
+          if (typeof ctx.saveMetadata === 'function') {
+              try { await ctx.saveMetadata(); } catch (_) {}
+          }
+      }
+      try { getHostPersonasModule()?.initPersona?.(); } catch (_) {}
+      return true;
+  }
+
+  // ─── Proposal Block Parsing & AI Instructions ────────────────────────────────
+
+  const PERSONA_FORMAT_BLOCK = `\`\`\`persona-changes
+{
+  "changes": [
+    {
+      "action": "create",
+      "name": "Persona Name",
+      "title": "Optional short tag",
+      "description": "Persona description injected into prompts",
+      "position": "in_prompt",
+      "depth": 2,
+      "role": "system",
+      "lorebook": ""
+    },
+    {
+      "action": "edit",
+      "persona": "Existing Persona Name or avatar.png (omit for active persona)",
+      "ops": [
+        {"op": "set_description", "description": "Full updated description"},
+        {"op": "patch_description", "patches": [{"anchor": "first || last", "replace": "new text"}]},
+        {"op": "set_name", "name": "New Name"},
+        {"op": "set_position", "position": "in_prompt"},
+        {"op": "set_depth", "depth": 2},
+        {"op": "set_role", "role": "system"},
+        {"op": "set_lorebook", "lorebook": "OptionalLorebookName"},
+        {"op": "lock_to_chat"}
+      ]
+    }
+  ]
+}
+\`\`\``;
+
+  function parsePersonaChangesFromText(text) {
+      if (typeof text !== 'string' || !text) return null;
+      const strict = text.match(/```persona-changes[^\S\r\n]*\r?\n?([\s\S]*?)```/i);
+      const open = !strict ? text.match(/```persona-changes[^\S\r\n]*\r?\n?([\s\S]*)$/i) : null;
+      const raw = (strict ? strict[1] : open?.[1])?.trim();
+      if (!raw) return null;
+
+      let parsed = null;
+      try { parsed = JSON.parse(raw); } catch (_) {
+          try { parsed = JSON.parse(_repairJSON(raw)); } catch (_2) { return null; }
+      }
+      if (!parsed || typeof parsed !== 'object') return null;
+
+      const list = Array.isArray(parsed)
+          ? parsed
+          : (Array.isArray(parsed.changes) ? parsed.changes : [parsed]);
+
+      const valid = [];
+      for (const item of list) {
+          if (!item || typeof item !== 'object') continue;
+          const act = String(item.action || '').trim().toLowerCase();
+          if (act === 'create') {
+              if (!String(item.name || '').trim()) continue;
+              valid.push({
+                  action: 'create',
+                  name: String(item.name).trim(),
+                  title: String(item.title || ''),
+                  description: String(item.description || ''),
+                  position: item.position ?? 'in_prompt',
+                  depth: item.depth ?? 2,
+                  role: item.role ?? 'system',
+                  lorebook: String(item.lorebook || ''),
+                  switchTo: false,
+              });
+          } else if (act === 'edit' || Array.isArray(item.ops)) {
+              const ops = Array.isArray(item.ops) ? item.ops.filter(o => o && typeof o === 'object') : [];
+              if (!ops.length) continue;
+              valid.push({
+                  action: 'edit',
+                  persona: item.persona || item.avatarId || item.name || null,
+                  ops,
+              });
+          }
+      }
+      return valid.length ? valid : null;
+  }
+
+  function stripPersonaChangesBlock(text) {
+      if (typeof text !== 'string') return '';
+      return text
+          .replace(/```persona-changes[\s\S]*?```/gi, '')
+          .replace(/```persona-changes[\s\S]*/gi, '')
+          .trim();
+  }
+
+  function buildPersonaAIInstructions(settings) {
+      if (!settings || settings.personaEditAIEnabled === false) return '';
+      const active = getPersona();
+      const activeSummary = active && !active.error
+          ? `Active persona: "${active.name}" (${active.avatarId}, position=${active.positionLabel}, depth=${active.depth}, role=${active.roleLabel}${active.isChatLocked ? ', locked to chat' : ''}).`
+          : 'Active persona: none detected.';
+
+      const body = `<context>
+You can inspect, create, and edit the Human's user personas (\`{{user}}\` profiles). Use \`list_personas\` and \`get_persona\` to inspect existing personas before editing.
+${activeSummary}
+</context>
+
+<how_it_works>
+End your reply with a \`persona-changes\` JSON block. The Human reviews every change before it is applied, with automatic pre-write backup and 1-click Undo. New personas are NOT automatically switched to unless the Human opts in on the proposal card. Never attempt to delete persona avatar files.
+Positions: \`in_prompt\` (0), \`top_an\` (2), \`bottom_an\` (3), \`at_depth\` (4), \`none\` (9).
+Roles: \`system\` (0), \`user\` (1), \`assistant\` (2).
+</how_it_works>
+
+<output_format>
+${PERSONA_FORMAT_BLOCK}
+</output_format>`;
+
+      return _ensureWrapped(body, 'persona_management');
+  }
+
+  // Persona Proposal Card UI built on the shared createGroupedProposalCard component.
+
+
+  function reconstructPersonaChangesBlock(pending) {
+      if (!pending || !pending.length) return '';
+      return '```persona-changes\n' + JSON.stringify({ changes: pending }, null, 2) + '\n```';
+  }
+
+  function logPersonaEditHistory(changes, statusStr, afterMsgId = null) {
+      if (!changes?.length) return;
+      try {
+          const session = getCurrentSession();
+          const icon = statusStr === 'Applied' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
+          const actionText = statusStr === 'Applied' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED (ignored)');
+
+          const newLines = changes.map(c => {
+              if (c.action === 'create') {
+                  return `${icon} **${actionText}**: CREATE persona "${escHtml(c.name || 'New Persona')}"`;
+              }
+              const opsDesc = (c.ops || []).map(o => o.op || o.action).join(', ');
+              return `${icon} **${actionText}**: EDIT persona "${escHtml(c.persona || 'Active Persona')}" (${escHtml(opsDesc)})`;
+          });
+
+          if (afterMsgId && addHistoryToSwipe(afterMsgId, newLines)) return;
+
+          const histText = `**System Notification** — Persona changes:\n${newLines.join('\n')}`;
+          const msg = addMessage(session, 'system', histText, {
+              isPersonaEditHistory: true,
+              isLBHistory: true,
+              appliedLines: [...newLines],
+          });
+          appendLBHistoryEl(msg);
+      } catch (_) {}
+  }
+
+  function _describePersonaOp(op) {
+      const kind = String(op.op || op.action || '').toLowerCase();
+      if (kind === 'set_name') return `Rename → "${op.name ?? op.value ?? ''}"`;
+      if (kind === 'set_description' || kind === 'overwrite') return String(op.description ?? op.value ?? '').slice(0, 140);
+      if (kind === 'patch_description' || kind === 'replace') return `Patch description (${(op.patches || []).length || 1} patch)`;
+      if (kind === 'set_position') return `Position → ${op.position ?? op.value}`;
+      if (kind === 'set_depth') return `Depth → ${op.depth ?? op.value}`;
+      if (kind === 'set_role') return `Role → ${op.role ?? op.value}`;
+      if (kind === 'set_lorebook') return `Lorebook → ${op.lorebook ?? op.value ?? '(none)'}`;
+      if (kind === 'set_title') return `Title → ${op.title ?? op.value ?? ''}`;
+      if (kind === 'lock_to_chat') return 'Lock persona to current chat';
+      if (kind === 'unlock_from_chat') return 'Unlock persona from current chat';
+      if (kind === 'lock_to_character') return 'Lock persona to current character';
+      if (kind === 'unlock_from_character') return 'Unlock persona from current character';
+      return kind;
+  }
+
+  function renderPersonaProposalCard(changes, msgEl) {
+      if (!changes?.length) return;
+      const msgId = msgEl.dataset.id;
+      document.querySelectorAll(`.scp-persona-proposal-card[data-for="${msgId}"]`).forEach(c => c.remove());
+
+      const activeId = getActivePersonaId();
+      let modifiesActive = false;
+      let hasCreate = false;
+
+      const items = [];
+      changes.forEach((raw, idx) => {
+          const copy = JSON.parse(JSON.stringify(raw));
+          if (copy.action === 'create') {
+              hasCreate = true;
+              items.push({
+                  id: `persona_create_${idx}`,
+                  action: 'create',
+                  actionLabel: '+ Create',
+                  title: `New Persona: ${copy.name}`,
+                  subtitle: `pos: ${copy.position ?? 'in_prompt'} · depth: ${copy.depth ?? 2} · role: ${copy.role ?? 'system'}`,
+                  preview: copy.description ? (copy.description.length > 160 ? copy.description.slice(0, 160) + '…' : copy.description) : '(empty description)',
+                  selected: true,
+                  hasDiff: false,
+                  data: { kind: 'create', change: copy },
+              });
+          } else {
+              const resolvedId = resolvePersonaAvatarId(copy.persona);
+              if (resolvedId && activeId && resolvedId === activeId) modifiesActive = true;
+              const info = getPersona(copy.persona);
+              const displayTarget = !info.error ? info.name : (copy.persona || 'Active Persona');
+
+              (copy.ops || []).forEach((op, oi) => {
+                  const kind = String(op.op || op.action || 'edit').toLowerCase();
+                  items.push({
+                      id: `persona_edit_${idx}_${oi}`,
+                      action: 'edit',
+                      actionLabel: kind.replace(/_/g, ' '),
+                      title: `${displayTarget}: ${kind.replace(/_/g, ' ')}`,
+                      subtitle: resolvedId || copy.persona || 'active persona',
+                      preview: _describePersonaOp(op),
+                      selected: true,
+                      hasDiff: ['set_description', 'overwrite', 'patch_description', 'replace', 'prepend_description', 'append_description'].includes(kind),
+                      data: { kind: 'edit', persona: copy.persona, resolvedId, op },
+                  });
+              });
+          }
+      });
+
+      if (!items.length) return;
+
+      const pendingIds = new Set(items.map(it => it.id));
+
+      const syncPendingToMessage = () => {
+          const session = getCurrentSession();
+          const msg = session.messages.find(m => m.id === msgId);
+          if (!msg) return;
+          const remaining = [];
+          const editsByPersona = new Map();
+          for (const it of items) {
+              if (!pendingIds.has(it.id)) continue;
+              if (it.data.kind === 'create') {
+                  remaining.push(it.data.change);
+              } else {
+                  const key = it.data.persona || '__active__';
+                  if (!editsByPersona.has(key)) editsByPersona.set(key, { action: 'edit', persona: it.data.persona, ops: [] });
+                  editsByPersona.get(key).ops.push(it.data.op);
+              }
+          }
+          remaining.push(...editsByPersona.values());
+          const stripped = stripPersonaChangesBlock(msg.content);
+          msg.content = remaining.length ? stripped + '\n\n' + reconstructPersonaChangesBlock(remaining) : stripped;
+          if (msg.swipes) msg.swipes[msg.swipeIndex || 0].content = msg.content;
+          saveSessionsToMetadata();
+      };
+
+      // Opt-in checkbox for switching to newly created persona (unchecked by default for mid-chat safety)
+      let switchAfterCreate = false;
+      let headerExtraEl = null;
+      if (hasCreate) {
+          const lbl = document.createElement('label');
+          lbl.className = 'scp-sp-check';
+          lbl.style.cssText = 'font-size:11px;gap:5px;white-space:nowrap;';
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.checked = false;
+          cb.addEventListener('change', () => { switchAfterCreate = cb.checked; });
+          lbl.append(cb, Object.assign(document.createElement('span'), { textContent: 'Switch to new persona' }));
+          headerExtraEl = lbl;
+      }
+
+      const warningText = modifiesActive
+          ? 'Note: This edits your currently active persona mid-chat. Live prompt mirrors will update immediately (1-click Undo is available).'
+          : null;
+
+      let lastBackupsByAvatar = {};
+
+      const card = createGroupedProposalCard({
+          cardClass: 'scp-persona-proposal-card',
+          msgId,
+          iconHtml: '<i class="fa-solid fa-id-card"></i>',
+          title: 'Proposed Persona Changes',
+          headerExtraEl,
+          warningText,
+          items,
+          onDiff: (item) => {
+              if (item.data.kind !== 'edit') return;
+              const info = getPersona(item.data.persona);
+              const orig = info.error ? '' : (info.description || '');
+              const op = item.data.op;
+              const kind = String(op.op || op.action || '').toLowerCase();
+              let next = orig;
+              if (kind === 'set_description' || kind === 'overwrite') next = String(op.description ?? op.value ?? '');
+              else if (kind === 'prepend_description') next = String(op.value ?? op.text ?? '') + (orig ? '\n\n' + orig : '');
+              else if (kind === 'append_description') next = (orig ? orig + '\n\n' : '') + String(op.value ?? op.text ?? '');
+              else if (kind === 'patch_description' || kind === 'replace') {
+                  const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
+                  for (const p of patches) {
+                      next = applySearchReplaceToField(next, p.search || p.anchor || '', p.replace ?? '').result;
+                  }
+              }
+              openTextDiffModal(`Diff: Persona "${info.name || 'Active'}"`, orig, next);
+          },
+          renderEditPanel: (item, container) => {
+              const mkRow = (lblText, el) => {
+                  const row = document.createElement('div');
+                  row.className = 'scp-lb-pe-row';
+                  const lbl = document.createElement('label');
+                  lbl.className = 'scp-lb-pe-label';
+                  lbl.textContent = lblText;
+                  row.append(lbl, el);
+                  return row;
+              };
+              if (item.data.kind === 'create') {
+                  const c = item.data.change;
+                  const nameInp = document.createElement('input');
+                  nameInp.type = 'text'; nameInp.className = 'scp-lb-pe-input'; nameInp.value = c.name || '';
+                  nameInp.addEventListener('input', () => { c.name = nameInp.value; });
+                  const descTa = document.createElement('textarea');
+                  descTa.className = 'scp-lb-pe-textarea'; descTa.rows = 4; descTa.value = c.description || '';
+                  descTa.addEventListener('input', () => { c.description = descTa.value; });
+                  container.append(mkRow('Name', nameInp), mkRow('Description', descTa));
+                  return;
+              }
+              const op = item.data.op;
+              const kind = String(op.op || op.action || '').toLowerCase();
+              if (kind === 'set_description' || kind === 'overwrite') {
+                  const ta = document.createElement('textarea');
+                  ta.className = 'scp-lb-pe-textarea'; ta.rows = 4; ta.value = String(op.description ?? op.value ?? '');
+                  ta.addEventListener('input', () => { op.description = ta.value; op.value = ta.value; });
+                  container.appendChild(mkRow('Description', ta));
+              } else if (kind === 'set_name') {
+                  const inp = document.createElement('input');
+                  inp.type = 'text'; inp.className = 'scp-lb-pe-input'; inp.value = String(op.name ?? op.value ?? '');
+                  inp.addEventListener('input', () => { op.name = inp.value; });
+                  container.appendChild(mkRow('Name', inp));
+              } else {
+                  container.textContent = _describePersonaOp(op);
+              }
+          },
+          onApply: async (selectedItems) => {
+              const appliedOut = [];
+              const failedOut = [];
+              const historyChanges = [];
+
+              // Group edit ops by target persona so each persona gets ONE backup snapshot.
+              const editBuckets = new Map();
+              const createItems = [];
+              for (const it of selectedItems) {
+                  if (it.data.kind === 'create') createItems.push(it);
+                  else {
+                      const key = it.data.persona || '__active__';
+                      if (!editBuckets.has(key)) editBuckets.set(key, { persona: it.data.persona, items: [] });
+                      editBuckets.get(key).items.push(it);
+                  }
+              }
+
+              for (const it of createItems) {
+                  try {
+                      const c = it.data.change;
+                      await createPersona({ ...c, switchTo: switchAfterCreate });
+                      appliedOut.push({ item: it, summary: `Created "${c.name}"` });
+                      pendingIds.delete(it.id);
+                      historyChanges.push(c);
+                  } catch (err) {
+                      failedOut.push({ item: it, error: err.message });
+                  }
+              }
+
+              for (const { persona, items: bucketItems } of editBuckets.values()) {
+                  const ops = bucketItems.map(i => i.data.op);
+                  const res = await editPersona(persona, ops);
+                  const appliedOps = new Set(res.applied);
+                  const appliedThisBucket = [];
+                  for (const it of bucketItems) {
+                      if (appliedOps.has(it.data.op)) {
+                          appliedOut.push({ item: it, summary: it.title });
+                          pendingIds.delete(it.id);
+                          appliedThisBucket.push(it.data.op);
+                      } else {
+                          const fRec = res.failed.find(f => f.op === it.data.op);
+                          failedOut.push({ item: it, error: fRec?.error || 'Failed to apply' });
+                      }
+                  }
+                  if (appliedThisBucket.length) {
+                      historyChanges.push({ action: 'edit', persona, ops: appliedThisBucket });
+                  }
+                  if (res.backupId && res.avatarId) {
+                      lastBackupsByAvatar[res.avatarId] = res.backupId;
+                  }
+              }
+
+              if (historyChanges.length) {
+                  logPersonaEditHistory(historyChanges, 'Applied', msgId);
+                  toastr.success(`[Persona] Applied ${appliedOut.length} change${appliedOut.length === 1 ? '' : 's'}.`, EXT_DISPLAY);
+              }
+              syncPendingToMessage();
+
+              const bkKeys = Object.keys(lastBackupsByAvatar);
+              return {
+                  applied: appliedOut,
+                  failed: failedOut,
+                  backupId: bkKeys.length ? JSON.stringify(lastBackupsByAvatar) : null,
+              };
+          },
+          onUndo: async (backupToken) => {
+              let map = {};
+              try { map = JSON.parse(backupToken); } catch (_) { return false; }
+              let allOk = true;
+              for (const [avatarId, bId] of Object.entries(map)) {
+                  const ok = await undoPersonaEdit(avatarId, bId);
+                  if (!ok) allOk = false;
+              }
+              if (allOk) toastr.info('[Persona] Reverted persona changes from backup.', EXT_DISPLAY);
+              return allOk;
+          },
+          onDismiss: () => {
+              const dismissed = [];
+              for (const it of items) {
+                  if (!pendingIds.has(it.id)) continue;
+                  if (it.data.kind === 'create') dismissed.push(it.data.change);
+                  else dismissed.push({ action: 'edit', persona: it.data.persona, ops: [it.data.op] });
+              }
+              if (dismissed.length) logPersonaEditHistory(dismissed, 'Dismissed', msgId);
+              pendingIds.clear();
+              syncPendingToMessage();
+          },
+      });
+
+      card.style.margin = '8px 0 0 0';
+      const body = msgEl.querySelector('.scp-msg-body');
+      if (body) body.insertBefore(card, body.querySelector('.scp-swipe-bar'));
+      else msgEl.after(card);
+      bringWindowToFront();
+  }
 
   // Indices of the last `depth` messages; never negative when the chat is shorter than depth.
   function _lastIndices(total, depth) {
@@ -9198,7 +11404,7 @@ ${PRESET_CHANGES_FORMAT}
 
   function getVisibleMemories() {
       const { charId, chatId } = getBindingKey();
-      const sessionId = getCurrentSession()?.id;
+      const sessionId = getActiveSession(false)?.id || null;
       const all = Object.values(getMemories());
       
       ({
@@ -9217,7 +11423,14 @@ ${PRESET_CHANGES_FORMAT}
   function addMemory(key, value, scope = 'character') {
       const { charId, chatId } = getBindingKey();
       const ctx = SillyTavern.getContext();
-      const charName = ctx.characters?.[charId]?.name || charId || 'Unknown Character';
+      let charName = charId || 'Unknown Character';
+      if (charId.startsWith('group:')) {
+          const gid = charId.slice(6);
+          charName = ctx.groups?.find(g => String(g.id) === gid)?.name || charId;
+      } else {
+          const ch = ctx.characters?.find(c => c?.avatar === charId) || ctx.characters?.[ctx.characterId];
+          if (ch?.name) charName = ch.name;
+      }
       const chatName = chatId || 'Unknown Chat';
       const sessionObj = getCurrentSession();
       const sessionId = sessionObj?.id;
@@ -9290,7 +11503,7 @@ ${PRESET_CHANGES_FORMAT}
               grouped[m.scope].push(`"${m.key}"`);
           }
           memsText = Object.entries(grouped)
-              .map(([scope, keys]) => `- ${scope.toUpperCase()}: "${keys.join('", ')}`)
+              .map(([scope, keys]) => `- ${scope.toUpperCase()}: ${keys.join(', ')}`)
               .join('\n');
       }
       
@@ -9629,15 +11842,26 @@ ${scopeHtml}
       else { 
           const m = getMemories()[id];
           updateMemory(id, result.key, result.value);
-          m.scope = result.scope; 
-          const { charId, chatId } = getBindingKey();
-          const ctx = SillyTavern.getContext();
-          m.charId = charId;
-          m.charName = ctx.characters?.[charId]?.name || charId;
-          m.chatId = chatId;
-          m.chatName = chatId;
-          m.sessionId = getCurrentSession()?.id;
-          m.sessionName = getCurrentSession()?.name;
+          const scopeChanged = m.scope !== result.scope;
+          m.scope = result.scope;
+          if (scopeChanged) {
+              const { charId, chatId } = getBindingKey();
+              const ctx = SillyTavern.getContext();
+              if (!m.charId && result.scope !== 'global') {
+                  m.charId = charId;
+                  const ch = ctx.characters?.find(c => c?.avatar === charId) || ctx.characters?.[ctx.characterId];
+                  m.charName = ch?.name || charId;
+              }
+              if (!m.chatId && (result.scope === 'chat' || result.scope === 'session')) {
+                  m.chatId = chatId;
+                  m.chatName = chatId;
+              }
+              if (!m.sessionId && result.scope === 'session') {
+                  const sess = getCurrentSession();
+                  m.sessionId = sess?.id;
+                  m.sessionName = sess?.name;
+              }
+          }
           saveSettings();
       }
       renderMemoryList();
@@ -9766,14 +11990,25 @@ ${scopeHtml}
       },
   };
 
+  const GET_CARD_CRAFT_GUIDE_TOOL = {
+      id: 'get_card_craft_guide',
+      name: 'get_card_craft_guide',
+      label: 'Get Card Craft Guide',
+      icon: 'fa-book-bookmark',
+      description: 'Load the user\'s Card Craft Guide before creating, reviewing, or heavily rewriting a character card.',
+      schema: { type: 'object', properties: {} },
+  };
+
   function _sessionHasPreset() {
       try { return !!getSessionPreset(getCurrentSession()); } catch (_) { return false; }
   }
 
   function getEnabledTools() {
       const s = getSettings();
+      const eff = getEffectiveSettings();
       const tools = s.toolsEnabled ? TOOL_DEFINITIONS.filter(t => s[t.settingKey] !== false) : [];
       if (_sessionHasPreset()) tools.push(READ_PRESET_TOOL);
+      if (getEffectiveCardGuideMode(eff) === 'on_demand') tools.push(GET_CARD_CRAFT_GUIDE_TOOL);
       return tools;
   }
 
@@ -9782,6 +12017,8 @@ ${scopeHtml}
       switch (toolName) {
           case 'read_preset':
               return readPresetItems(getSessionPreset(getCurrentSession()), toolInput || {});
+          case 'get_card_craft_guide':
+              return { guide: getCardCraftGuideText(getEffectiveSettings()) };
           case 'search_chat': {
               const msgs = ctx.chat || [];
               let rawQueries = Array.isArray(toolInput.queries) ? toolInput.queries : (Array.isArray(toolInput.query) ? toolInput.query : [toolInput.query || '']);
@@ -9827,131 +12064,294 @@ ${scopeHtml}
               }
               return { found: results.length, results, note: `Use 'index' values in chat-changes proposals. Total messages searched: ${Math.min(msgs.length - 1, toIdx) - Math.max(0, fromIdx) + 1}` };
           }
+          case 'list_lorebooks':
+          case 'get_lorebooks': {
+              const activeBooks = getActiveLorebookNames();
+              const books = [];
+              for (const name of activeBooks) {
+                  const data = await fetchWorldInfoBook(name).catch(() => null);
+                  const entries = data ? wiEntriesToArray(data) : [];
+                  let enabledCount = 0, disabledCount = 0, constantCount = 0, outletCount = 0;
+                  for (const e of entries) {
+                      if (e.disable) disabledCount++;
+                      else enabledCount++;
+                      if (e.constant && !e.disable) constantCount++;
+                      if (isEntryOutlet(e)) outletCount++;
+                  }
+                  books.push({
+                      name,
+                      displayName: getDisplayName(name),
+                      source: getBookSourceType(name),
+                      entryCount: entries.length,
+                      enabledCount,
+                      disabledCount,
+                      constantCount,
+                      outletCount,
+                  });
+              }
+              return {
+                  books,
+                  total: books.length,
+                  note: 'Use list_lorebook_entries or search_lorebook_entries to inspect entries without loading raw JSON.',
+              };
+          }
+          case 'list_lorebook_entries': {
+              const activeBooks = getActiveLorebookNames();
+              const requested = String(toolInput?.book_name || '').trim();
+              const bookName = activeBooks.find(n => n === requested || getDisplayName(n) === requested)
+                  || activeBooks.find(n => n.toLowerCase() === requested.toLowerCase() || getDisplayName(n).toLowerCase() === requested.toLowerCase())
+                  || requested;
+              if (!bookName) return { error: 'book_name is required. Call list_lorebooks first.' };
+              const data = await fetchWorldInfoBook(bookName).catch(() => null);
+              if (!data) return { error: `Lorebook "${requested}" not found.` };
+
+              const allEntries = wiEntriesToArray(data);
+              const filter = String(toolInput?.filter || 'all').toLowerCase();
+              let filtered = allEntries.filter(e => {
+                  if (filter === 'enabled') return !e.disable;
+                  if (filter === 'disabled') return !!e.disable;
+                  if (filter === 'constant') return !!e.constant;
+                  if (filter === 'outlet') return isEntryOutlet(e);
+                  return true;
+              });
+
+              const sort = String(toolInput?.sort || 'order').toLowerCase();
+              if (sort === 'uid') {
+                  filtered = [...filtered].sort((a, b) => Number(a.uid) - Number(b.uid));
+              } else if (sort === 'name') {
+                  filtered = [...filtered].sort((a, b) => String(a.comment || '').localeCompare(String(b.comment || '')));
+              } else {
+                  filtered = [...filtered].sort((a, b) => (Number(a.order ?? 100) - Number(b.order ?? 100)) || (Number(a.uid) - Number(b.uid)));
+              }
+
+              const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
+              const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 50)));
+              const previewChars = Math.min(300, Math.max(0, Math.floor(toolInput?.preview_chars ?? 100)));
+              const page = filtered.slice(offset, offset + limit);
+
+              return {
+                  bookName,
+                  displayName: getDisplayName(bookName),
+                  total: allEntries.length,
+                  filteredTotal: filtered.length,
+                  offset,
+                  limit,
+                  hasMore: offset + page.length < filtered.length,
+                  entries: page.map(e => {
+                      const content = String(e.content || '');
+                      const outlet = isEntryOutlet(e);
+                      return {
+                          uid: e.uid,
+                          name: e.comment || `Entry #${e.uid}`,
+                          keys: Array.isArray(e.key) ? e.key : [],
+                          secondaryKeys: Array.isArray(e.keysecondary) ? e.keysecondary : [],
+                          enabled: !e.disable,
+                          constant: !!e.constant,
+                          outlet,
+                          outletName: outlet ? (getEntryOutletName(e) || null) : null,
+                          order: e.order ?? 100,
+                          position: e.position ?? 0,
+                          depth: e.depth ?? 4,
+                          probability: e.probability ?? 100,
+                          preview: previewChars > 0
+                              ? (content.length > previewChars ? content.slice(0, previewChars) + '…' : content)
+                              : '',
+                          charCount: content.length,
+                      };
+                  }),
+              };
+          }
+          case 'search_lorebook_entries':
           case 'search_lorebook_entry': {
               const activeBooks = getActiveLorebookNames();
-              let rawQueries = Array.isArray(toolInput.queries) ? toolInput.queries : (Array.isArray(toolInput.query) ? toolInput.query : [toolInput.query || '']);
-              const parsedQueries = rawQueries.map(q => {
-                  const s = String(q);
-                  const regexMatch = s.match(/^\/(.+)\/([gimsuy]*)$/);
-                  if (regexMatch) {
-                      try { return { type: 'regex', re: new RegExp(regexMatch[1], regexMatch[2]) }; } catch(_) {}
-                  }
-                  return { type: 'text', lq: s.toLowerCase() };
-              });
-              
-              const targetBook = toolInput.book_name;
-              const searchIn = toolInput.search_in || 'all';
-              const onlyConstant = !!toolInput.only_constant;
-              const onlyOutlet = !!toolInput.only_outlet;
-              const results = [];
+              const rawQueries = Array.isArray(toolInput?.queries)
+                  ? toolInput.queries
+                  : (Array.isArray(toolInput?.query) ? toolInput.query : [toolInput?.query || '']);
+              const parsedQueries = rawQueries
+                  .map(q => String(q || '').trim())
+                  .filter(Boolean)
+                  .map(s => {
+                      const regexMatch = s.match(/^\/(.+)\/([gimsuy]*)$/);
+                      if (regexMatch) {
+                          try { return { type: 'regex', re: new RegExp(regexMatch[1], regexMatch[2]) }; } catch (_) {}
+                      }
+                      return { type: 'text', lq: s.toLowerCase() };
+                  });
+
+              const targetBook = toolInput?.book_name;
+              const searchIn = toolInput?.search_in || 'all';
+              const filter = String(toolInput?.filter || 'all').toLowerCase();
+              const onlyConstant = !!toolInput?.only_constant || filter === 'constant';
+              const onlyOutlet = !!toolInput?.only_outlet || filter === 'outlet';
+              const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
+              const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 25)));
+              const snippetChars = Math.min(400, Math.max(40, Math.floor(Number(toolInput?.snippet_chars) || 160)));
+
+              const matches = [];
               for (const bookName of activeBooks) {
-                  if (targetBook && !bookName.toLowerCase().includes(targetBook.toLowerCase())) continue;
+                  if (targetBook && !bookName.toLowerCase().includes(String(targetBook).toLowerCase()) && !getDisplayName(bookName).toLowerCase().includes(String(targetBook).toLowerCase())) continue;
                   const data = await fetchWorldInfoBook(bookName).catch(() => null);
                   if (!data) continue;
                   for (const entry of wiEntriesToArray(data)) {
-                      const outletField = (entry.outlet || entry.outlet_name || entry.outletName || entry.automation_id || entry.automationId || '').trim();
-                      const isOutletPos = String(entry.position) === '5' || String(entry.position).toLowerCase() === 'outlet';
-                      const isEntryOutlet = isOutletPos || outletField !== '';
+                      const entryOutlet = isEntryOutlet(entry);
                       if (onlyConstant && !entry.constant) continue;
-                      if (onlyOutlet && !isEntryOutlet) continue;
-                      
-                      const name = (entry.comment || '');
-                      const keys = (entry.key || []).join(' ');
-                      const text = (entry.content || '');
-                      
-                      let matched = false;
+                      if (onlyOutlet && !entryOutlet) continue;
+                      if (filter === 'enabled' && entry.disable) continue;
+                      if (filter === 'disabled' && !entry.disable) continue;
+
+                      const name = String(entry.comment || '');
+                      const keys = (Array.isArray(entry.key) ? entry.key : []).join(' ');
+                      const secKeys = (Array.isArray(entry.keysecondary) ? entry.keysecondary : []).join(' ');
+                      const allKeys = secKeys ? `${keys} ${secKeys}` : keys;
+                      const text = String(entry.content || '');
+
+                      let matched = parsedQueries.length === 0;
                       for (const pq of parsedQueries) {
                           if (pq.type === 'regex' && pq.re) {
                               pq.re.lastIndex = 0;
-                              if (searchIn === 'all') {
-                                  matched = pq.re.test(name) || pq.re.test(keys) || pq.re.test(text);
-                              } else if (searchIn === 'name') {
-                                  matched = pq.re.test(name);
-                              } else if (searchIn === 'keys') {
-                                  matched = pq.re.test(keys);
-                              } else if (searchIn === 'content') {
-                                  matched = pq.re.test(text);
-                              }
+                              if (searchIn === 'all') matched = pq.re.test(name) || pq.re.test(allKeys) || pq.re.test(text);
+                              else if (searchIn === 'name') matched = pq.re.test(name);
+                              else if (searchIn === 'keys') matched = pq.re.test(allKeys);
+                              else if (searchIn === 'content') matched = pq.re.test(text);
                           } else {
                               const lq = pq.lq;
-                              const lname = name.toLowerCase();
-                              const lkeys = keys.toLowerCase();
-                              const ltext = text.toLowerCase();
-                              if (searchIn === 'all') {
-                                  matched = lname.includes(lq) || lkeys.includes(lq) || ltext.includes(lq);
-                              } else if (searchIn === 'name') {
-                                  matched = lname.includes(lq);
-                              } else if (searchIn === 'keys') {
-                                  matched = lkeys.includes(lq);
-                              } else if (searchIn === 'content') {
-                                  matched = ltext.includes(lq);
-                              }
+                              if (searchIn === 'all') matched = name.toLowerCase().includes(lq) || allKeys.toLowerCase().includes(lq) || text.toLowerCase().includes(lq);
+                              else if (searchIn === 'name') matched = name.toLowerCase().includes(lq);
+                              else if (searchIn === 'keys') matched = allKeys.toLowerCase().includes(lq);
+                              else if (searchIn === 'content') matched = text.toLowerCase().includes(lq);
                           }
                           if (matched) break;
                       }
-                      
-                      if (matched) results.push({
-                          book: getDisplayName(bookName),
-                          uid: entry.uid,
-                          name: entry.comment || `Entry #${entry.uid}`,
-                          keys: entry.key || [],
-                          content_preview: (entry.content || '').slice(0, 200) + ((entry.content || '').length > 200 ? '...' : ''),
-                          is_constant: !!entry.constant,
-                          is_outlet: isEntryOutlet,
-                          outlet_name: outletField || null,
-                          disabled: !!entry.disable,
-                      });
-                      if (results.length >= 20) break;
+
+                      if (matched) {
+                          matches.push({
+                              book: getDisplayName(bookName),
+                              worldName: bookName,
+                              uid: entry.uid,
+                              name: name || `Entry #${entry.uid}`,
+                              keys: Array.isArray(entry.key) ? entry.key : [],
+                              enabled: !entry.disable,
+                              disabled: !!entry.disable,
+                              constant: !!entry.constant,
+                              is_constant: !!entry.constant,
+                              outlet: entryOutlet,
+                              is_outlet: entryOutlet,
+                              outlet_name: entryOutlet ? (getEntryOutletName(entry) || null) : null,
+                              order: entry.order ?? 100,
+                              position: entry.position ?? 0,
+                              depth: entry.depth ?? 4,
+                              probability: entry.probability ?? 100,
+                              content_preview: text.length > snippetChars ? text.slice(0, snippetChars) + '…' : text,
+                              charCount: text.length,
+                          });
+                      }
                   }
-                  if (results.length >= 20) break;
               }
-              return { found: results.length, results };
+
+              const page = matches.slice(offset, offset + limit);
+              return {
+                  found: page.length,
+                  totalMatches: matches.length,
+                  offset,
+                  limit,
+                  hasMore: offset + page.length < matches.length,
+                  results: page,
+              };
           }
-          case 'get_lorebooks': {
+          case 'get_lorebook_entries': {
               const activeBooks = getActiveLorebookNames();
-              const includeEntries = !!toolInput.include_entries;
-              const specificBook = toolInput.book_name;
-              if (!includeEntries) {
-                  return {
-                      lorebooks: activeBooks.map(name => ({ name: getDisplayName(name), internal_name: name })),
-                      total: activeBooks.length,
-                  };
-              }
-              const booksToProcess = specificBook
-                  ? activeBooks.filter(n => n === specificBook || getDisplayName(n) === specificBook)
-                  : activeBooks;
-              const result = {};
-              for (const name of booksToProcess) {
-                  const data = await fetchWorldInfoBook(name).catch(() => null);
-                  if (!data) { result[getDisplayName(name)] = []; continue; }
-                  result[getDisplayName(name)] = wiEntriesToArray(data).map(e => {
-                      const outletField = (e.outlet || e.outlet_name || e.outletName || e.automation_id || e.automationId || '').trim();
-                      const isOutletPos = String(e.position) === '5' || String(e.position).toLowerCase() === 'outlet';
-                      return {
-                          name: e.comment || `#${e.uid}`,
-                          uid: e.uid,
-                          is_constant: !!e.constant,
-                          is_outlet: isOutletPos || outletField !== '',
-                          outlet_name: outletField || null,
-                          disabled: !!e.disable,
-                      };
+              const requested = String(toolInput?.book_name || '').trim();
+              const bookName = activeBooks.find(n => n === requested || getDisplayName(n) === requested)
+                  || activeBooks.find(n => n.toLowerCase() === requested.toLowerCase() || getDisplayName(n).toLowerCase() === requested.toLowerCase())
+                  || requested;
+              if (!bookName) return { error: 'book_name is required.' };
+              const rawUids = Array.isArray(toolInput?.uids) ? toolInput.uids : (toolInput?.uid !== undefined ? [toolInput.uid] : []);
+              if (!rawUids.length) return { error: 'uids array is required (max 20).' };
+              const cappedUids = rawUids.slice(0, 20);
+              const data = await fetchWorldInfoBook(bookName).catch(() => null);
+              if (!data) return { error: `Lorebook "${requested}" not found.` };
+
+              const allEntries = wiEntriesToArray(data);
+              const byUid = new Map(allEntries.map(e => [String(e.uid), e]));
+              const entries = [];
+              const notFound = [];
+              for (const u of cappedUids) {
+                  const e = byUid.get(String(u));
+                  if (!e) { notFound.push(u); continue; }
+                  const outlet = isEntryOutlet(e);
+                  entries.push({
+                      uid: e.uid,
+                      name: e.comment || `Entry #${e.uid}`,
+                      keys: Array.isArray(e.key) ? e.key : [],
+                      secondaryKeys: Array.isArray(e.keysecondary) ? e.keysecondary : [],
+                      content: e.content || '',
+                      enabled: !e.disable,
+                      disable: !!e.disable,
+                      constant: !!e.constant,
+                      selective: e.selective !== false,
+                      selectiveLogic: e.selectiveLogic ?? 0,
+                      order: e.order ?? 100,
+                      position: e.position ?? 0,
+                      depth: e.depth ?? 4,
+                      role: e.role ?? null,
+                      probability: e.probability ?? 100,
+                      useProbability: e.useProbability !== false,
+                      sticky: e.sticky ?? 0,
+                      cooldown: e.cooldown ?? 0,
+                      delay: e.delay ?? 0,
+                      group: e.group || '',
+                      outlet,
+                      outletName: outlet ? (getEntryOutletName(e) || null) : null,
                   });
               }
-              return { lorebooks: result };
+              return {
+                  bookName,
+                  displayName: getDisplayName(bookName),
+                  entries,
+                  notFound,
+                  truncated: rawUids.length > 20,
+              };
           }
           case 'ask_user': {
               return { __ask_user: true, question: toolInput.question, context: toolInput.context };
           }
+          case 'get_card_fields':
           case 'get_char_info': {
-              const charInfoFull = getCharInfo();
-              if (!charInfoFull) return { error: 'No active character.' };
-              const charCtx = ctx.characters?.[ctx.characterId];
-              const requestedFields = toolInput.fields || ['description', 'personality', 'scenario'];
-              const result = { name: charInfoFull.name };
+              let charCtx = null;
+              if (toolInput?.character) {
+                  charCtx = resolveCharacterByName(toolInput.character);
+              }
+              if (!charCtx) {
+                  charCtx = ctx.characters?.[ctx.characterId] || null;
+              }
+              if (!charCtx) return { error: 'No matching active character.' };
+
+              const requestedFields = Array.isArray(toolInput?.fields) && toolInput.fields.length
+                  ? toolInput.fields
+                  : ['description', 'personality', 'scenario'];
+              const result = {
+                  name: charCtx.name || '',
+                  avatar: charCtx.avatar || '',
+              };
+              const d = charCtx.data || {};
               for (const f of requestedFields) {
                   if (f === 'tags') result.tags = getTagsForCharacter(charCtx);
-                  else if (f === 'alternate_greetings') result.alternate_greetings = (charCtx?.data?.alternate_greetings || []);
-                  else result[f] = (charInfoFull[f] || charCtx?.data?.[f] || '');
+                  else if (f === 'alternate_greetings') {
+                      const arr = Array.isArray(d.alternate_greetings) ? d.alternate_greetings : [];
+                      result.alternate_greetings = arr.map((text, idx) => ({ index: idx + 1, text }));
+                  } else if (f === 'authors_note') {
+                      result.authors_note = getCharFieldValue(charCtx, 'authors_note');
+                  } else if (f === 'creator_notes') {
+                      result.creator_notes = d.creator_notes || charCtx.creator_notes || charCtx.creatorcomment || '';
+                  } else if (f === 'creator') {
+                      result.creator = d.creator || charCtx.creator || '';
+                  } else if (f === 'character_version') {
+                      result.character_version = d.character_version || charCtx.character_version || '';
+                  } else if (f === 'depth_prompt') {
+                      result.depth_prompt = d.extensions?.depth_prompt || null;
+                  } else {
+                      result[f] = d[f] ?? charCtx[f] ?? '';
+                  }
               }
               return result;
           }
@@ -9990,6 +12390,12 @@ ${scopeHtml}
                   })),
                   note: 'Use "index" values in chat-changes proposals for precise targeting.',
               };
+          }
+          case 'list_personas': {
+              return listPersonas();
+          }
+          case 'get_persona': {
+              return getPersona(toolInput?.persona || toolInput?.name || toolInput?.avatarId || null);
           }
           default: return { error: `Unknown tool: ${toolName}` };
       }
@@ -10056,7 +12462,14 @@ ${scopeHtml}
   // with a Python-style call, Hermes/Qwen-style models use <tool_call> tags, and some put JSON
   // with "arguments" in a ```json block. These are only accepted for known tool names.
 
-  const KNOWN_TOOL_NAMES = () => new Set([...TOOL_DEFINITIONS.map(t => t.name), READ_PRESET_TOOL.name]);
+  const KNOWN_TOOL_NAMES = () => new Set([
+      ...TOOL_DEFINITIONS.map(t => t.name),
+      'get_lorebooks',
+      'search_lorebook_entry',
+      'get_char_info',
+      READ_PRESET_TOOL.name,
+      GET_CARD_CRAFT_GUIDE_TOOL.name,
+  ]);
 
   function _normalizeCall(obj, known) {
       if (!obj || typeof obj !== 'object') return null;
@@ -10153,20 +12566,26 @@ ${scopeHtml}
       const tools = getEnabledTools();
       if (!tools.length) return '';
       const s = getSettings();
-      
-      const formatSchemaProps = (properties) => {
-          if (!properties || Object.keys(properties).length === 0) return '{}';
-          const lines = [];
-          for (const [key, prop] of Object.entries(properties)) {
-              lines.push(`"${key}": ${JSON.stringify(prop)}`);
-          }
-          return `{${lines.join(',\n    ')}}`;
+
+      const fmtType = (prop) => {
+          if (!prop) return 'any';
+          if (Array.isArray(prop.enum)) return prop.enum.map(v => JSON.stringify(v)).join('|');
+          if (prop.type === 'array') return `${prop.items?.type || 'any'}[]`;
+          return prop.type || 'any';
+      };
+
+      const formatSignature = (schema) => {
+          const props = schema?.properties;
+          if (!props || Object.keys(props).length === 0) return '()';
+          const req = new Set(schema?.required || []);
+          const parts = Object.entries(props).map(([k, p]) => `${k}${req.has(k) ? '' : '?'}: ${fmtType(p)}`);
+          return `(${parts.join(', ')})`;
       };
 
       const toolsList = tools.map(t =>
-          `- **${t.name}**: ${t.description} | Params: ${formatSchemaProps(t.schema.properties)}`
-      ).join("\n");
-      
+          `- **${t.name}**${formatSignature(t.schema)} — ${t.description}`
+      ).join('\n');
+
       let prompt = s.toolsSystemPrompt || DEFAULT_TOOLS_PROMPT;
       if (!prompt.includes('{{tools_list}}')) {
           prompt += '\n\nTools available:\n{{tools_list}}';
@@ -10174,11 +12593,11 @@ ${scopeHtml}
       if (!prompt.includes('{{tool_call_format}}')) {
           prompt = prompt.replace('Format requirement:', 'Format requirement:\n{{tool_call_format}}');
       }
-      
+
       const finalPrompt = prompt
           .replace('{{tools_list}}', toolsList)
           .replace('{{tool_call_format}}', TOOL_CALL_FORMAT_BLOCK);
-          
+
       return '\n\n' + _ensureWrapped(finalPrompt, 'tool_calls_system');
   }
 
@@ -10359,6 +12778,11 @@ ${scopeHtml}
       { key: 'customKey',   stId: 'scp-custom-key',   spId: 'scp-sp-custom-key',   type: 'input', profileKey: true },
       { key: 'customModel', stId: 'scp-custom-model', spId: 'scp-sp-custom-model', type: 'input', profileKey: true },
       { key: 'maxTokens',   stId: 'scp-max-tokens',   spId: 'scp-sp-max-tokens',   type: 'input', toVal: Number, profileKey: true },
+      { key: 'reasoningEffort', stId: 'scp-reasoning-effort', spId: 'scp-sp-reasoning-effort', type: 'select', profileKey: true,
+        fromSetting: s => s.reasoningEffort || 'follow_st',
+        onChange: () => { _syncReasoningQuickSelector(); } },
+      { key: 'reasoningBudgetTokens', stId: 'scp-reasoning-budget', spId: 'scp-sp-reasoning-budget', type: 'input',
+        toVal: v => Math.max(0, parseInt(v) || 0), profileKey: true },
 
       // ── Context ───────────────────────────────────────────────────────────────
       { key: 'contextDepth', stId: 'scp-depth-slider', spId: 'scp-sp-depth-slider', type: 'slider', toVal: Number,
@@ -10376,12 +12800,15 @@ ${scopeHtml}
         fromSetting: s => s.systemPrompt || DEFAULT_SYSTEM_PROMPT,
         toVal: v => v.trim() === DEFAULT_SYSTEM_PROMPT.trim() ? '' : v },
 
-      // ── Character Edit ────────────────────────────────────────────────────────
+      // ── Character & Persona Edit ──────────────────────────────────────────────
       { key: 'charEditAIEnabled', stId: 'scp-char-edit-enabled', spId: 'scp-sp-char-edit-enabled', type: 'checkbox', updCtx: true, profileKey: true },
+      { key: 'personaEditAIEnabled', stId: 'scp-persona-edit-enabled', spId: 'scp-sp-persona-edit-enabled', type: 'checkbox', updCtx: true, profileKey: true },
       { key: 'charEditPrompt', stId: 'scp-char-edit-prompt', spId: 'scp-sp-char-edit-prompt', type: 'textarea', updCtx: true, profileKey: true,
         fromSetting: s => s.charEditPrompt || DEFAULT_CHAR_EDIT_DIRECTIVE.trim(),
         toVal: v => v.trim() === DEFAULT_CHAR_EDIT_DIRECTIVE.trim() ? '' : v },
-      { key: 'cardGuideEnabled', stId: 'scp-card-guide-enabled', spId: 'scp-sp-card-guide-enabled', type: 'checkbox', updCtx: true, profileKey: true },
+      { key: 'cardGuideMode', stId: 'scp-card-guide-mode', spId: 'scp-sp-card-guide-mode', type: 'select', updCtx: true, profileKey: true,
+        fromSetting: s => s.cardGuideMode || (s.cardGuideEnabled === false ? 'off' : 'on_demand'),
+        onChange: val => { getSettings().cardGuideEnabled = val !== 'off'; saveSettings(); } },
       { key: 'cardGuidePrompt', stId: 'scp-card-guide-prompt', spId: 'scp-sp-card-guide-prompt', type: 'textarea', updCtx: true, profileKey: true,
         fromSetting: s => s.cardGuidePrompt || DEFAULT_CARD_GUIDE_PROMPT.trim(),
         toVal: v => v.trim() === DEFAULT_CARD_GUIDE_PROMPT.trim() ? '' : v },
@@ -10448,6 +12875,7 @@ ${scopeHtml}
   const _OV_EL_MAP = {
       contextDepth: ['scp-sp-ov-depth-slider', 'scp-sp-ov-depth-val'],
       maxTokens: ['scp-sp-ov-max-tokens'],           localHistoryLimit: ['scp-sp-ov-history-limit'],
+      reasoningEffort: ['scp-sp-ov-reasoning-effort'],
       reasoningTrimStrings: ['scp-sp-ov-reasoning-trim'], systemPrompt: ['scp-sp-ov-sysprompt'],
       connectionSource: ['scp-sp-ov-conn-source'],   customUrl: ['scp-sp-ov-custom-url'],
       customKey: ['scp-sp-ov-custom-key'],           customModel: ['scp-sp-ov-custom-model'],
@@ -10472,7 +12900,6 @@ ${scopeHtml}
   // Profile keys
   const _PROFILE_KEYS = [
       ..._SETTINGS_DEF.filter(d => d.profileKey).map(d => d.key),
-      'includeAuthorsNote', 'includeCharacterCard'
   ];
 
   // ─── Configuration Profiles ───────────────────────────────────────────────────
@@ -10818,12 +13245,21 @@ ${scopeHtml}
 
   // ─── Settings Engine ──────────────────────────────────────────────────────────
 
+  function _syncReasoningQuickSelector() {
+      const q = document.getElementById('scp-reasoning-effort-quick');
+      if (!q) return;
+      const eff = getEffectiveSettings();
+      q.value = eff.reasoningEffort || 'follow_st';
+      q.classList.toggle('scp-overridden', 'reasoningEffort' in getSessionOverrides());
+  }
+
   function _applyConnectionSourceVisibility(val) {
-      [['scp-profile-group', 'scp-custom-profile-group'],
-       ['scp-sp-global-profile-group', 'scp-sp-custom-profile-group']].forEach(([pId, cId]) => {
-          const pEl = document.getElementById(pId); const cEl = document.getElementById(cId);
+      [['scp-profile-group', 'scp-custom-profile-group', 'scp-reasoning-budget-group'],
+       ['scp-sp-global-profile-group', 'scp-sp-custom-profile-group', 'scp-sp-reasoning-budget-group']].forEach(([pId, cId, bId]) => {
+          const pEl = document.getElementById(pId); const cEl = document.getElementById(cId); const bEl = document.getElementById(bId);
           if (pEl) pEl.style.display = val === 'profile' ? '' : 'none';
           if (cEl) cEl.style.display = val === 'custom' ? '' : 'none';
+          if (bEl) bEl.style.display = val === 'custom' ? '' : 'none';
       });
       if (val === 'profile') updateSPConnProfileList();
   }
@@ -11017,6 +13453,7 @@ ${scopeHtml}
           b.style.color = active ? 'var(--SmartThemeQuoteColor,#a99bfb)' : ''; b.style.borderColor = active ? 'rgba(124,109,250,0.5)' : ''; b.style.background = active ? 'rgba(124,109,250,0.12)' : '';
       });
       _applyConnectionSourceVisibility(s.connectionSource ?? 'default');
+      _syncReasoningQuickSelector();
       const agPicker = document.getElementById('scp-ce-alt-greetings-picker');
       if (agPicker) agPicker.style.display = s.charEditFields?.alternate_greetings ? '' : 'none';
       refreshProfilesDropdown(); buildThemeEditor();
@@ -11057,6 +13494,7 @@ ${scopeHtml}
       if (ovPg) ovPg.style.display = eff.connectionSource === 'profile' ? '' : 'none';
       if (ovCus) ovCus.style.display = eff.connectionSource === 'custom' ? '' : 'none';
       g('scp-sp-ov-conn-profile', eff.connectionProfileId ?? '');
+      g('scp-sp-ov-reasoning-effort', eff.reasoningEffort || 'follow_st');
 
       const ovi = (id, key) => { const el = document.getElementById(id); if (el) el.value = key in ov ? (ov[key] ?? '') : ''; };
       ovi('scp-sp-ov-custom-url', 'customUrl'); ovi('scp-sp-ov-custom-key', 'customKey'); ovi('scp-sp-ov-custom-model', 'customModel');
@@ -11088,9 +13526,9 @@ ${scopeHtml}
           Promise.resolve().then(function () { return featureCharacterUi; }).then(m => m.refreshAltGreetingsPickers());
       }
       updateSPOverrideIndicators();
+      _syncReasoningQuickSelector();
       buildThemeEditor(document.getElementById('scp-sp-theme-section'));
       buildBackgroundSettingsUI(document.getElementById('scp-sp-bg-settings'));
-      Promise.resolve().then(function () { return uiWindow; }).then(m => m._setupBgUpload('scp-sp-bg-upload-btn', 'scp-sp-bg-url', () => _syncBgToOverlay()));
       Promise.resolve().then(function () { return featureMemory; }).then(m => m.updateMemoryDot());
   }
 
@@ -11108,6 +13546,7 @@ ${scopeHtml}
       const gearDot = document.getElementById('scp-gear-ov-dot'); if (gearDot) gearDot.style.display = has ? '' : 'none';
       document.getElementById('scp-ext-settings-btn')?.classList.toggle('scp-has-overrides', has);
       updateSPOverrideIndicators();
+      _syncReasoningQuickSelector();
       const info = document.getElementById('scp-sp-footer-info');
       if (info) { const count = Object.keys(getSessionOverrides()).length; info.textContent = count ? `${count} session override${count !== 1 ? 's' : ''} active` : ''; }
       const ov = getSessionOverrides(); const hasDepthOv = 'contextDepth' in ov;
@@ -11476,6 +13915,7 @@ ${scopeHtml}
       });
       bindOv('scp-sp-ov-custom-url', 'customUrl'); bindOv('scp-sp-ov-custom-key', 'customKey'); bindOv('scp-sp-ov-custom-model', 'customModel');
       bindOvSel('scp-sp-ov-conn-profile', 'connectionProfileId');
+      bindOvSel('scp-sp-ov-reasoning-effort', 'reasoningEffort');
       bindOv('scp-sp-ov-max-tokens', 'maxTokens', false, Number); bindOv('scp-sp-ov-history-limit', 'localHistoryLimit', false, Number);
       bindOv('scp-sp-ov-reasoning-trim', 'reasoningTrimStrings'); bindOv('scp-sp-ov-char-edit-prompt', 'charEditPrompt');
       bindOv('scp-sp-ov-lb-manage-prompt', 'lorebookManagePrompt'); bindOv('scp-sp-ov-chat-edit-prompt', 'chatEditPrompt');
@@ -11564,9 +14004,29 @@ ${scopeHtml}
               const file = inp.files?.[0]; if (!file) return;
               if (file.size > 25 * 1024 * 1024) { toastr.warning('File too large (>25MB).', EXT_DISPLAY); return; }
               const dataUrl = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(null); r.readAsDataURL(file); });
-              if (!dataUrl) return;
+              if (!dataUrl || typeof dataUrl !== 'string') return;
               const s2 = getSettings(); const id = 'bg_' + Date.now();
-              s2.customBackgrounds[id] = { name: file.name, dataUrl, isVideo: file.type.startsWith('video/'), fit: 'cover' }; s2.windowBg = id; saveSettings(); rebuildAll();
+              const isVideo = file.type.startsWith('video/');
+              const ext = (file.name.split('.').pop() || (isVideo ? 'mp4' : 'png')).replace(/[^a-z0-9]/gi, '').slice(0, 8) || 'bin';
+              const fileName = `copilot_${id}.${ext}`;
+              const commaIdx = dataUrl.indexOf(',');
+              const rawB64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+              let uploaded = false;
+              try {
+                  const ctx = SillyTavern.getContext();
+                  const res = await fetch('/api/files/upload', {
+                      method: 'POST',
+                      headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ name: fileName, data: rawB64 }),
+                  });
+                  uploaded = res.ok;
+              } catch (_) {}
+              if (uploaded) {
+                  s2.customBackgrounds[id] = { name: file.name, fileName, fileUrl: `/user/files/${fileName}`, isVideo, fit: 'cover' };
+              } else {
+                  s2.customBackgrounds[id] = { name: file.name, dataUrl, isVideo, fit: 'cover' };
+              }
+              s2.windowBg = id; saveSettings(); rebuildAll();
           };
           inp.click();
       }));
@@ -11585,7 +14045,12 @@ ${scopeHtml}
       actWrap.appendChild(mkBtn('trash', 'Delete', isSP ? 'scp-sp-danger-btn' : '', async () => {
           const val = typeSel.value; if (val === 'none') return;
           const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Background', message: 'Delete this background?' }); if (!ok) return;
-          const s2 = getSettings(); delete s2.customBackgrounds[val]; s2.windowBg = 'none'; saveSettings(); rebuildAll();
+          const s2 = getSettings();
+          const removed = s2.customBackgrounds[val];
+          if (removed?.fileName) {
+              Promise.resolve().then(function () { return session; }).then(m => m.deleteSessionFile(removed.fileName)).catch(() => {});
+          }
+          delete s2.customBackgrounds[val]; s2.windowBg = 'none'; saveSettings(); rebuildAll();
       }));
       container.appendChild(actWrap);
 
@@ -11767,34 +14232,44 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
       }
   }
 
+  let _toolsUiBound = false;
+
   function setupToolsSettingsUI() {
       const s = getSettings();
       const listEl = document.getElementById('scp-sp-tools-list');
       if (!listEl) return;
       
       const ta = document.getElementById('scp-sp-tools-prompt');
-      if (ta) {
-          ta.value = s.toolsSystemPrompt || ''; 
-          ta.addEventListener('input', () => { getSettings().toolsSystemPrompt = ta.value; saveSettings(); });
-      }
-      
-      document.getElementById('scp-sp-tools-reset')?.addEventListener('click', () => {
-          getSettings().toolsSystemPrompt = ''; saveSettings();
-          if (ta) ta.value = DEFAULT_TOOLS_PROMPT;
-      });
+      if (ta) ta.value = s.toolsSystemPrompt || '';
 
       const setC = (id, val) => { const el = document.getElementById(id); if (el) el.checked = !!val; };
       const setV = (id, val) => { const el = document.getElementById(id); if (el) el.value = val ?? ''; };
       setC('scp-sp-tools-enabled', s.toolsEnabled);
       setV('scp-sp-tools-max-rounds', s.toolsMaxRounds ?? 5);
 
-      document.getElementById('scp-sp-tools-enabled')?.addEventListener('change', e => {
-          getSettings().toolsEnabled = e.target.checked; saveSettings();
-          const stEl = document.getElementById('scp-tools-enabled'); if (stEl) stEl.checked = e.target.checked;
-      });
-      document.getElementById('scp-sp-tools-max-rounds')?.addEventListener('input', e => {
-          getSettings().toolsMaxRounds = parseInt(e.target.value) || 5; saveSettings();
-      });
+      if (!_toolsUiBound) {
+          _toolsUiBound = true;
+          ta?.addEventListener('input', () => { getSettings().toolsSystemPrompt = ta.value; saveSettings(); });
+          document.getElementById('scp-sp-tools-reset')?.addEventListener('click', () => {
+              getSettings().toolsSystemPrompt = ''; saveSettings();
+              const taNow = document.getElementById('scp-sp-tools-prompt');
+              if (taNow) taNow.value = DEFAULT_TOOLS_PROMPT;
+          });
+          document.getElementById('scp-sp-tools-enabled')?.addEventListener('change', e => {
+              getSettings().toolsEnabled = e.target.checked; saveSettings();
+              const stEl = document.getElementById('scp-tools-enabled'); if (stEl) stEl.checked = e.target.checked;
+          });
+          document.getElementById('scp-sp-tools-max-rounds')?.addEventListener('input', e => {
+              getSettings().toolsMaxRounds = parseInt(e.target.value) || 5; saveSettings();
+          });
+          document.getElementById('scp-open-tools-settings')?.addEventListener('click', () => {
+              openSettingsPanel();
+              setTimeout(() => {
+                  const tab = document.querySelector('[data-sptab="tools"]');
+                  if (tab) tab.click();
+              }, 80);
+          });
+      }
 
       const streamingOff = s.forceStreaming === 'off';
 
@@ -11820,14 +14295,6 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
           }
           listEl.appendChild(row);
       }
-
-      document.getElementById('scp-open-tools-settings')?.addEventListener('click', () => {
-          openSettingsPanel();
-          setTimeout(() => {
-              const tab = document.querySelector('[data-sptab="tools"]');
-              if (tab) tab.click();
-          }, 80);
-      });
   }
 
   async function executeAskUser(input, msgEl) {
@@ -12037,11 +14504,20 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
 
   let _lightboxEl = null;
   let _lightboxScale = 1;
+  let _lightboxEscHandler = null;
+
+  function _closeLightbox() {
+      if (_lightboxEl) { _lightboxEl.remove(); _lightboxEl = null; }
+      if (_lightboxEscHandler) {
+          document.removeEventListener('keydown', _lightboxEscHandler);
+          _lightboxEscHandler = null;
+      }
+  }
 
   function _openImageLightbox(att) {
       _dbgAdd('ATTACHMENT_LIGHTBOX_OPEN', { isImage: true });
 
-      if (_lightboxEl) _lightboxEl.remove();
+      _closeLightbox();
       _lightboxScale = 1;
 
       const overlay = document.createElement('div');
@@ -12068,17 +14544,16 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
           img.style.cursor = _lightboxScale > 1 ? 'zoom-out' : 'zoom-in';
       });
       overlay.addEventListener('click', e => {
-          if (e.target === overlay) { overlay.remove(); _lightboxEl = null; }
+          if (e.target === overlay) _closeLightbox();
       });
-      document.addEventListener('keydown', function onEsc(e) {
-          if (e.key === 'Escape') { overlay.remove(); _lightboxEl = null; document.removeEventListener('keydown', onEsc); }
-      });
+      _lightboxEscHandler = e => { if (e.key === 'Escape') _closeLightbox(); };
+      document.addEventListener('keydown', _lightboxEscHandler);
   }
 
   async function _openTextLightbox(att) {
       _dbgAdd('ATTACHMENT_LIGHTBOX_OPEN', { isImage: false });
 
-      if (_lightboxEl) _lightboxEl.remove();
+      _closeLightbox();
       const overlay = document.createElement('div');
       overlay.className = 'scp-lightbox';
       _lightboxEl = overlay;
@@ -12094,8 +14569,9 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
       
       overlay.appendChild(pre);
       document.body.appendChild(overlay);
-      overlay.addEventListener('click', e => { if (e.target === overlay) { overlay.remove(); _lightboxEl = null; }});
-      document.addEventListener('keydown', function onEsc(e) { if (e.key === 'Escape') { overlay.remove(); _lightboxEl = null; document.removeEventListener('keydown', onEsc); }});
+      overlay.addEventListener('click', e => { if (e.target === overlay) _closeLightbox(); });
+      _lightboxEscHandler = e => { if (e.key === 'Escape') _closeLightbox(); };
+      document.addEventListener('keydown', _lightboxEscHandler);
   }
 
   async function _addAttachments(files) {
@@ -12149,6 +14625,44 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
     _renderAttachmentPreviews: _renderAttachmentPreviews,
     _setupAttachButton: _setupAttachButton
   });
+
+  // Pure reasoning / thinking text extraction & timing label formatting.
+  // Kept DOM-free so both UI modules and LLM orchestration can share it cleanly.
+
+  function getDisplayContent(rawText, settings = {}, { streaming = false } = {}) {
+      let text = String(rawText || '');
+      const trimLines = (settings?.reasoningTrimStrings || '').split('\n').map(s => s.trim()).filter(Boolean);
+      for (const ts of trimLines) text = text.split(ts).join('');
+
+      const parts = [];
+      text = text.replace(/<(think|thinking)>([\s\S]*?)<\/\1>/gi, (_, _tag, inner) => {
+          const trimmed = inner.trim();
+          if (trimmed) parts.push(trimmed);
+          return '';
+      });
+      if (streaming) {
+          const unclosed = text.match(/<(think|thinking)>([\s\S]*)$/i);
+          if (unclosed) {
+              const trimmed = unclosed[2].trim();
+              if (trimmed) parts.push(trimmed);
+              text = text.slice(0, unclosed.index);
+          }
+      }
+      const reasoning = parts.length ? parts.join('\n\n') : null;
+      return { reasoning, content: text.trim() };
+  }
+
+  function formatReasoningLabel(reasoningMs, roundsCount = 1, inProgress = false) {
+      const hasMs = typeof reasoningMs === 'number' && Number.isFinite(reasoningMs) && reasoningMs > 0;
+      const secs = hasMs ? (reasoningMs / 1000).toFixed(1) : null;
+      const stepSuffix = roundsCount > 1 ? ` (${roundsCount} steps)` : '';
+      if (inProgress) {
+          const stepInProg = roundsCount > 1 ? ` (step ${roundsCount})` : '';
+          return secs ? `Thinking${stepInProg} for ${secs}s…` : `Thinking${stepInProg}…`;
+      }
+      if (secs) return `Thought for ${secs}s${stepSuffix}`;
+      return roundsCount > 1 ? `Thoughts${stepSuffix}` : 'Thoughts';
+  }
 
   let apiMod = null;
   Promise.resolve().then(function () { return api; }).then(m => apiMod = m);
@@ -12414,7 +14928,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
       const iframe = document.createElement('iframe');
       iframe.className = 'scp-html-block-iframe';
-      iframe.setAttribute('sandbox', 'allow-scripts allow-modals allow-forms allow-popups allow-pointer-lock allow-downloads');
+      iframe.setAttribute('sandbox', 'allow-scripts allow-forms');
       iframe.setAttribute('referrerpolicy', 'no-referrer');
       iframe.srcdoc = prepareHtmlForIframe(code);
 
@@ -12445,20 +14959,6 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           const code = state.htmlBlockRegistry.get(ph.dataset.hbid);
           if (code !== undefined) ph.replaceWith(createHTMLBlockEl(code));
       });
-  }
-
-  function getDisplayContent(rawText, settings) {
-      let text = rawText;
-      const trimLines = (settings.reasoningTrimStrings || '').split('\n').map(s => s.trim()).filter(Boolean);
-      for (const ts of trimLines) text = text.split(ts).join('');
-      
-      const pats = [/<think>([\s\S]*?)<\/think>/i, /<thinking>([\s\S]*?)<\/thinking>/i];
-      let reasoning = null;
-      for (const p of pats) {
-          const m = text.match(p);
-          if (m) { reasoning = m[1].trim() || null; text = text.replace(m[0], '').trim(); break; }
-      }
-      return { reasoning, content: text };
   }
 
   function extractToolCallPlaceholders(text, startIndex = 0) {
@@ -12497,9 +14997,23 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       const cleanContent = stripMemoryBlock(msg.content);
       let displayText = cleanContent;
       let reasoning = msg.reasoning !== undefined ? (msg.reasoning || null) : null;
+      const rounds = Array.isArray(msg.reasoningRounds) && msg.reasoningRounds.length > 0
+          ? msg.reasoningRounds.map(r => ({ ...r }))
+          : null;
 
       let tcIndex = 0;
-      if (reasoning) {
+      if (rounds && rounds.length > 1) {
+          for (const r of rounds) {
+              if (r.text) {
+                  const resR = extractToolCallPlaceholders(r.text, tcIndex);
+                  r.text = resR.text;
+                  tcIndex = resR.nextIndex;
+              }
+          }
+          if (reasoning) {
+              reasoning = rounds.map(r => r.text).filter(Boolean).join('\n\n');
+          }
+      } else if (reasoning) {
           const resR = extractToolCallPlaceholders(reasoning, tcIndex);
           reasoning = resR.text;
           tcIndex = resR.nextIndex;
@@ -12509,11 +15023,19 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       displayText = resC.text;
       tcIndex = resC.nextIndex;
 
-      if (msg.reasoning === undefined || msg.reasoning === null) {
-          const d = getDisplayContent(displayText, settings);
-          reasoning = d.reasoning;
-          displayText = d.content;
-          if (msg.reasoning === undefined) msg.reasoning = reasoning;
+      // Always strip any inline <think>/<thinking> blocks from visible text and merge
+      // them with structured reasoning so tag-based thinking never leaks into the reply.
+      const d = getDisplayContent(displayText, settings);
+      displayText = d.content;
+      if (d.reasoning) {
+          if (!reasoning) {
+              reasoning = d.reasoning;
+              if (msg.reasoning === undefined) msg.reasoning = reasoning;
+          } else if (!reasoning.includes(d.reasoning)) {
+              reasoning = `${reasoning}\n\n${d.reasoning}`;
+          }
+      } else if (msg.reasoning === undefined) {
+          msg.reasoning = null;
       }
 
       const body = msgEl.querySelector('.scp-msg-body');
@@ -12523,6 +15045,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       msgEl.querySelectorAll('.scp-char-proposal-card').forEach(c => c.remove());
       msgEl.querySelectorAll('.scp-char-creation-card').forEach(c => c.remove());
       msgEl.querySelectorAll('.scp-chat-proposal-card').forEach(c => c.remove());
+      msgEl.querySelectorAll('.scp-persona-proposal-card').forEach(c => c.remove());
       msgEl.querySelectorAll('.scp-msg-hist-wrap').forEach(c => c.remove());
 
       let rBlock = msgEl.querySelector('.scp-reasoning-block');
@@ -12530,12 +15053,27 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           if (!rBlock) {
               rBlock = document.createElement('details');
               rBlock.className = 'scp-reasoning-block';
-              rBlock.innerHTML = `<summary class="scp-reasoning-summary">Reasoning</summary><div class="scp-reasoning-content"></div>`;
+              rBlock.innerHTML = `<summary class="scp-reasoning-summary"></summary><div class="scp-reasoning-content"></div>`;
               body.insertBefore(rBlock, body.firstChild);
           }
           rBlock.style.display = '';
-          rBlock.querySelector('.scp-reasoning-content').innerHTML = renderMarkdown(reasoning);
-          postProcessHTMLBlocks(rBlock.querySelector('.scp-reasoning-content'));
+          const summaryEl = rBlock.querySelector('.scp-reasoning-summary');
+          const rContentEl = rBlock.querySelector('.scp-reasoning-content');
+          const roundsCount = rounds ? rounds.length : 1;
+          if (summaryEl) {
+              summaryEl.textContent = formatReasoningLabel(msg.reasoningMs ?? null, roundsCount, false);
+          }
+          if (rContentEl) {
+              if (rounds && rounds.length > 1) {
+                  rContentEl.innerHTML = rounds.map(r => {
+                      const stepMs = typeof r.ms === 'number' && r.ms > 0 ? ` · ${(r.ms / 1000).toFixed(1)}s` : '';
+                      return `<div class="scp-reasoning-step"><div class="scp-reasoning-step-hdr">Step ${r.round}${stepMs}</div>${renderMarkdown(r.text || '')}</div>`;
+                  }).join('');
+              } else {
+                  rContentEl.innerHTML = renderMarkdown(reasoning);
+              }
+              postProcessHTMLBlocks(rContentEl);
+          }
       } else if (rBlock) {
           rBlock.remove();
       }
@@ -12548,11 +15086,19 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           msg.attachments.forEach(att => {
               const badge = document.createElement('div');
               badge.className = 'scp-msg-att-badge';
-              if (att.isImage) {
-                  badge.innerHTML = `<img src="${att.dataUrl}"> <span>${escHtml(att.name)}</span>`;
+              if (att.isImage && typeof att.dataUrl === 'string' && /^data:image\//i.test(att.dataUrl)) {
+                  const img = document.createElement('img');
+                  img.src = att.dataUrl;
+                  const sp = document.createElement('span');
+                  sp.textContent = att.name || '';
+                  badge.append(img, sp);
                   badge.onclick = () => _openImageLightbox(att);
               } else {
-                  badge.innerHTML = `<i class="fa-solid fa-file"></i> <span>${escHtml(att.name)}</span>`;
+                  const icon = document.createElement('i');
+                  icon.className = 'fa-solid fa-file';
+                  const sp = document.createElement('span');
+                  sp.textContent = att.name || '';
+                  badge.append(icon, sp);
                   badge.onclick = () => _openTextLightbox(att);
               }
               attWrap.appendChild(badge);
@@ -12565,8 +15111,9 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           const charChanges = parseCharChangesFromText(msg.content);
           const charCreation = parseCharCreationFromText(msg.content);
           const chatChanges = parseChatChangesFromText(msg.content);
+          const personaChanges = parsePersonaChangesFromText(msg.content);
           const presetChanges = msg.role === 'assistant' ? parsePresetChangesFromText(msg.content) : null;
-          const needsStrip = lbChanges?.length || charChanges?.length || charCreation || chatChanges?.length || presetChanges?.length;
+          const needsStrip = lbChanges?.length || charChanges?.length || charCreation || chatChanges?.length || personaChanges?.length || presetChanges?.length;
 
           if (needsStrip) {
               let stripped = displayText;
@@ -12574,6 +15121,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               if (charChanges?.length) stripped = stripCharChangesBlock(stripped);
               if (charCreation) stripped = stripCharCreationBlock(stripped);
               if (chatChanges?.length) stripped = stripChatChangesBlock(stripped);
+              if (personaChanges?.length) stripped = stripPersonaChangesBlock(stripped);
               if (presetChanges?.length) stripped = stripPresetChangesBlock(stripped);
               
               contentEl.innerHTML = renderMarkdown(getDisplayContent(stripped, settings).content);
@@ -12583,6 +15131,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               if (charChanges?.length) renderCharProposalCard(charChanges, msgEl);
               if (charCreation) renderCharCreationCard(charCreation, msgEl);
               if (chatChanges?.length) renderChatProposalCard(chatChanges, msgEl);
+              if (personaChanges?.length) renderPersonaProposalCard(personaChanges, msgEl);
               if (presetChanges?.length) renderPresetProposalCard(presetChanges, msgEl);
           } else {
               contentEl.innerHTML = renderMarkdown(getDisplayContent(displayText, settings).content);
@@ -12810,18 +15359,27 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
   function getSwipesForMsg(session, msgId) {
       const msg = session.messages.find(m => m.id === msgId);
       if (!msg) return null;
-      if (!msg.swipes) msg.swipes = [{ content: msg.content, reasoning: msg.reasoning || null }];
+      if (!msg.swipes) {
+          msg.swipes = [{
+              content: msg.content,
+              reasoning: msg.reasoning || null,
+              reasoningMs: msg.reasoningMs ?? null,
+              reasoningRounds: msg.reasoningRounds || undefined,
+          }];
+      }
       if (msg.swipeIndex === undefined) msg.swipeIndex = 0;
       return msg;
   }
 
-  function addSwipe(session, msgId, content, reasoning = null) {
+  function addSwipe(session, msgId, content, reasoning = null, reasoningMs = null, reasoningRounds = undefined) {
       const msg = getSwipesForMsg(session, msgId);
       if (!msg) return;
-      msg.swipes.push({ content, reasoning: reasoning || null });
+      msg.swipes.push({ content, reasoning: reasoning || null, reasoningMs: reasoningMs ?? null, reasoningRounds });
       msg.swipeIndex = msg.swipes.length - 1;
       msg.content = content;
       msg.reasoning = reasoning || null;
+      msg.reasoningMs = reasoningMs ?? null;
+      msg.reasoningRounds = reasoningRounds;
       saveSessionsToMetadata();
   }
 
@@ -12834,8 +15392,11 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       _dbgAdd('SWIPE_NAVIGATE', { msgId, dir, newIdx });
 
       msg.swipeIndex = newIdx;
-      msg.content = msg.swipes[newIdx].content;
-      msg.reasoning = msg.swipes[newIdx].reasoning || null;
+      const sw = msg.swipes[newIdx];
+      msg.content = sw.content;
+      msg.reasoning = sw.reasoning || null;
+      msg.reasoningMs = sw.reasoningMs ?? null;
+      msg.reasoningRounds = sw.reasoningRounds || undefined;
       saveSessionsToMetadata();
       updateMsgCount(session);
       return true;
@@ -12847,7 +15408,12 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       const msg = session.messages.find(m => m.id === msgId);
       if (!msg) return;
       if (!msg.swipes) {
-          msg.swipes = [{ content: msg.content, reasoning: msg.reasoning || null }];
+          msg.swipes = [{
+              content: msg.content,
+              reasoning: msg.reasoning || null,
+              reasoningMs: msg.reasoningMs ?? null,
+              reasoningRounds: msg.reasoningRounds || undefined,
+          }];
           msg.swipeIndex = 0;
       }
       const total = msg.swipes.length;
@@ -12867,7 +15433,12 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       if (!msgData) return;
 
       if (!msgData.swipes) {
-          msgData.swipes = [{ content: msgData.content, reasoning: msgData.reasoning || null }];
+          msgData.swipes = [{
+              content: msgData.content,
+              reasoning: msgData.reasoning || null,
+              reasoningMs: msgData.reasoningMs ?? null,
+              reasoningRounds: msgData.reasoningRounds || undefined,
+          }];
           msgData.swipeIndex = 0;
       }
 
@@ -12884,18 +15455,30 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       }
 
       const placeholderContent = '';
-      msgData.swipes.push({ content: placeholderContent, reasoning: null });
+      msgData.swipes.push({ content: placeholderContent, reasoning: null, reasoningMs: null });
       msgData.swipeIndex = msgData.swipes.length - 1;
       msgData.content = placeholderContent;
       msgData.reasoning = null;
+      msgData.reasoningMs = null;
+      msgData.reasoningRounds = undefined;
       saveSessionsToMetadata();
 
       updateSwipeBar(wrapEl, session, msgId);
 
       let streamContentEl = wrapEl.querySelector('.scp-msg-content');
       if (streamContentEl) streamContentEl.innerHTML = '';
-      const rBlock = wrapEl.querySelector('.scp-reasoning-block');
-      if (rBlock) rBlock.style.display = 'none';
+      let rBlock = wrapEl.querySelector('.scp-reasoning-block');
+      if (!rBlock && body) {
+          rBlock = document.createElement('details');
+          rBlock.className = 'scp-reasoning-block';
+          rBlock.style.display = 'none';
+          rBlock.innerHTML = `<summary class="scp-reasoning-summary">Thinking…</summary><div class="scp-reasoning-content"></div>`;
+          body.insertBefore(rBlock, streamContentEl || body.firstChild);
+      } else if (rBlock) {
+          rBlock.style.display = 'none';
+      }
+      const rSummaryEl = rBlock?.querySelector('.scp-reasoning-summary') || null;
+      const rContentEl = rBlock?.querySelector('.scp-reasoning-content') || null;
       
       wrapEl.querySelectorAll('.scp-lb-proposal-card').forEach(c => c.remove());
       wrapEl.querySelectorAll('.scp-msg-hist-wrap').forEach(c => c.remove());
@@ -12910,17 +15493,17 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       const liveRender = createRenderThrottle();
       const cleanupCursor = () => { liveRender.flush(); if (cursorEl?.parentNode) cursorEl.remove(); cursorEl = null; };
 
-      const onChunk = (text, reasoning) => {
+      const onChunk = (text, reasoning, reasoningMs, reasoningDone) => {
           if (!cursorEl) {
               cursorEl = document.createElement('span');
               cursorEl.className = 'scp-stream-cursor';
               const bar = document.getElementById('scp-thinking-bar');
               if (bar) bar.style.display = 'flex';
           }
-          liveRender.schedule(() => renderSwipeChunk(text, reasoning));
+          liveRender.schedule(() => renderSwipeChunk(text, reasoning, reasoningMs, reasoningDone));
       };
 
-      const renderSwipeChunk = (text, reasoning) => {
+      const renderSwipeChunk = (text, reasoning, reasoningMs, reasoningDone) => {
           if (streamContentEl) {
               let procReasoning = reasoning || '';
               let procText = stripMemoryBlock(text);
@@ -12934,9 +15517,23 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               const resC = extractToolCallPlaceholders(procText, tcIndex);
               procText = resC.text;
 
-              const { content: disp } = getDisplayContent(procText, settings);
-              streamContentEl.innerHTML = renderMarkdown(disp);
-              if (procText && cursorEl) streamContentEl.appendChild(cursorEl);
+              const dispObj = getDisplayContent(procText, settings, { streaming: true });
+              const mergedReasoning = dispObj.reasoning
+                  ? (procReasoning ? `${procReasoning}\n\n${dispObj.reasoning}` : dispObj.reasoning)
+                  : procReasoning;
+
+              if (mergedReasoning && rBlock && rContentEl) {
+                  rBlock.style.display = '';
+                  rContentEl.innerHTML = renderMarkdown(mergedReasoning);
+                  postProcessHTMLBlocks(rContentEl);
+                  if (rSummaryEl) {
+                      const isDone = reasoningDone || (!!dispObj.content && !reasoning);
+                      rSummaryEl.textContent = formatReasoningLabel(reasoningMs, 1, !isDone);
+                  }
+              }
+
+              streamContentEl.innerHTML = renderMarkdown(dispObj.content);
+              if (dispObj.content && cursorEl) streamContentEl.appendChild(cursorEl);
               postProcessHTMLBlocks(streamContentEl);
 
               if (tcIndex > 0) {
@@ -12965,7 +15562,9 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           if (result !== null && getEnabledTools().length > 0) {
               const loop = await apiMod.runToolRounds({
                   session, settings, firstResult: result, excludeMsgId: msgId,
-                  msgEl: wrapEl, contentEl: streamContentEl, liveRender,
+                  msgEl: wrapEl, contentEl: streamContentEl,
+                  reasoningBlockEl: rBlock, reasoningSummaryEl: rSummaryEl, reasoningContentEl: rContentEl,
+                  liveRender,
               });
               result = loop.result;
           }
@@ -12973,20 +15572,30 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           if (result === null) {
               msgData.swipes.pop();
               msgData.swipeIndex = msgData.swipes.length - 1;
-              msgData.content = msgData.swipes[msgData.swipeIndex]?.content || '';
-              msgData.reasoning = msgData.swipes[msgData.swipeIndex]?.reasoning || null;
+              const prev = msgData.swipes[msgData.swipeIndex];
+              msgData.content = prev?.content || '';
+              msgData.reasoning = prev?.reasoning || null;
+              msgData.reasoningMs = prev?.reasoningMs ?? null;
+              msgData.reasoningRounds = prev?.reasoningRounds || undefined;
               saveSessionsToMetadata();
               _renderMsgBodyContent(wrapEl, msgData);
               updateSwipeBar(wrapEl, session, msgId);
               return;
           }
 
-          const { text: rawText, reasoning: fullReasoning } = result;
+          const { text: rawText, reasoning: fullReasoning, reasoningMs: fullReasoningMs, reasoningRounds } = result;
           const fullText = rawText;
 
-          msgData.swipes[msgData.swipeIndex] = { content: fullText, reasoning: fullReasoning || null };
+          msgData.swipes[msgData.swipeIndex] = {
+              content: fullText,
+              reasoning: fullReasoning || null,
+              reasoningMs: fullReasoningMs ?? null,
+              reasoningRounds: reasoningRounds || undefined,
+          };
           msgData.content = fullText;
           msgData.reasoning = fullReasoning || null;
+          msgData.reasoningMs = fullReasoningMs ?? null;
+          msgData.reasoningRounds = reasoningRounds || undefined;
           msgData.toolCalls = state.activeToolCalls.length ? apiMod._compactToolCallsForStorage(state.activeToolCalls) : undefined;
           state.activeToolCalls = [];
           saveSessionsToMetadata();
@@ -13005,8 +15614,11 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           cleanupCursor();
           msgData.swipes.pop();
           msgData.swipeIndex = msgData.swipes.length - 1;
-          msgData.content = msgData.swipes[msgData.swipeIndex]?.content || '';
-          msgData.reasoning = msgData.swipes[msgData.swipeIndex]?.reasoning || null;
+          const prev = msgData.swipes[msgData.swipeIndex];
+          msgData.content = prev?.content || '';
+          msgData.reasoning = prev?.reasoning || null;
+          msgData.reasoningMs = prev?.reasoningMs ?? null;
+          msgData.reasoningRounds = prev?.reasoningRounds || undefined;
           saveSessionsToMetadata();
           _renderMsgBodyContent(wrapEl, msgData);
           updateSwipeBar(wrapEl, session, msgId);
@@ -13023,7 +15635,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       const c = document.getElementById('scp-messages');
       if (!c) return;
       c.querySelectorAll('.scp-swipe-bar').forEach(bar => { bar.style.display = 'none'; });
-      if (state.generating) return;
+      if (state.generating || !session || !Array.isArray(session.messages)) return;
       const lastId = getLastAssistantMsgId(session);
       if (!lastId) return;
       const lastEl = c.querySelector(`.scp-msg[data-id="${lastId}"]`);
@@ -13197,6 +15809,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           const charChanges = parseCharChangesFromText(textToRender);
           const charCreation = parseCharCreationFromText(textToRender);
           const chatChanges = parseChatChangesFromText(textToRender);
+          const personaChanges = parsePersonaChangesFromText(textToRender);
           const presetChanges = msg.role === 'assistant' ? parsePresetChangesFromText(textToRender) : null;
           let stripped = textToRender;
           
@@ -13219,6 +15832,11 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               stripped = stripChatChangesBlock(stripped); 
               renderChatProposalCard(chatChanges, wrapEl); 
           } else document.querySelector(`.scp-chat-proposal-card[data-for="${msg.id}"]`)?.remove();
+
+          if (personaChanges?.length) {
+              stripped = stripPersonaChangesBlock(stripped);
+              renderPersonaProposalCard(personaChanges, wrapEl);
+          } else document.querySelectorAll(`.scp-persona-proposal-card[data-for="${msg.id}"]`).forEach(c => c.remove());
 
           if (presetChanges?.length) {
               stripped = stripPresetChangesBlock(stripped);
@@ -13361,7 +15979,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       const c = document.getElementById('scp-messages');
       if (!c) return;
       c.innerHTML = '';
-      if (!session.messages.length) {
+      if (!session || !Array.isArray(session.messages) || !session.messages.length) {
           c.innerHTML = `
             <div class="scp-empty-state">
                 <div class="scp-empty-icon">
@@ -13419,6 +16037,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       document.querySelectorAll(`.scp-char-proposal-card[data-for="${msgId}"]`).forEach(c => c.remove());
       document.querySelector(`.scp-char-creation-card[data-for="${msgId}"]`)?.remove();
       document.querySelector(`.scp-chat-proposal-card[data-for="${msgId}"]`)?.remove();
+      document.querySelectorAll(`.scp-persona-proposal-card[data-for="${msgId}"]`).forEach(c => c.remove());
       el.remove();
       _refreshContinueBtns();
       _refreshSwipeBars(getCurrentSession());
@@ -13434,6 +16053,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               document.querySelectorAll(`.scp-char-proposal-card[data-for="${el.dataset.id}"]`).forEach(c => c.remove());
               document.querySelector(`.scp-char-creation-card[data-for="${el.dataset.id}"]`)?.remove();
               document.querySelector(`.scp-chat-proposal-card[data-for="${el.dataset.id}"]`)?.remove();
+              document.querySelectorAll(`.scp-persona-proposal-card[data-for="${el.dataset.id}"]`).forEach(c => c.remove());
               el.remove();
           }
       }
@@ -13441,6 +16061,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       c.querySelectorAll('.scp-char-proposal-card').forEach(card => { if (!card.previousElementSibling) card.remove(); });
       c.querySelectorAll('.scp-char-creation-card').forEach(card => { if (!card.previousElementSibling) card.remove(); });
       c.querySelectorAll('.scp-chat-proposal-card').forEach(card => { if (!card.previousElementSibling) card.remove(); });
+      c.querySelectorAll('.scp-persona-proposal-card').forEach(card => { if (!card.previousElementSibling) card.remove(); });
       _refreshContinueBtns();
       _refreshSwipeBars(getCurrentSession());
   }
@@ -13454,6 +16075,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               document.querySelectorAll(`.scp-char-proposal-card[data-for="${el.dataset.id}"]`).forEach(card => card.remove());
               document.querySelector(`.scp-char-creation-card[data-for="${el.dataset.id}"]`)?.remove();
               document.querySelector(`.scp-chat-proposal-card[data-for="${el.dataset.id}"]`)?.remove();
+              document.querySelectorAll(`.scp-persona-proposal-card[data-for="${el.dataset.id}"]`).forEach(card => card.remove());
               el.remove();
           }
           if (el.dataset.id === msgId) found = true;
@@ -13467,11 +16089,12 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
   let _pendingTokenCalc = false;
 
   function updateMsgCount(session) {
+      const msgs = Array.isArray(session?.messages) ? session.messages : [];
       const el = document.getElementById('scp-msg-count');
-      if (el && session) el.textContent = `${session.messages.length} msgs`;
+      if (el) el.textContent = `${msgs.length} msgs`;
 
       const tel = document.getElementById('scp-token-count');
-      if (!tel || !session) return;
+      if (!tel) return;
 
       clearTimeout(_tokenCalcTid);
       _tokenCalcTid = setTimeout(() => {
@@ -13485,7 +16108,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                   
                   if (apiMod && apiMod.assembleMessages && apiMod.estimateTokens) {
                       try {
-                          const tempSess = { ...session, messages: [...session.messages] };
+                          const tempSess = session ? { ...session, messages: [...msgs] } : { id: 'empty', messages: [] };
                           if (currentInput.trim() || state.pendingAttachments?.length) {
                               tempSess.messages.push({ 
                                   id: 'tmp', 
@@ -13515,7 +16138,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                   const chat = ctx.chat || [];
                   let chatSlice = [];
                   try {
-                      const sess = getCurrentSession();
+                      const sess = getActiveSession(false);
                       const picked = sess?.pickedChatIndices;
                       if (picked && picked.length > 0) {
                           chatSlice = picked.filter(i => i >= 0 && i < chat.length).map(i => chat[i]);
@@ -13532,7 +16155,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                   }
 
                   const limit = Math.max(1, parseInt(settings.localHistoryLimit) || 50);
-                  for (const m of session.messages.slice(-limit)) {
+                  for (const m of msgs.slice(-limit)) {
                       totalChars += (m.content || '').length;
                   }
 
@@ -13559,7 +16182,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       }
 
       const s = getSettings();
-      const sess = getCurrentSession();
+      const sess = getActiveSession(false);
       let settingsChanged = false;
 
       const globalDepth = parseInt(s.contextDepth) || 0;
@@ -13762,7 +16385,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
   // ─── Chat Picker ───────────────────────────────────────────────
 
   function getPickedChatIndices() {
-      try { return getCurrentSession().pickedChatIndices || []; } catch(_) { return []; }
+      try { return getActiveSession(false)?.pickedChatIndices || []; } catch(_) { return []; }
   }
 
   function setPickedChatIndices(indices) {
@@ -13999,7 +16622,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       if (regenBtn) regenBtn.disabled = on;
       if (!on) {
           _refreshContinueBtns();
-          _refreshSwipeBars(getCurrentSession());
+          _refreshSwipeBars(getActiveSession(false));
       }
   }
 
@@ -14046,11 +16669,20 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
   async function onChatChanged() {
       // CHAT_CHANGED also fires for the same chat (e.g. after chat edits); only a real
-      // switch should cancel a Copilot generation.
-      if (state.generating && !isBucketForCurrentChat()) {
+      // switch should cancel a Copilot generation or clear per-chat transient state.
+      const switchedChat = !isBucketForCurrentChat();
+      if (state.generating && switchedChat) {
           state.abortController?.abort();
           state.generating = false;
           setGeneratingState(false);
+      }
+      if (switchedChat) {
+          if (state.pendingAttachments?.length) {
+              state.pendingAttachments = [];
+              _renderAttachmentPreviews();
+          }
+          clearLastActiveEntries();
+          Promise.resolve().then(function () { return featureCharacterManagerUi; }).then(m => m.resetCharManagerOnChatChange?.()).catch(() => {});
       }
       state.lastChatLen = -1;
       
@@ -14122,7 +16754,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               
               const slider = document.getElementById('scp-depth-slider');
               if (slider) { slider.value = val; }
-              updateMsgCount(getCurrentSession());
+              updateMsgCount(getActiveSession(false));
           };
           input.addEventListener('blur', commit);
           input.addEventListener('keydown', e => { 
@@ -14189,6 +16821,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
     createHTMLBlockEl: createHTMLBlockEl,
     createMsgEl: createMsgEl,
     extractToolCallPlaceholders: extractToolCallPlaceholders,
+    formatReasoningLabel: formatReasoningLabel,
     getDisplayContent: getDisplayContent,
     getLastAssistantMsgId: getLastAssistantMsgId,
     getPickedChatIndices: getPickedChatIndices,
@@ -14702,7 +17335,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       }
 
       mediaEl.className = `scp-bg-media bg-${fit}`;
-      if (mediaEl.src !== bg.dataUrl) mediaEl.src = bg.dataUrl;
+      const srcUrl = bg.fileUrl || bg.dataUrl || '';
+      if (srcUrl && mediaEl.src !== srcUrl) mediaEl.src = srcUrl;
       
       windowEl.style.setProperty('--scp-bg-dim', dim);
       windowEl.classList.add('scp-has-bg');
@@ -14962,7 +17596,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
   function _setupBgUpload(btnId, inputId, onUploadSuccess) {
       const btn = document.getElementById(btnId);
-      if (!btn) return;
+      if (!btn || btn.dataset.scpBound) return;
+      btn.dataset.scpBound = '1';
       btn.addEventListener('click', () => {
           const inp = document.createElement('input');
           inp.type = 'file';
@@ -15077,14 +17712,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
   function _getPersonaEntity() {
       const ctx = SillyTavern.getContext();
-      let avatar = window.user_avatar || ctx.user_avatar || ctx.userAvatar || ctx.personaId || ctx.activePersonaId || ctx.active_persona_id;
-      if (!avatar && typeof document !== 'undefined') {
-          const selected = document.querySelector('#user_avatar_block .avatar-container.selected, #persona_container .avatar-container.selected, .persona_selected');
-          if (selected) avatar = selected.getAttribute('data-avatar-id') || selected.dataset?.avatarId;
-      }
-      if (typeof avatar === 'object' && avatar !== null) {
-          avatar = avatar.avatarId || avatar.avatar_id || avatar.user_avatar || avatar.userAvatar || avatar.id;
-      }
+      const avatar = getActivePersonaId();
       return { id: '__persona__', name: ctx.name1 || 'User', avatar: avatar || '', isPersona: true };
   }
 
@@ -15294,8 +17922,14 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       const charRef = entity.isPersona ? null : entity.char;
       const dirty = {};
 
+      const initialGreetings = !entity.isPersona && Array.isArray(charRef?.data?.alternate_greetings)
+          ? [...charRef.data.alternate_greetings]
+          : [];
+      let draftGreetings = [...initialGreetings];
+      let greetingsDirty = false;
+
       const updateBtns = () => {
-          const has = Object.keys(dirty).length > 0;
+          const has = Object.keys(dirty).length > 0 || greetingsDirty;
           saveBtn.disabled = !has;
           revertBtn.disabled = !has;
           saveBtn.style.opacity = has ? '1' : '0.4';
@@ -15312,27 +17946,138 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           section.appendChild(h);
           group.fields.forEach(f => {
               section.appendChild(_buildFieldRow(f, () => getCharFieldValue(charRef, f.key), (val, initialVal) => {
-                  if (val === initialVal) {
-                      delete dirty[f.key];
-                  } else {
-                      dirty[f.key] = val;
-                  }
+                  if (val === initialVal) delete dirty[f.key];
+                  else dirty[f.key] = val;
                   updateBtns();
               }));
           });
           pane.appendChild(section);
       });
 
+      // Dedicated Alternate Greetings list editor for character cards
+      if (!entity.isPersona) {
+          const agSection = document.createElement('div');
+          agSection.className = 'scp-char-section';
+          const agHeader = document.createElement('div');
+          agHeader.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;';
+          const agTitle = document.createElement('div');
+          agTitle.className = 'scp-char-section-title';
+          agTitle.style.marginBottom = '0';
+          const addBtn = document.createElement('button');
+          addBtn.type = 'button';
+          addBtn.className = 'scp-action-btn';
+          addBtn.innerHTML = `${I.plus}<span>Add Greeting</span>`;
+          agHeader.append(agTitle, addBtn);
+          agSection.appendChild(agHeader);
+
+          const agList = document.createElement('div');
+          agList.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
+          agSection.appendChild(agList);
+
+          const markGreetingsDirty = () => {
+              greetingsDirty = JSON.stringify(draftGreetings) !== JSON.stringify(initialGreetings);
+              updateBtns();
+          };
+
+          const renderGreetings = () => {
+              agTitle.textContent = `Alternate Greetings (${draftGreetings.length})`;
+              agList.innerHTML = '';
+              if (!draftGreetings.length) {
+                  const empty = document.createElement('div');
+                  empty.style.cssText = 'font-size:11px;color:var(--scp-text-muted);font-style:italic;';
+                  empty.textContent = 'No alternate greetings yet.';
+                  agList.appendChild(empty);
+                  return;
+              }
+              draftGreetings.forEach((text, idx) => {
+                  const cardRow = document.createElement('div');
+                  cardRow.className = 'scp-char-field-row';
+                  const top = document.createElement('div');
+                  top.className = 'scp-char-field-label-row';
+                  const lbl = document.createElement('span');
+                  lbl.className = 'scp-char-field-label';
+                  lbl.textContent = `Greeting #${idx + 1}`;
+                  const ctrls = document.createElement('div');
+                  ctrls.style.cssText = 'display:flex;gap:4px;';
+
+                  const mkMini = (txt, title, disabled, onClick) => {
+                      const b = document.createElement('button');
+                      b.type = 'button';
+                      b.className = 'scp-prop-mini-btn';
+                      b.textContent = txt;
+                      b.title = title;
+                      b.disabled = disabled;
+                      b.addEventListener('click', onClick);
+                      return b;
+                  };
+                  ctrls.append(
+                      mkMini('↑', 'Move up', idx === 0, () => {
+                          [draftGreetings[idx - 1], draftGreetings[idx]] = [draftGreetings[idx], draftGreetings[idx - 1]];
+                          markGreetingsDirty(); renderGreetings();
+                      }),
+                      mkMini('↓', 'Move down', idx === draftGreetings.length - 1, () => {
+                          [draftGreetings[idx + 1], draftGreetings[idx]] = [draftGreetings[idx], draftGreetings[idx + 1]];
+                          markGreetingsDirty(); renderGreetings();
+                      }),
+                      mkMini('✕', 'Remove greeting', false, () => {
+                          draftGreetings.splice(idx, 1);
+                          markGreetingsDirty(); renderGreetings();
+                      }),
+                  );
+                  top.append(lbl, ctrls);
+
+                  const ta = document.createElement('textarea');
+                  ta.rows = 3;
+                  ta.className = 'scp-char-field-textarea';
+                  ta.value = text;
+                  ta.addEventListener('input', () => {
+                      draftGreetings[idx] = ta.value;
+                      markGreetingsDirty();
+                  });
+
+                  cardRow.append(top, ta);
+                  agList.appendChild(cardRow);
+              });
+          };
+
+          addBtn.addEventListener('click', () => {
+              draftGreetings.push('');
+              markGreetingsDirty();
+              renderGreetings();
+          });
+          renderGreetings();
+          pane.appendChild(agSection);
+      }
+
       // Expose save function at module level for close dialog
       _currentSaveFn = async () => {
-          if (!Object.keys(dirty).length) return true;
+          if (!Object.keys(dirty).length && !greetingsDirty) return true;
           const origLabel = saveBtn.innerHTML;
           saveBtn.disabled = true;
           saveBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i><span>Saving…</span>`;
           try {
-              for (const [key, val] of Object.entries(dirty)) {
-                  await saveCharacterField(charRef, key, val);
-                  delete dirty[key];
+              if (entity.isPersona) {
+                  if (dirty.user_persona !== undefined) {
+                      const res = await editPersona(entity.avatar || null, [{ op: 'set_description', description: dirty.user_persona }]);
+                      if (res.failed.length) throw new Error(res.failed[0].error || 'Failed to save persona');
+                      delete dirty.user_persona;
+                  }
+              } else {
+                  const ops = [];
+                  for (const [key, val] of Object.entries(dirty)) {
+                      if (key === 'name') ops.push({ field: 'name', action: 'rename_character', value: val });
+                      else if (key === 'tags') ops.push({ field: 'tags', action: 'set_tags', tags: String(val || '').split(',').map(s => s.trim()).filter(Boolean) });
+                      else ops.push({ field: key, action: 'overwrite', value: val });
+                  }
+                  if (greetingsDirty) {
+                      ops.push({ field: 'alternate_greetings', action: 'set_all_greetings', value: [...draftGreetings] });
+                  }
+                  const res = await applyCardOpsEngine(charRef, ops);
+                  if (res.failed.length) {
+                      throw new Error(res.failed.map(f => f.error).join('; '));
+                  }
+                  for (const key of Object.keys(dirty)) delete dirty[key];
+                  greetingsDirty = false;
               }
               _currentIsDirty = false;
               toastr.success('Saved.', EXT_DISPLAY);
@@ -15353,6 +18098,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
       revertBtn.addEventListener('click', () => {
           for (const key of Object.keys(dirty)) delete dirty[key];
+          draftGreetings = [...initialGreetings];
+          greetingsDirty = false;
           _currentIsDirty = false;
           _renderCharDetail(entity);
       });
@@ -15469,6 +18216,48 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
       bannerActions.appendChild(saveBtn);
       bannerActions.appendChild(revertBtn);
+
+      const backupResourceKey = entity.isPersona
+          ? (entity.avatar ? `persona:${entity.avatar}` : null)
+          : (entity.char?.avatar ? `card:${entity.char.avatar}` : null);
+      if (backupResourceKey) {
+          const backups = listBackups(backupResourceKey);
+          if (backups.length) {
+              const bkSel = document.createElement('select');
+              bkSel.className = 'scp-sp-select';
+              bkSel.style.cssText = 'font-size:11px;max-width:130px;padding:3px 6px;';
+              bkSel.title = entity.isPersona ? 'Restore a pre-edit backup of this persona' : 'Restore a pre-edit backup of this character card';
+              const ph = document.createElement('option');
+              ph.value = '';
+              ph.textContent = `↺ Backups (${backups.length})`;
+              bkSel.appendChild(ph);
+              for (const b of backups) {
+                  const o = document.createElement('option');
+                  o.value = b.id;
+                  const ts = new Date(b.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                  o.textContent = `${ts} — ${b.label.slice(0, 32)}`;
+                  bkSel.appendChild(o);
+              }
+              bkSel.addEventListener('change', async () => {
+                  const bId = bkSel.value;
+                  if (!bId) return;
+                  bkSel.disabled = true;
+                  const ok = entity.isPersona
+                      ? await undoPersonaEdit(entity.avatar, bId)
+                      : await undoCardEdit(entity.char, bId);
+                  bkSel.disabled = false;
+                  bkSel.value = '';
+                  if (ok) {
+                      toastr.success(entity.isPersona ? 'Persona restored from backup.' : 'Character restored from backup.', EXT_DISPLAY);
+                      _renderCharDetail(entity);
+                  } else {
+                      toastr.error('Failed to restore backup.', EXT_DISPLAY);
+                  }
+              });
+              bannerActions.appendChild(bkSel);
+          }
+      }
+
       banner.appendChild(bannerActions);
 
       const tabs = document.createElement('div');
@@ -15563,6 +18352,16 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       overlay.style.display = 'none';
   }
 
+  function resetCharManagerOnChatChange() {
+      if (_currentIsDirty) return;
+      _selectedEntityId = null;
+      _lastScrollTop = 0;
+      const overlay = document.getElementById('scp-char-overlay');
+      if (overlay && overlay.style.display !== 'none' && overlay.style.display !== '') {
+          _renderCharList();
+      }
+  }
+
   function setupCharacterManagerListeners() {
       const overlay = document.getElementById('scp-char-overlay');
       if (!overlay) return;
@@ -15570,6 +18369,388 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       overlay.addEventListener('mousedown', e => { _mouseDownTarget = e.target; });
       overlay.addEventListener('click', e => { if (e.target === overlay && _mouseDownTarget === overlay) closeCharacterManager(); });
       document.getElementById('scp-char-close')?.addEventListener('click', () => closeCharacterManager());
+  }
+
+  var featureCharacterManagerUi = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    closeCharacterManager: closeCharacterManager,
+    openCharacterManager: openCharacterManager,
+    resetCharManagerOnChatChange: resetCharManagerOnChatChange,
+    setupCharacterManagerListeners: setupCharacterManagerListeners
+  });
+
+  function _getSummaryceptionSummary() {
+      try {
+          const ctx = SillyTavern.getContext();
+          if (ctx.extensionSettings?.summaryception?.enabled === false) return null;
+          const store = ctx.chatMetadata?.summaryception;
+          if (!store || !Array.isArray(store.layers)) return null;
+          const snippets = [];
+          for (let i = store.layers.length - 1; i >= 1; i--) {
+              const layer = store.layers[i];
+              if (layer && layer.length) snippets.push(...layer.map(sn => sn.text).filter(Boolean));
+          }
+          if (store.layers[0] && store.layers[0].length) {
+              snippets.push(...store.layers[0].map(sn => sn.text).filter(Boolean));
+          }
+          if (!snippets.length) return null;
+          const summaryText = snippets.join(' ');
+          const template = ctx.extensionSettings?.summaryception?.injectionTemplate || '<summary>\n{{summary}}\n</summary>';
+          return template.replace('{{summary}}', summaryText).trim();
+      } catch(_) {}
+      return null;
+  }
+
+  // System prompt assembly, main-chat context slicing, message history assembly, and token estimation.
+
+
+  let _personaInstrHook = null;
+  function registerPersonaPromptBuilder(fn) {
+      _personaInstrHook = fn;
+  }
+
+  async function buildSystemContent(settings, preset = null) {
+      let sysPromptRaw = (typeof settings.systemPrompt === 'string' && settings.systemPrompt.trim()) ? settings.systemPrompt : DEFAULT_SYSTEM_PROMPT;
+      const parts = [_ensureWrapped(sysPromptRaw, 'system_prompt')];
+      const charInfo = getCharInfo();
+      const ctx = SillyTavern.getContext();
+
+      if (settings.includeSystemPrompt) {
+          const sp = ctx.systemPrompt || ctx.system_prompt || '';
+          if (sp) parts.push(`\n\n<st_system_prompt>\n${sp}\n</st_system_prompt>`);
+      }
+
+      if (settings.includeActivePreset) {
+          const presetBlock = buildActivePresetBlock();
+          if (presetBlock) parts.push(presetBlock);
+      }
+
+      if (preset) parts.push(buildPresetContextBlock(preset));
+
+      if (ctx.groupId && ctx.groups) {
+          const group = ctx.groups.find(g => g.id === ctx.groupId);
+          if (group && Array.isArray(group.members)) {
+              const memberNames = group.members.map(m => {
+                  const c = ctx.characters.find(char => char.avatar === m);
+                  return c ? c.name : m;
+              }).filter(Boolean);
+              if (memberNames.length > 0) {
+                  parts.push(`\n<chat_group_members>\nThis is a group chat. Members: ${memberNames.join(', ')}\n</chat_group_members>`);
+              }
+          }
+      }
+
+      const memoryBlock = buildMemoryContextBlock(settings);
+      if (memoryBlock) parts.push(memoryBlock);
+
+      const lbBlock = await buildLorebookContextBlock(settings);
+      if (lbBlock) parts.push(lbBlock);
+
+      {
+          const editXml = buildCharacterContextBlock(settings);
+          if (ctx.groupId) {
+              if (editXml) parts.push(`\n\n<character_information>\n${editXml}\n</character_information>`);
+          } else {
+              let inner = `Name: ${charInfo ? charInfo.name : (ctx.name2 || 'Character')}\n`;
+              if (editXml) inner += '\n' + editXml;
+              parts.push(`\n\n<character_information>\n${inner}\n</character_information>`);
+          }
+      }
+
+      {
+          const userName = ctx.name1 || 'User';
+          let inner = `Name: ${userName}`;
+
+          if (settings.includeUserPersonality) {
+              let hasEvolutia = false;
+              if (settings.useAspectEvolutia) {
+                  const aeUserFields = _getAspectEvolutiaPersonaFields();
+                  if (aeUserFields && aeUserFields.length) {
+                      const aeContent = aeUserFields.map(f => `<evolutia_user_field name="${escHtml(f.name)}">\n${f.content}\n</evolutia_user_field>`).join('\n\n');
+                      inner += `\n${aeContent}`;
+                      hasEvolutia = true;
+                  }
+              }
+              if (!hasEvolutia) {
+                  const personaContent = getUserPersona();
+                  if (personaContent) inner += `\n${personaContent}`;
+              }
+          }
+          parts.push(`\n\n<user_persona>\n${inner}\n</user_persona>`);
+      }
+
+      const aiInstructions = buildLBAIInstructions(settings).trim();
+      const charEditDirective = buildCharEditAIInstructions(settings).trim();
+      const cardGuide = buildCardGuideInstructions(settings).trim();
+      const chatEditDirective = buildChatEditAIInstructions(settings).trim();
+      const personaDirective = typeof _personaInstrHook === 'function' ? (_personaInstrHook(settings) || '').trim() : '';
+      const memoryAIInstr = buildMemoryAIInstructions(settings).trim();
+      const toolsBlock = buildToolCallsSystemBlock().trim();
+      const presetDirective = preset ? buildPresetEditAIInstructions(preset) : '';
+
+      const modules = [memoryAIInstr, aiInstructions, charEditDirective, cardGuide, personaDirective, chatEditDirective, presetDirective, toolsBlock].filter(Boolean);
+      if (modules.length > 0) {
+          const reminder = `\n\n[Reminder: changes are only applied through the structured blocks described above. Describing a change in plain text does not apply it.]`;
+          parts.push(`\n\n<modules>\n${modules.join('\n\n')}${reminder}\n</modules>`);
+      }
+
+      return parts.join('\n');
+  }
+
+  function _buildAiContextForHistoryMsg(msg) {
+      try {
+          const swipe = msg.swipes?.[msg.swipeIndex || 0];
+          const lines = swipe?.historyLines || msg.appliedLines || [];
+          const charName = swipe?._charName || msg._charName || null;
+
+          const entries = lines.map(line => {
+              const plain = line.replace(/\*\*/g, '').replace(/`/g, '');
+              const statusMatch = plain.match(/^[✓✕·]\s+(ACCEPTED|REJECTED|DISMISSED[^:]*)/);
+              const status = statusMatch ? statusMatch[1] : 'UNKNOWN';
+              const restMatch = plain.match(/(?:ACCEPTED|REJECTED|DISMISSED[^:]*): (.+)/);
+              const detail = restMatch ? restMatch[1].trim() : plain;
+              return { status, detail };
+          });
+
+          const ctg = msg.isPresetEditHistory
+              ? 'preset_changes'
+              : msg.isPersonaEditHistory
+                  ? 'persona_changes'
+                  : msg.isCharEditHistory
+                      ? 'character_card_changes'
+                      : (msg.isChatEditHistory ? 'chat_messages_edits' : 'lorebook_changes');
+          const obj = { type: 'system_notification', category: ctg, entries };
+          if (charName) obj.character = charName;
+
+          return `${JSON.stringify(obj)}\n\n[System Note: \`${ctg}\` block deleted to save tokens. DO NOT regenerate it. Proceed with user's next request.]`;
+      } catch (_) {
+          return msg.content || '';
+      }
+  }
+
+  function getMainChatSlice(depth, session = null) {
+      const ctx = SillyTavern.getContext();
+      if (!ctx.chat) return [];
+
+      const _incHidden = getEffectiveSettings().includeHiddenMessages;
+      const extractData = (m, i) => ({
+          role: m.is_user ? 'user' : 'assistant',
+          name: m.is_user ? (ctx.name1 || 'User') : (m.name || getCharInfo()?.name || 'Character'),
+          content: typeof m.mes === 'string' ? m.mes : '',
+          chatIndex: i,
+          is_hidden: (!_incHidden && (!!m.is_system || !!m.is_hidden || !!(m.extra && m.extra.is_hidden))) || !!(m.extra?.sc_ghosted)
+      });
+
+      try {
+          const sess = session || getActiveSession(false);
+          const picked = sess?.pickedChatIndices;
+          if (picked && picked.length > 0) {
+              return picked
+                  .filter(i => i >= 0 && i < ctx.chat.length)
+                  .map(i => extractData(ctx.chat[i], i));
+          }
+      } catch (_) {}
+
+      if (depth === 0) return [];
+      const start = Math.max(0, ctx.chat.length - depth);
+      return ctx.chat.slice(start).map((m, i) => extractData(m, start + i));
+  }
+
+  async function assembleMessages(session, settings, pendingUserText, pendingAtts = null) {
+      // A preset in the pending attachments (Raw Context preview) is shown as if already attached.
+      const pendingPreset = pendingAtts?.find(a => a.presetPayload)?.presetPayload;
+      const preset = pendingPreset ? { ...pendingPreset, version: 1 } : getSessionPreset(session);
+      const messages = [{ role: 'system', content: await buildSystemContent(settings, preset) }];
+      const depth = Math.max(0, parseInt(settings.contextDepth) || 0);
+      const hasPicked = !!(session?.pickedChatIndices && session.pickedChatIndices.length > 0);
+
+      if (depth > 0 || hasPicked) {
+          const slice = getMainChatSlice(depth, session);
+          if (slice.length) {
+              const chatTotal = SillyTavern.getContext().chat?.length ?? 0;
+              const processedSlice = await Promise.all(slice.map(async m => ({
+                  ...m, content: await applyRegexIfEnabled(m.content, m.role === 'user', chatTotal - m.chatIndex - 1),
+              })));
+              const ctx = SillyTavern.getContext();
+              const visibleSlice = processedSlice.filter(m => !m.is_hidden);
+
+              if (settings.includeAlternateSwipes && visibleSlice.length > 0) {
+                  let lastAstMsg = null;
+                  for (let i = visibleSlice.length - 1; i >= 0; i--) {
+                      if (visibleSlice[i].role === 'assistant') {
+                          lastAstMsg = visibleSlice[i];
+                          break;
+                      }
+                  }
+                  if (lastAstMsg) {
+                      const stChatMsg = ctx.chat[lastAstMsg.chatIndex];
+                      if (stChatMsg && Array.isArray(stChatMsg.swipes) && stChatMsg.swipes.length > 1) {
+                          let swipesXml = '<alternate_swipes>\n';
+                          const activeSwipeId = stChatMsg.swipe_id ?? 0;
+                          stChatMsg.swipes.forEach((sw, idx) => {
+                              if (idx === activeSwipeId) return;
+                              const text = typeof sw === 'string' ? sw : (sw.mes || '');
+                              if (text) swipesXml += `<swipe index="${idx}">\n${text}\n</swipe>\n`;
+                          });
+                          swipesXml += '</alternate_swipes>\n';
+                          lastAstMsg.content = swipesXml + lastAstMsg.content;
+                      }
+                  }
+              }
+
+              const block = visibleSlice.map(m => {
+                  return `<msg index="${m.chatIndex}" role="${m.role === 'user' ? 'user' : 'assistant'}">\n${m.content}\n</msg>`;
+              }).join('\n\n');
+
+              let summaryText = '';
+              if (settings.includeSummaryception !== false) {
+                  const scSummary = _getSummaryceptionSummary();
+                  if (scSummary) summaryText = `\n<summary_context>\n${scSummary}\n</summary_context>\n\n`;
+              }
+
+              const ctxAttr = hasPicked ? `picked_messages="${visibleSlice.length}"` : `last_messages="${visibleSlice.length}"`;
+              messages.push({
+                  role: 'user',
+                  content: `<roleplay_context ${ctxAttr}>\n${summaryText}${block}\n\n</roleplay_context>`,
+              });
+              messages.push({ role: 'assistant', content: 'Understood. I have reviewed the current roleplay context. How can I help?' });
+          }
+      }
+      const limit = Math.max(1, parseInt(settings.localHistoryLimit) || 50);
+      for (const m of (session?.messages || []).slice(-limit)) {
+          let content = m.content;
+
+          const currentSwipe = m.swipes?.[m.swipeIndex || 0];
+          const hasAttachedHistory = currentSwipe?.historyLines?.length > 0;
+
+          if (m.isLBHistory || m.isCharEditHistory || m.isChatEditHistory || m.isPersonaEditHistory) {
+              content = _buildAiContextForHistoryMsg(m);
+              messages.push({ role: 'user', content: _mergeContent(content, m.attachments) });
+          } else {
+              const finalContent = _mergeContent(content, m.attachments);
+              let apiRole = m.role;
+              if (apiRole === 'system') apiRole = 'user';
+
+              const outMsg = { role: apiRole, content: finalContent };
+              if (apiRole === 'assistant' && m.signature) outMsg.signature = m.signature;
+              messages.push(outMsg);
+
+              if (hasAttachedHistory) {
+                  let cat = 'system_action_results';
+                  const firstLine = currentSwipe.historyLines[0] || '';
+                  if (firstLine.includes('preset')) cat = 'preset_changes';
+                  else if (firstLine.includes('Persona')) cat = 'persona_changes';
+                  else if (firstLine.includes('Character') || firstLine.includes('Tags') || firstLine.includes('Description') || firstLine.includes('Personality')) cat = 'character_card_changes';
+                  else if (firstLine.includes('message')) cat = 'chat_messages_edits';
+                  else cat = 'lorebook_changes';
+
+                  const dummy = {
+                      appliedLines: currentSwipe.historyLines,
+                      isCharEditHistory: cat === 'character_card_changes',
+                      isChatEditHistory: cat === 'chat_messages_edits',
+                      isPresetEditHistory: cat === 'preset_changes',
+                      isPersonaEditHistory: cat === 'persona_changes',
+                  };
+                  const historyContext = _buildAiContextForHistoryMsg(dummy);
+
+                  messages.push({ role: 'user', content: historyContext });
+              }
+          }
+      }
+      if (pendingUserText !== null && pendingUserText !== undefined) {
+          const finalContent = _mergeContent(pendingUserText, pendingAtts);
+          if (finalContent || (Array.isArray(finalContent) && finalContent.length)) {
+              messages.push({ role: 'user', content: finalContent });
+          }
+      }
+
+      // Expand {{outlet::...}} in Copilot's own text, but never inside attached files or preset
+      // text, which must reach the model exactly as written.
+      const expand = t => expandOutletsAsync(t);
+      for (let m of messages) {
+          if (typeof m.content === 'string') {
+              m.content = await transformOutsideVerbatim(m.content, expand);
+          } else if (Array.isArray(m.content)) {
+              for (let part of m.content) {
+                  if (part.type === 'text') {
+                      part.text = await transformOutsideVerbatim(part.text, expand);
+                  }
+              }
+          }
+      }
+
+      return messages;
+  }
+
+  function formatPayloadAsText(messages) {
+      return messages.map(m => {
+          const label = m.role === 'system' ? '■ SYSTEM' : m.role === 'user' ? '▶ USER' : '◀ ASSISTANT';
+          let c = m.content;
+          if (Array.isArray(c)) {
+              c = c.map(part => {
+                  if (part.type === 'text') return part.text;
+                  if (part.type === 'image_url') return `[Image Base64 Attached]`;
+                  return `[Unknown Block]`;
+              }).join('\n');
+          }
+          return `${label}\n${'─'.repeat(50)}\n${c}`;
+      }).join('\n\n');
+  }
+
+  async function estimateTokens(text) {
+      if (!text) return 0;
+      let str = text;
+      if (Array.isArray(text)) {
+          str = text.map(t => t.type === 'text' ? t.text : '').join('\n');
+      }
+
+      if (state.tokenCountCache.has(str)) return state.tokenCountCache.get(str);
+      if (state.tokenCountPromises.has(str)) return state.tokenCountPromises.get(str);
+
+      const promise = (async () => {
+          const ctx = SillyTavern.getContext();
+
+          try {
+              if (typeof ctx.getTokenCountAsync === 'function') return await ctx.getTokenCountAsync(str);
+              if (typeof window.getTokenCountAsync === 'function') return await window.getTokenCountAsync(str);
+          } catch (_) {}
+
+          await new Promise(resolve => setTimeout(resolve, 0));
+
+          try {
+              if (typeof ctx.getTokenCount === 'function') return ctx.getTokenCount(str);
+              if (typeof window.getTokenCount === 'function') return window.getTokenCount(str);
+          } catch (_) {}
+
+          try {
+              const res = await fetch('/api/tokencount', {
+                  method: 'POST',
+                  headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ text: str })
+              });
+              if (res.ok) {
+                  const data = await res.json();
+                  if (typeof data.length === 'number') return data.length;
+                  if (typeof data.count === 'number') return data.count;
+                  if (typeof data === 'number') return data;
+              }
+          } catch (_) {}
+
+          return Math.ceil(str.length / 3.5);
+      })();
+
+      state.tokenCountPromises.set(str, promise);
+      try {
+          const count = await promise;
+          if (state.tokenCountCache.size > 500) {
+              const keysToDel = Array.from(state.tokenCountCache.keys()).slice(0, 100);
+              keysToDel.forEach(k => state.tokenCountCache.delete(k));
+          }
+          state.tokenCountCache.set(str, count);
+          return count;
+      } finally {
+          state.tokenCountPromises.delete(str);
+      }
   }
 
   // Reads why a provider stopped (finish reason, safety block, in-stream error) from the raw
@@ -15692,355 +18873,9 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       return null;
   }
 
-  function _getSummaryceptionSummary() {
-      try {
-          const ctx = SillyTavern.getContext();
-          if (ctx.extensionSettings?.summaryception?.enabled === false) return null;
-          const store = ctx.chatMetadata?.summaryception;
-          if (!store || !Array.isArray(store.layers)) return null;
-          const snippets = [];
-          for (let i = store.layers.length - 1; i >= 1; i--) {
-              const layer = store.layers[i];
-              if (layer && layer.length) snippets.push(...layer.map(sn => sn.text).filter(Boolean));
-          }
-          if (store.layers[0] && store.layers[0].length) {
-              snippets.push(...store.layers[0].map(sn => sn.text).filter(Boolean));
-          }
-          if (!snippets.length) return null;
-          const summaryText = snippets.join(' ');
-          const template = ctx.extensionSettings?.summaryception?.injectionTemplate || '<summary>\n{{summary}}\n</summary>';
-          return template.replace('{{summary}}', summaryText).trim();
-      } catch(_) {}
-      return null;
-  }
+  // Provider transport, live connection resolution, reasoning effort mapping,
+  // response/stream extraction, and accurate thinking-duration timing.
 
-  async function buildSystemContent(settings, preset = null) {
-      let sysPromptRaw = (typeof settings.systemPrompt === 'string' && settings.systemPrompt.trim()) ? settings.systemPrompt : DEFAULT_SYSTEM_PROMPT;
-      const parts = [_ensureWrapped(sysPromptRaw, 'system_prompt')];
-      const charInfo = getCharInfo();
-      const ctx = SillyTavern.getContext();
-
-      if (settings.includeSystemPrompt) {
-          const sp = ctx.systemPrompt || ctx.system_prompt || '';
-          if (sp) parts.push(`\n\n<st_system_prompt>\n${sp}\n</st_system_prompt>`);
-      }
-
-      if (settings.includeActivePreset) {
-          const presetBlock = buildActivePresetBlock();
-          if (presetBlock) parts.push(presetBlock);
-      }
-
-      if (preset) parts.push(buildPresetContextBlock(preset));
-
-      if (ctx.groupId && ctx.groups) {
-          const group = ctx.groups.find(g => g.id === ctx.groupId);
-          if (group && Array.isArray(group.members)) {
-              const memberNames = group.members.map(m => {
-                  const c = ctx.characters.find(char => char.avatar === m);
-                  return c ? c.name : m;
-              }).filter(Boolean);
-              if (memberNames.length > 0) {
-                  parts.push(`\n<chat_group_members>\nThis is a group chat. Members: ${memberNames.join(', ')}\n</chat_group_members>`);
-              }
-          }
-      }
-
-      const memoryBlock = buildMemoryContextBlock(settings);
-      if (memoryBlock) parts.push(memoryBlock);
-
-      const lbBlock = await buildLorebookContextBlock(settings);
-      if (lbBlock) parts.push(lbBlock);
-
-      {
-      const editXml = buildCharacterContextBlock(settings);
-      if (ctx.groupId) {
-          if (editXml) parts.push(`\n\n<character_information>\n${editXml}\n</character_information>`);
-      } else {
-          let inner = `Name: ${charInfo ? charInfo.name : (ctx.name2 || 'Character')}\n`;
-          if (editXml) inner += '\n' + editXml;
-          parts.push(`\n\n<character_information>\n${inner}\n</character_information>`);
-      }
-  }
-
-      {
-          const userName = ctx.name1 || 'User';
-          let inner = `Name: ${userName}`;
-          
-          if (settings.includeUserPersonality) {
-              let hasEvolutia = false;
-              if (settings.useAspectEvolutia) {
-                  const aeUserFields = _getAspectEvolutiaPersonaFields();
-                  if (aeUserFields && aeUserFields.length) {
-                      const aeContent = aeUserFields.map(f => `<evolutia_user_field name="${escHtml(f.name)}">\n${f.content}\n</evolutia_user_field>`).join('\n\n');
-                      inner += `\n${aeContent}`;
-                      hasEvolutia = true;
-                  }
-              }
-              if (!hasEvolutia) {
-                  const personaContent = getUserPersona();
-                  if (personaContent) inner += `\n${personaContent}`;
-              }
-          }
-          parts.push(`\n\n<user_persona>\n${inner}\n</user_persona>`);
-      }
-
-      const aiInstructions = buildLBAIInstructions(settings).trim();
-      const charEditDirective = buildCharEditAIInstructions(settings).trim();
-      const cardGuide = buildCardGuideInstructions(settings).trim();
-      const chatEditDirective = buildChatEditAIInstructions(settings).trim();
-      const memoryAIInstr = buildMemoryAIInstructions(settings).trim();
-      const toolsBlock = buildToolCallsSystemBlock().trim();
-      const presetDirective = preset ? buildPresetEditAIInstructions(preset) : '';
-
-      const modules = [memoryAIInstr, aiInstructions, charEditDirective, cardGuide, chatEditDirective, presetDirective, toolsBlock].filter(Boolean);
-      if (modules.length > 0) {
-          const reminder = `\n\n[Reminder: changes are only applied through the structured blocks described above. Describing a change in plain text does not apply it.]`;
-          parts.push(`\n\n<modules>\n${modules.join('\n\n')}${reminder}\n</modules>`);
-      }
-
-      return parts.join('\n');
-  }
-
-  function _buildAiContextForHistoryMsg(msg) {
-      try {
-          const swipe = msg.swipes?.[msg.swipeIndex || 0];
-          const lines = swipe?.historyLines || msg.appliedLines || [];
-          const charName = swipe?._charName || msg._charName || null;
-
-          const entries = lines.map(line => {
-              const plain = line.replace(/\*\*/g, '').replace(/`/g, '');
-              const statusMatch = plain.match(/^[✓✕·]\s+(ACCEPTED|REJECTED|DISMISSED[^:]*)/);
-              const status = statusMatch ? statusMatch[1] : 'UNKNOWN';
-              const restMatch = plain.match(/(?:ACCEPTED|REJECTED|DISMISSED[^:]*): (.+)/);
-              const detail = restMatch ? restMatch[1].trim() : plain;
-              return { status, detail };
-          });
-
-          const ctg = msg.isPresetEditHistory ? 'preset_changes' : msg.isCharEditHistory ? 'character_card_changes' : (msg.isChatEditHistory ? 'chat_messages_edits' : 'lorebook_changes');
-          const obj = { type: 'system_notification', category: ctg, entries };
-          if (charName) obj.character = charName;
-
-          return `${JSON.stringify(obj)}\n\n[System Note: \`${ctg}\` block deleted to save tokens. DO NOT regenerate it. Proceed with user's next request.]`;
-      } catch (_) {
-          return msg.content || '';
-      }
-  }
-
-  function getMainChatSlice(depth) {
-      const ctx = SillyTavern.getContext();
-      if (!ctx.chat) return [];
-      
-      const _incHidden = getEffectiveSettings().includeHiddenMessages;
-      const extractData = (m, i) => ({
-          role: m.is_user ? 'user' : 'assistant',
-          name: m.is_user ? (ctx.name1 || 'User') : (m.name || getCharInfo()?.name || 'Character'),
-          content: typeof m.mes === 'string' ? m.mes : '',
-          chatIndex: i,
-          is_hidden: (!_incHidden && (!!m.is_system || !!m.is_hidden || !!(m.extra && m.extra.is_hidden))) || !!(m.extra?.sc_ghosted)
-      });
-
-      try {
-          const sess = getCurrentSession();
-          const picked = sess.pickedChatIndices;
-          if (picked && picked.length > 0) {
-              return picked
-                  .filter(i => i >= 0 && i < ctx.chat.length)
-                  .map(i => extractData(ctx.chat[i], i));
-          }
-      } catch(_) {}
-      
-      if (depth === 0) return [];
-      const start = Math.max(0, ctx.chat.length - depth);
-      return ctx.chat.slice(start).map((m, i) => extractData(m, start + i));
-  }
-
-  async function assembleMessages(session, settings, pendingUserText, pendingAtts = null) {
-      // A preset in the pending attachments (Raw Context preview) is shown as if already attached.
-      const pendingPreset = pendingAtts?.find(a => a.presetPayload)?.presetPayload;
-      const preset = pendingPreset ? { ...pendingPreset, version: 1 } : getSessionPreset(session);
-      const messages = [{ role: 'system', content: await buildSystemContent(settings, preset) }];
-      const depth = Math.max(0, parseInt(settings.contextDepth) || 0);
-      const hasPicked = !!(session.pickedChatIndices && session.pickedChatIndices.length > 0);
-      
-      if (depth > 0 || hasPicked) {
-          const slice = getMainChatSlice(depth);
-          if (slice.length) {
-              const chatTotal = SillyTavern.getContext().chat?.length ?? 0;
-              const processedSlice = await Promise.all(slice.map(async m => ({
-                  ...m, content: await applyRegexIfEnabled(m.content, m.role === 'user', chatTotal - m.chatIndex - 1),
-              })));
-              const ctx = SillyTavern.getContext();
-              const visibleSlice = processedSlice.filter(m => !m.is_hidden);
-
-              if (settings.includeAlternateSwipes && visibleSlice.length > 0) {
-                  let lastAstMsg = null;
-                  for (let i = visibleSlice.length - 1; i >= 0; i--) {
-                      if (visibleSlice[i].role === 'assistant') {
-                          lastAstMsg = visibleSlice[i];
-                          break;
-                      }
-                  }
-                  if (lastAstMsg) {
-                      const stChatMsg = ctx.chat[lastAstMsg.chatIndex];
-                      if (stChatMsg && Array.isArray(stChatMsg.swipes) && stChatMsg.swipes.length > 1) {
-                          let swipesXml = '<alternate_swipes>\n';
-                          const activeSwipeId = stChatMsg.swipe_id ?? 0;
-                          stChatMsg.swipes.forEach((sw, idx) => {
-                              if (idx === activeSwipeId) return;
-                              const text = typeof sw === 'string' ? sw : (sw.mes || '');
-                              if (text) swipesXml += `<swipe index="${idx}">\n${text}\n</swipe>\n`;
-                          });
-                          swipesXml += '</alternate_swipes>\n';
-                          lastAstMsg.content = swipesXml + lastAstMsg.content;
-                      }
-                  }
-              }
-
-              const block = visibleSlice.map(m => {
-                  return `<msg index="${m.chatIndex}" role="${m.role === 'user' ? 'user' : 'assistant'}">\n${m.content}\n</msg>`;
-              }).join('\n\n');
-              
-              let summaryText = '';
-              if (settings.includeSummaryception !== false) {
-                  const scSummary = _getSummaryceptionSummary();
-                  if (scSummary) summaryText = `\n<summary_context>\n${scSummary}\n</summary_context>\n\n`;
-              }
-
-              const ctxAttr = hasPicked ? `picked_messages="${visibleSlice.length}"` : `last_messages="${visibleSlice.length}"`;
-              messages.push({
-                  role: 'user',
-                  content: `<roleplay_context ${ctxAttr}>\n${summaryText}${block}\n\n</roleplay_context>`,
-              });
-              messages.push({ role: 'assistant', content: 'Understood. I have reviewed the current roleplay context. How can I help?' });
-          }
-      }
-      const limit = Math.max(1, parseInt(settings.localHistoryLimit) || 50);
-      for (const m of session.messages.slice(-limit)) {
-          let content = m.content;
-          
-          const currentSwipe = m.swipes?.[m.swipeIndex || 0];
-          const hasAttachedHistory = currentSwipe?.historyLines?.length > 0;
-
-          if (m.isLBHistory || m.isCharEditHistory || m.isChatEditHistory) {
-              content = _buildAiContextForHistoryMsg(m);
-              messages.push({ role: 'user', content: _mergeContent(content, m.attachments) });
-          } else {
-              const finalContent = _mergeContent(content, m.attachments);
-              let apiRole = m.role;
-              if (apiRole === 'system') apiRole = 'user';
-              
-              messages.push({ role: apiRole, content: finalContent });
-
-              if (hasAttachedHistory) {
-                  let cat = 'system_action_results';
-                  const firstLine = currentSwipe.historyLines[0] || '';
-                  if (firstLine.includes('preset')) cat = 'preset_changes';
-                  else if (firstLine.includes('Character') || firstLine.includes('Tags') || firstLine.includes('Description') || firstLine.includes('Personality')) cat = 'character_card_changes';
-                  else if (firstLine.includes('message')) cat = 'chat_messages_edits';
-                  else cat = 'lorebook_changes';
-
-                  const dummy = { appliedLines: currentSwipe.historyLines, isCharEditHistory: cat === 'character_card_changes', isChatEditHistory: cat === 'chat_messages_edits', isPresetEditHistory: cat === 'preset_changes' };
-                  const historyContext = _buildAiContextForHistoryMsg(dummy);
-                  
-                  messages.push({ role: 'user', content: historyContext });
-              }
-          }
-      }
-      if (pendingUserText !== null && pendingUserText !== undefined) {
-          const finalContent = _mergeContent(pendingUserText, pendingAtts);
-          if (finalContent || (Array.isArray(finalContent) && finalContent.length)) {
-              messages.push({ role: 'user', content: finalContent });
-          }
-      }
-
-      // Expand {{outlet::...}} in Copilot's own text, but never inside attached files or preset
-      // text, which must reach the model exactly as written.
-      const expand = t => expandOutletsAsync(t);
-      for (let m of messages) {
-          if (typeof m.content === 'string') {
-              m.content = await transformOutsideVerbatim(m.content, expand);
-          } else if (Array.isArray(m.content)) {
-              for (let part of m.content) {
-                  if (part.type === 'text') {
-                      part.text = await transformOutsideVerbatim(part.text, expand);
-                  }
-              }
-          }
-      }
-
-      return messages;
-  }
-
-  function formatPayloadAsText(messages) {
-      return messages.map(m => {
-          const label = m.role === 'system' ? '■ SYSTEM' : m.role === 'user' ? '▶ USER' : '◀ ASSISTANT';
-          let c = m.content;
-          if (Array.isArray(c)) {
-              c = c.map(part => {
-                  if (part.type === 'text') return part.text;
-                  if (part.type === 'image_url') return `[Image Base64 Attached]`;
-                  return `[Unknown Block]`;
-              }).join('\n');
-          }
-          return `${label}\n${'─'.repeat(50)}\n${c}`;
-      }).join('\n\n');
-  }
-
-  async function estimateTokens(text) {
-      if (!text) return 0;
-      let str = text;
-      if (Array.isArray(text)) {
-          str = text.map(t => t.type === 'text' ? t.text : '').join('\n');
-      }
-      
-      if (state.tokenCountCache.has(str)) return state.tokenCountCache.get(str);
-      if (state.tokenCountPromises.has(str)) return state.tokenCountPromises.get(str);
-
-      const promise = (async () => {
-          const ctx = SillyTavern.getContext();
-          
-          try {
-              if (typeof ctx.getTokenCountAsync === 'function') return await ctx.getTokenCountAsync(str);
-              if (typeof window.getTokenCountAsync === 'function') return await window.getTokenCountAsync(str);
-          } catch (_) {}
-          
-          await new Promise(resolve => setTimeout(resolve, 0));
-
-          try {
-              if (typeof ctx.getTokenCount === 'function') return ctx.getTokenCount(str);
-              if (typeof window.getTokenCount === 'function') return window.getTokenCount(str);
-          } catch (_) {}
-          
-          try {
-              const res = await fetch('/api/tokencount', {
-                  method: 'POST',
-                  headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ text: str })
-              });
-              if (res.ok) {
-                  const data = await res.json();
-                  if (typeof data.length === 'number') return data.length;
-                  if (typeof data.count === 'number') return data.count;
-                  if (typeof data === 'number') return data;
-              }
-          } catch (_) {}
-          
-          return Math.ceil(str.length / 3.5);
-      })();
-
-      state.tokenCountPromises.set(str, promise);
-      try {
-          const count = await promise;
-          if (state.tokenCountCache.size > 500) {
-              const keysToDel = Array.from(state.tokenCountCache.keys()).slice(0, 100);
-              keysToDel.forEach(k => state.tokenCountCache.delete(k));
-          }
-          state.tokenCountCache.set(str, count);
-          return count;
-      } finally {
-          state.tokenCountPromises.delete(str);
-      }
-  }
 
   // Chat-completion sources whose model setting is not stored under `${source}_model`.
   const CC_MODEL_KEYS = { makersuite: 'google_model' };
@@ -16084,6 +18919,163 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       return fields;
   }
 
+  const VALID_REASONING_EFFORTS = new Set(['min', 'low', 'medium', 'high', 'max']);
+
+  // Translates Copilot's reasoningEffort / reasoningBudgetTokens settings into provider
+  // request fields. 'follow_st' leaves SillyTavern's own reasoning settings untouched.
+  function resolveReasoningParams(settings = {}, live = null) {
+      const effort = settings?.reasoningEffort || 'follow_st';
+      const budget = Math.max(0, parseInt(settings?.reasoningBudgetTokens) || 0);
+      if (effort === 'follow_st') {
+          return { mode: 'follow_st', effort: null, budget, fields: {} };
+      }
+      if (effort === 'off') {
+          return { mode: 'off', effort: 'off', budget: 0, fields: { include_reasoning: false } };
+      }
+      if (VALID_REASONING_EFFORTS.has(effort)) {
+          return {
+              mode: 'override',
+              effort,
+              budget,
+              fields: { reasoning_effort: effort, include_reasoning: true },
+          };
+      }
+      return { mode: 'follow_st', effort: null, budget, fields: {} };
+  }
+
+  // Extracts visible text (t), structured reasoning (r), and thought/thinking signatures (sig)
+  // across SillyTavern ChatCompletionService chunks, OpenAI/OpenRouter, Anthropic SSE, Gemini, and Mistral.
+  function deepExtract(obj) {
+      if (!obj || typeof obj !== 'object') return { t: '', r: null, sig: null, isSigDelta: false };
+      let r = null;
+      let t = '';
+      let sig = null;
+      let isSigDelta = false;
+
+      // Anthropic Messages API streaming deltas (direct/custom endpoint)
+      if (obj.type === 'content_block_delta' && obj.delta && typeof obj.delta === 'object') {
+          if (obj.delta.type === 'thinking_delta' && typeof obj.delta.thinking === 'string') {
+              r = obj.delta.thinking || null;
+          } else if (obj.delta.type === 'text_delta' && typeof obj.delta.text === 'string') {
+              t = obj.delta.text;
+          } else if (obj.delta.type === 'signature_delta' && typeof obj.delta.signature === 'string') {
+              sig = obj.delta.signature || null;
+              isSigDelta = true;
+          }
+          return { t, r, sig, isSigDelta };
+      }
+
+      if (typeof obj.state?.reasoning === 'string' && obj.state.reasoning !== '') r = obj.state.reasoning;
+      else if (typeof obj.reasoning === 'string' && obj.reasoning !== '') r = obj.reasoning;
+      else if (typeof obj.reasoning_content === 'string' && obj.reasoning_content !== '') r = obj.reasoning_content;
+      else if (typeof obj.thinking === 'string' && obj.thinking !== '') r = obj.thinking;
+      else if (typeof obj.original_response?.choices?.[0]?.message?.reasoning === 'string' && obj.original_response.choices[0].message.reasoning !== '') r = obj.original_response.choices[0].message.reasoning;
+      else if (typeof obj.original_response?.choices?.[0]?.message?.reasoning_content === 'string' && obj.original_response.choices[0].message.reasoning_content !== '') r = obj.original_response.choices[0].message.reasoning_content;
+      else if (typeof obj.choices?.[0]?.message?.reasoning === 'string' && obj.choices[0].message.reasoning !== '') r = obj.choices[0].message.reasoning;
+      else if (typeof obj.choices?.[0]?.message?.reasoning_content === 'string' && obj.choices[0].message.reasoning_content !== '') r = obj.choices[0].message.reasoning_content;
+      else if (typeof obj.choices?.[0]?.delta?.reasoning === 'string' && obj.choices[0].delta.reasoning !== '') r = obj.choices[0].delta.reasoning;
+      else if (typeof obj.choices?.[0]?.delta?.reasoning_content === 'string' && obj.choices[0].delta.reasoning_content !== '') r = obj.choices[0].delta.reasoning_content;
+
+      // Thought signature from ST stream state or top-level fields
+      if (typeof obj.state?.signature === 'string' && obj.state.signature) sig = obj.state.signature;
+      else if (typeof obj.signature === 'string' && obj.signature) sig = obj.signature;
+      else if (typeof obj.original_response?.signature === 'string' && obj.original_response.signature) sig = obj.original_response.signature;
+
+      // OpenRouter reasoning_details array (reasoning.text / reasoning.summary / signature)
+      const orDetailSources = [
+          obj.reasoning_details,
+          obj.original_response?.reasoning_details,
+          obj.choices?.[0]?.message?.reasoning_details,
+          obj.choices?.[0]?.delta?.reasoning_details,
+          obj.original_response?.choices?.[0]?.message?.reasoning_details,
+      ].filter(Array.isArray);
+      if (orDetailSources.length > 0) {
+          const orTexts = [];
+          for (const list of orDetailSources) {
+              for (const item of list) {
+                  if (!item || typeof item !== 'object') continue;
+                  if (!sig && typeof item.signature === 'string' && item.signature) sig = item.signature;
+                  if (item.type === 'reasoning.text' && typeof item.text === 'string' && item.text) orTexts.push(item.text);
+                  else if (item.type === 'reasoning.summary' && typeof item.summary === 'string' && item.summary) orTexts.push(item.summary);
+              }
+          }
+          if (!r && orTexts.length > 0) r = orTexts.join('\n\n');
+      }
+
+      // Gemini parts (thought text + thoughtSignature)
+      const getGeminiParts = (src) => {
+          if (Array.isArray(src?.responseContent?.parts)) return src.responseContent.parts;
+          if (Array.isArray(src?.candidates?.[0]?.content?.parts)) return src.candidates[0].content.parts;
+          return [];
+      };
+      const geminiParts = [...getGeminiParts(obj), ...getGeminiParts(obj.original_response)];
+      if (geminiParts.length > 0) {
+          if (!sig) {
+              for (const p of geminiParts) {
+                  const s = p?.thoughtSignature || p?.thought_signature;
+                  if (typeof s === 'string' && s) { sig = s; break; }
+              }
+          }
+          if (!r) {
+              const geminiThoughts = geminiParts.filter(p => p.thought || p.thought === null).map(p => p.text).filter(Boolean);
+              if (geminiThoughts.length > 0) r = geminiThoughts.join('\n\n');
+          }
+      }
+
+      // Claude content blocks (thinking + signature)
+      const getClaudeParts = (src) => Array.isArray(src?.content) ? src.content : [];
+      const claudeParts = [...getClaudeParts(obj), ...getClaudeParts(obj.original_response)];
+      if (claudeParts.length > 0) {
+          if (!sig) {
+              for (const p of claudeParts) {
+                  if (p?.type === 'thinking' && typeof p.signature === 'string' && p.signature) { sig = p.signature; break; }
+              }
+          }
+          if (!r) {
+              const claudeThoughts = claudeParts.filter(p => p.type === 'thinking').map(p => p.thinking).filter(Boolean);
+              if (claudeThoughts.length > 0) r = claudeThoughts.join('\n\n');
+          }
+      }
+
+      if (!r) {
+          const getMistralContent = (src) => Array.isArray(src?.choices?.[0]?.message?.content) ? src.choices[0].message.content : [];
+          const mistralParts = [...getMistralContent(obj), ...getMistralContent(obj.original_response)];
+          let mistralThoughts = [];
+          for (const part of mistralParts) {
+              if (Array.isArray(part.thinking)) mistralThoughts.push(...part.thinking.map(x => x.text).filter(Boolean));
+              else if (part.type === 'thinking' || part.thinking) mistralThoughts.push(typeof part.thinking === 'string' ? part.thinking : part.text);
+          }
+          if (mistralThoughts.length > 0) r = mistralThoughts.join('\n\n');
+      }
+
+      if (typeof obj.text === 'string' && obj.text !== '') t = obj.text;
+      else if (typeof obj.content === 'string' && obj.content !== '') t = obj.content;
+      else if (Array.isArray(obj.content)) {
+          const textParts = obj.content.filter(p => p.type === 'text' || (p.text && !p.thought && p.type !== 'thinking')).map(p => p.text).filter(Boolean);
+          if (textParts.length > 0) t = textParts.join('\n');
+      }
+      else if (Array.isArray(obj.responseContent?.parts)) {
+          const textParts = obj.responseContent.parts.filter(p => !p.thought && p.thought !== null).map(p => p.text).filter(Boolean);
+          if (textParts.length > 0) t = textParts.join('\n');
+      }
+      else if (typeof obj.message?.content === 'string' && obj.message.content !== '') t = obj.message.content;
+      else if (typeof obj.original_response?.choices?.[0]?.message?.content === 'string' && obj.original_response.choices[0].message.content !== '') t = obj.original_response.choices[0].message.content;
+      else if (typeof obj.choices?.[0]?.message?.content === 'string' && obj.choices[0].message.content !== '') t = obj.choices[0].message.content;
+      else if (typeof obj.choices?.[0]?.delta?.content === 'string' && obj.choices[0].delta.content !== '') t = obj.choices[0].delta.content;
+      else if (typeof obj.choices?.[0]?.text === 'string' && obj.choices[0].text !== '') t = obj.choices[0].text;
+      else if (typeof obj.results?.[0]?.text === 'string' && obj.results[0].text !== '') t = obj.results[0].text;
+      else if (Array.isArray(obj.original_response?.candidates?.[0]?.content?.parts)) {
+          const textParts = obj.original_response.candidates[0].content.parts.filter(p => !p.thought && p.thought !== null).map(p => p.text).filter(Boolean);
+          if (textParts.length > 0) t = textParts.join('\n');
+      }
+      else if (Array.isArray(obj.candidates?.[0]?.content?.parts)) {
+          const textParts = obj.candidates[0].content.parts.filter(p => !p.thought && p.thought !== null).map(p => p.text).filter(Boolean);
+          if (textParts.length > 0) t = textParts.join('\n');
+      }
+
+      return { t, r, sig, isSigDelta };
+  }
+
   async function callGenerate(session, settings, pendingText, onChunk) {
       const ctx = SillyTavern.getContext();
       const messages = await assembleMessages(session, settings, pendingText);
@@ -16106,84 +19098,15 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               ?? true);
       }
 
-      function deepExtract(obj) {
-          if (!obj || typeof obj !== 'object') return { t: '', r: null };
-          let r = null;
-          
-          if (typeof obj.state?.reasoning === 'string' && obj.state.reasoning !== '') r = obj.state.reasoning;
-          else if (typeof obj.reasoning === 'string' && obj.reasoning !== '') r = obj.reasoning;
-          else if (typeof obj.reasoning_content === 'string' && obj.reasoning_content !== '') r = obj.reasoning_content;
-          else if (typeof obj.thinking === 'string' && obj.thinking !== '') r = obj.thinking;
-
-          else if (typeof obj.original_response?.choices?.[0]?.message?.reasoning === 'string' && obj.original_response.choices[0].message.reasoning !== '') r = obj.original_response.choices[0].message.reasoning;
-          else if (typeof obj.original_response?.choices?.[0]?.message?.reasoning_content === 'string' && obj.original_response.choices[0].message.reasoning_content !== '') r = obj.original_response.choices[0].message.reasoning_content;
-          else if (typeof obj.choices?.[0]?.message?.reasoning === 'string' && obj.choices[0].message.reasoning !== '') r = obj.choices[0].message.reasoning;
-          else if (typeof obj.choices?.[0]?.message?.reasoning_content === 'string' && obj.choices[0].message.reasoning_content !== '') r = obj.choices[0].message.reasoning_content;
-          else if (typeof obj.choices?.[0]?.delta?.reasoning === 'string' && obj.choices[0].delta.reasoning !== '') r = obj.choices[0].delta.reasoning;
-          else if (typeof obj.choices?.[0]?.delta?.reasoning_content === 'string' && obj.choices[0].delta.reasoning_content !== '') r = obj.choices[0].delta.reasoning_content;
-
-          if (!r) {
-              const getGeminiThoughts = (src) => {
-                  if (Array.isArray(src?.responseContent?.parts)) return src.responseContent.parts;
-                  if (Array.isArray(src?.candidates?.[0]?.content?.parts)) return src.candidates[0].content.parts;
-                  return [];
-              };
-              const geminiParts = [...getGeminiThoughts(obj), ...getGeminiThoughts(obj.original_response)];
-              const geminiThoughts = geminiParts.filter(p => p.thought || p.thought === null).map(p => p.text).filter(Boolean);
-              if (geminiThoughts.length > 0) r = geminiThoughts.join('\n\n');
-          }
-          
-          if (!r) {
-              const getClaudeThoughts = (src) => Array.isArray(src?.content) ? src.content : [];
-              const claudeParts = [...getClaudeThoughts(obj), ...getClaudeThoughts(obj.original_response)];
-              const claudeThoughts = claudeParts.filter(p => p.type === 'thinking').map(p => p.thinking).filter(Boolean);
-              if (claudeThoughts.length > 0) r = claudeThoughts.join('\n\n');
-          }
-              
-          if (!r) {
-              const getMistralContent = (src) => Array.isArray(src?.choices?.[0]?.message?.content) ? src.choices[0].message.content : [];
-              const mistralParts = [...getMistralContent(obj), ...getMistralContent(obj.original_response)];
-              let mistralThoughts = [];
-              for (const part of mistralParts) {
-                  if (Array.isArray(part.thinking)) mistralThoughts.push(...part.thinking.map(t => t.text).filter(Boolean));
-                  else if (part.type === 'thinking' || part.thinking) mistralThoughts.push(typeof part.thinking === 'string' ? part.thinking : part.text);
-              }
-              if (mistralThoughts.length > 0) r = mistralThoughts.join('\n\n');
-          }
-
-          let t = '';
-          if (typeof obj.text === 'string' && obj.text !== '') t = obj.text;
-          else if (typeof obj.content === 'string' && obj.content !== '') t = obj.content;
-          else if (Array.isArray(obj.content)) {
-              const textParts = obj.content.filter(p => p.type === 'text' || (p.text && !p.thought && p.type !== 'thinking')).map(p => p.text).filter(Boolean);
-              if (textParts.length > 0) t = textParts.join('\n');
-          }
-          else if (Array.isArray(obj.responseContent?.parts)) {
-              const textParts = obj.responseContent.parts.filter(p => !p.thought && p.thought !== null).map(p => p.text).filter(Boolean);
-              if (textParts.length > 0) t = textParts.join('\n');
-          }
-          else if (typeof obj.message?.content === 'string' && obj.message.content !== '') t = obj.message.content;
-          else if (typeof obj.original_response?.choices?.[0]?.message?.content === 'string' && obj.original_response.choices[0].message.content !== '') t = obj.original_response.choices[0].message.content;
-          else if (typeof obj.choices?.[0]?.message?.content === 'string' && obj.choices[0].message.content !== '') t = obj.choices[0].message.content;
-          else if (typeof obj.choices?.[0]?.delta?.content === 'string' && obj.choices[0].delta.content !== '') t = obj.choices[0].delta.content;
-          else if (typeof obj.choices?.[0]?.text === 'string' && obj.choices[0].text !== '') t = obj.choices[0].text;
-          else if (typeof obj.results?.[0]?.text === 'string' && obj.results[0].text !== '') t = obj.results[0].text;
-          else if (Array.isArray(obj.original_response?.candidates?.[0]?.content?.parts)) {
-              const textParts = obj.original_response.candidates[0].content.parts.filter(p => !p.thought && p.thought !== null).map(p => p.text).filter(Boolean);
-              if (textParts.length > 0) t = textParts.join('\n');
-          }
-          else if (Array.isArray(obj.candidates?.[0]?.content?.parts)) {
-              const textParts = obj.candidates[0].content.parts.filter(p => !p.thought && p.thought !== null).map(p => p.text).filter(Boolean);
-              if (textParts.length > 0) t = textParts.join('\n');
-          }
-
-          return { t, r };
-      }
+      const live = _getLiveConnection(ctx);
+      const reasoningParams = resolveReasoningParams(settings, live);
 
       if (settings.connectionSource === 'custom') {
           let text = '';
           let reasoning = null;
+          let signature = null;
           let reasoningStartMs = null;
+          let finalReasoningMs = null;
           let reasoningDone = false;
 
           try {
@@ -16194,6 +19117,16 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                   max_tokens: maxTokens,
                   stream: useStream
               };
+              if (reasoningParams.mode === 'override') {
+                  payload.reasoning_effort = reasoningParams.effort;
+                  if (reasoningParams.budget > 0) {
+                      if (String(payload.model || '').toLowerCase().includes('claude')) {
+                          payload.thinking = { type: 'enabled', budget_tokens: reasoningParams.budget };
+                      } else {
+                          payload.reasoning = { effort: reasoningParams.effort, max_tokens: reasoningParams.budget };
+                      }
+                  }
+              }
               const headers = { 'Content-Type': 'application/json' };
               if (settings.customKey) headers['Authorization'] = `Bearer ${settings.customKey}`;
 
@@ -16218,10 +19151,10 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                       if (abort.signal.aborted) { state.abortController = null; return null; }
                       const { done, value } = await reader.read();
                       if (done) break;
-                      
+
                       buffer += decoder.decode(value, { stream: true });
                       const lines = buffer.split('\n');
-                      buffer = lines.pop(); 
+                      buffer = lines.pop();
 
                       for (const line of lines) {
                           const l = line.trim();
@@ -16235,23 +19168,32 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                                       if (reasoningStartMs === null) reasoningStartMs = performance.now();
                                       reasoning = (reasoning || '') + ext.r;
                                   }
-                                  if (text && !reasoningDone && reasoning) {
+                                  if (ext.sig) {
+                                      signature = ext.isSigDelta ? (signature || '') + ext.sig : ext.sig;
+                                  }
+                                  if (text.trim().length > 0 && !reasoningDone && reasoning) {
                                       reasoningDone = true;
-                                      data._finalReasoningMs = performance.now() - reasoningStartMs;
+                                      finalReasoningMs = performance.now() - reasoningStartMs;
                                   }
                                   if (typeof onChunk === 'function') {
-                                      const rMs = reasoningDone && data._finalReasoningMs ? data._finalReasoningMs : (reasoningStartMs !== null ? performance.now() - reasoningStartMs : null);
+                                      const rMs = reasoningDone && finalReasoningMs !== null
+                                          ? finalReasoningMs
+                                          : (reasoningStartMs !== null ? performance.now() - reasoningStartMs : null);
                                       onChunk(text, reasoning, rMs, reasoningDone);
                                   }
                               } catch (e) {}
                           }
                       }
                   }
+                  if (reasoningStartMs !== null && finalReasoningMs === null) {
+                      finalReasoningMs = performance.now() - reasoningStartMs;
+                  }
               } else {
                   const data = await res.json();
                   const ext = deepExtract(data);
                   text = ext.t || '';
                   reasoning = ext.r;
+                  signature = ext.sig || null;
               }
           } catch (e) {
               state.abortController = null;
@@ -16260,7 +19202,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           }
 
           state.abortController = null;
-          return { text: text.trim(), reasoning, isMaxTokens: false };
+          return { text: text.trim(), reasoning, reasoningMs: finalReasoningMs, signature, isMaxTokens: false };
       }
 
       const service = ctx.ConnectionManagerRequestService;
@@ -16294,7 +19236,6 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       // the model selected right now. The selected Connection Manager profile is only a
       // fallback for APIs the live services below can't drive, since it carries the model
       // saved in the profile, which goes stale as soon as the user switches models.
-      const live = _getLiveConnection(ctx);
       const liveCC = settings.connectionSource === 'profile' ? {} : _liveChatCompletionFields(live);
       const canUseLive = (live.mainApi === 'openai' && !!ctx.ChatCompletionService)
           || (live.mainApi === 'textgenerationwebui' && !!ctx.TextCompletionService);
@@ -16306,7 +19247,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           } else if (ctx.extensionSettings?.connectionManager?.selectedProfile) {
               profileId = ctx.extensionSettings.connectionManager.selectedProfile;
           }
-          
+
           if (profileId) {
               useConnectionManager = true;
           }
@@ -16318,7 +19259,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                   messages: messages,
                   max_tokens: maxTokens,
                   stream,
-                  ...liveCC
+                  ...liveCC,
+                  ...(reasoningParams.mode !== 'follow_st' ? reasoningParams.fields : {}),
               }, { presetName: live.settings?.preset_settings_openai }, false, abort.signal);
           }
           if (live.mainApi === 'textgenerationwebui' && ctx.TextCompletionService) {
@@ -16351,22 +19293,30 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           }
           return result;
       };
-      
+
       window.fetch = async function(...args) {
           let requestUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url ? args[0].url : '');
           if ((requestUrl.includes('/generate') || requestUrl.includes('/caption-image')) && args[1] && typeof args[1].body === 'string') {
               try {
                   let reqBody = JSON.parse(args[1].body);
                   let changed = false;
-                  
-                  if (reqBody.reasoning_effort === 'auto') { delete reqBody.reasoning_effort; changed = true; }
-                  else if (reqBody.reasoning_effort === 'min') { reqBody.reasoning_effort = 'low'; changed = true; }
-                  else if (reqBody.reasoning_effort === 'max') { reqBody.reasoning_effort = 'high'; changed = true; }
 
-                  if (reqBody.reasoning && typeof reqBody.reasoning === 'object') {
-                      if (reqBody.reasoning.effort === 'auto') { delete reqBody.reasoning.effort; changed = true; }
-                      else if (reqBody.reasoning.effort === 'min') { reqBody.reasoning.effort = 'low'; changed = true; }
-                      else if (reqBody.reasoning.effort === 'max') { reqBody.reasoning.effort = 'high'; changed = true; }
+                  // Apply Copilot's explicit Thinking Effort override if set; leave SillyTavern's
+                  // own reasoning_effort ('auto' / 'min' / 'max' / etc.) untouched when 'follow_st'.
+                  if (requestUrl.includes('/chat-completions/generate')) {
+                      if (reasoningParams.mode === 'off') {
+                          reqBody.include_reasoning = false;
+                          if (reqBody.reasoning_effort !== undefined) delete reqBody.reasoning_effort;
+                          if (reqBody.reasoning !== undefined) delete reqBody.reasoning;
+                          changed = true;
+                      } else if (reasoningParams.mode === 'override') {
+                          reqBody.reasoning_effort = reasoningParams.effort;
+                          reqBody.include_reasoning = true;
+                          if (reqBody.reasoning && typeof reqBody.reasoning === 'object') {
+                              reqBody.reasoning.effort = reasoningParams.effort;
+                          }
+                          changed = true;
+                      }
                   }
 
                   // Applying the saved preset can put the preset's own source/model back in.
@@ -16387,9 +19337,9 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                           reqBody.messages.forEach(m => { if (m.name !== undefined) { delete m.name; changed = true; } });
                       }
                   }
-                  
+
                   if (changed) args[1].body = JSON.stringify(reqBody);
-              } catch(_) {}
+              } catch (_) {}
           }
           const res = await origFetch.apply(this, args);
           if (requestUrl.includes('/generate')) {
@@ -16443,7 +19393,9 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
       let text = '';
       let reasoning = null;
+      let signature = null;
       let reasoningStartMs = null;
+      let finalReasoningMs = null;
       let reasoningDone = false;
 
       const isGen = typeof asyncGeneratorFn === 'function' ||
@@ -16460,14 +19412,15 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               const ext = deepExtract(value);
               text = ext.t.trim();
               reasoning = ext.r;
+              signature = ext.sig || null;
               lastValue = value;
           }
-          
+
           const finishReason = lastValue?.finish_reason || lastValue?.state?.finish_reason || lastValue?.stop_reason;
           const isMaxTokens = finishReason === 'length' || finishReason === 'max_tokens' || finishReason === 'stop_limit';
 
           state.abortController = null;
-          return withDiag({ text, reasoning, isMaxTokens });
+          return withDiag({ text, reasoning, reasoningMs: null, signature, isMaxTokens });
       }
 
       const gen = typeof asyncGeneratorFn === 'function' ? asyncGeneratorFn() : asyncGeneratorFn;
@@ -16483,21 +19436,25 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               lastValue = value;
 
               const ext = deepExtract(value);
-              text = ext.t;
+              // Never overwrite accumulated visible text with an empty trailing metadata chunk.
+              if (ext.t !== '') text = ext.t;
+              if (ext.sig) {
+                  signature = ext.isSigDelta ? (signature || '') + ext.sig : ext.sig;
+              }
               const newReasoning = ext.r;
 
               if (newReasoning) {
                   if (reasoningStartMs === null) reasoningStartMs = performance.now();
                   reasoning = newReasoning;
               }
-              if (text && !reasoningDone && reasoning) {
+              if (text.trim().length > 0 && !reasoningDone && reasoning) {
                   reasoningDone = true;
-                  lastValue._finalReasoningMs = performance.now() - reasoningStartMs;
+                  finalReasoningMs = performance.now() - reasoningStartMs;
               }
 
               if (typeof onChunk === 'function') {
-                  const reasoningMs = reasoningDone && lastValue?._finalReasoningMs 
-                      ? lastValue._finalReasoningMs 
+                  const reasoningMs = reasoningDone && finalReasoningMs !== null
+                      ? finalReasoningMs
                       : (reasoningStartMs !== null ? performance.now() - reasoningStartMs : null);
                   onChunk(text, reasoning, reasoningMs, reasoningDone);
               }
@@ -16508,12 +19465,19 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           throw e;
       }
 
+      if (reasoningStartMs !== null && finalReasoningMs === null) {
+          finalReasoningMs = performance.now() - reasoningStartMs;
+      }
+
       const finishReason = lastValue?.finish_reason || lastValue?.state?.finish_reason || lastValue?.stop_reason;
       const isMaxTokens = finishReason === 'length' || finishReason === 'max_tokens' || finishReason === 'stop_limit';
 
       state.abortController = null;
-      return withDiag({ text: text.trim(), reasoning, isMaxTokens });
+      return withDiag({ text: text.trim(), reasoning, reasoningMs: finalReasoningMs, signature, isMaxTokens });
   }
+
+  // Multi-step tool-call orchestration, normal generation, and continuation loops.
+
 
   // Tool results are only shown in the UI after the turn (they are not resent to the model), so
   // long ones are trimmed before being saved with the message.
@@ -16527,24 +19491,56 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       });
   }
 
+  // Calls to run for one round: from the reply text, or, if the text has none, from the thinking
+  // (e.g. a reasoning template that captured an unclosed <think> holding the call).
+  function _toolCallsForRound(text, reasoning) {
+      const fromText = parseToolCallsLenient(text || '');
+      if (fromText.length) return { calls: fromText, fromReasoning: false };
+      const fromReasoning = parseToolCallsLenient(reasoning || '');
+      if (fromReasoning.length) _dbgAdd('TOOL_CALL_FROM_REASONING', { names: fromReasoning.map(c => c.name) });
+      return { calls: fromReasoning, fromReasoning: fromReasoning.length > 0 };
+  }
+
   // Runs tool calls from a reply and feeds the results back, up to the configured number of
   // rounds. Shared by normal sends and regenerated swipes. Returns the combined result.
   async function runToolRounds({
       session, settings, firstResult, excludeMsgId, msgEl, contentEl,
-      reasoningBlockEl = null, reasoningContentEl = null, liveRender, warnIfEmpty = () => {}, onRoundStart = () => {},
+      reasoningBlockEl = null, reasoningSummaryEl = null, reasoningContentEl = null,
+      liveRender, warnIfEmpty = () => {}, onRoundStart = () => {},
   }) {
       const maxRounds = settings.toolsMaxRounds ?? 5;
-      let result = firstResult;
       let roundText = firstResult.text || '';
-      let roundReasoning = firstResult.reasoning;
+      let roundReasoning = firstResult.reasoning || null;
+      let roundSignature = firstResult.signature || null;
       let hitMaxTokens = !!firstResult.isMaxTokens;
       let rounds = 0;
       const extraHistory = [];
 
       let accumulatedText = roundText;
       let accumulatedReasoning = roundReasoning || null;
+      const reasoningRounds = [];
+      let totalReasoningMs = 0;
+      let hasAnyReasoningMs = false;
 
-      const _updateLiveUI = (tempText = '', tempReasoning = null) => {
+      if (roundReasoning) {
+          const ms1 = typeof firstResult.reasoningMs === 'number' ? firstResult.reasoningMs : null;
+          reasoningRounds.push({ round: 1, text: roundReasoning, ms: ms1 });
+          if (ms1 !== null) { totalReasoningMs += ms1; hasAnyReasoningMs = true; }
+      } else if (typeof firstResult.reasoningMs === 'number') {
+          totalReasoningMs += firstResult.reasoningMs;
+          hasAnyReasoningMs = true;
+      }
+
+      let result = {
+          ...firstResult,
+          text: accumulatedText,
+          reasoning: accumulatedReasoning,
+          reasoningMs: hasAnyReasoningMs ? totalReasoningMs : null,
+          reasoningRounds: reasoningRounds.length ? reasoningRounds : undefined,
+          signature: roundSignature,
+      };
+
+      const _updateLiveUI = (tempText = '', tempReasoning = null, tempReasoningMs = null, tempReasoningDone = false, activeStep = null) => {
           if (!msgEl || !contentEl) return;
           let combinedText = tempText ? accumulatedText + '\n\n' + tempText : accumulatedText;
           let combinedReasoning = accumulatedReasoning || '';
@@ -16564,12 +19560,23 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           const resC = extractToolCallPlaceholders(procText, tcIndex);
           procText = resC.text;
 
-          if (combinedReasoning && reasoningBlockEl && reasoningContentEl) {
+          const dispObj = getDisplayContent(procText, settings, { streaming: true });
+          const mergedReasoning = dispObj.reasoning
+              ? (procReasoning ? `${procReasoning}\n\n${dispObj.reasoning}` : dispObj.reasoning)
+              : procReasoning;
+
+          if (mergedReasoning && reasoningBlockEl && reasoningContentEl) {
               reasoningBlockEl.style.display = '';
-              reasoningContentEl.innerHTML = renderMarkdown(procReasoning);
+              reasoningContentEl.innerHTML = renderMarkdown(mergedReasoning);
               postProcessHTMLBlocks(reasoningContentEl);
+              if (reasoningSummaryEl) {
+                  const liveMs = (typeof tempReasoningMs === 'number' ? totalReasoningMs + tempReasoningMs : (hasAnyReasoningMs ? totalReasoningMs : null));
+                  const stepCount = activeStep || Math.max(1, reasoningRounds.length);
+                  const inProgress = !!tempReasoning && !tempReasoningDone;
+                  reasoningSummaryEl.textContent = formatReasoningLabel(liveMs, stepCount, inProgress);
+              }
           }
-          contentEl.innerHTML = renderMarkdown(procText);
+          contentEl.innerHTML = renderMarkdown(dispObj.content);
           postProcessHTMLBlocks(contentEl);
 
           if (state.activeToolCalls.length || tcIndex > 0) {
@@ -16618,7 +19625,10 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
           // If the calls were only in the thinking, show the model its own calls next to the results.
           const callEcho = fromReasoning ? '\n\n' + tcs.map(tc => '```tool_call\n' + JSON.stringify({ name: tc.name, input: tc.input }) + '\n```').join('\n') : '';
-          extraHistory.push({ role: 'assistant', content: stripMemoryBlock(roundText) + callEcho });
+          const assistantTurn = { role: 'assistant', content: stripMemoryBlock(roundText) + callEcho };
+          if (roundSignature) assistantTurn.signature = roundSignature;
+          extraHistory.push(assistantTurn);
+
           const toolResultsText = roundEntries.map(e => {
               const body = typeof e.result === 'string' ? e.result : JSON.stringify(e.result, null, 2);
               return `<tool_result name="${e.name}" status="${e.status}">\n${e.name === 'read_preset' ? protectVerbatim(body) : body}\n</tool_result>`;
@@ -16630,18 +19640,22 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               : 'CONTINUE your response using these results. Write exactly where you left off.';
           extraHistory.push({ role: 'user', content: `<tool_results>\n${toolResultsText}\n</tool_results>\n\n${nextStep}` });
 
+          const stepNum = round + 2;
           const thinkingText = document.getElementById('scp-thinking-text');
-          if (thinkingText) thinkingText.textContent = `Round ${round + 2}/${maxRounds + 1}…`;
+          if (thinkingText) thinkingText.textContent = `Round ${stepNum}/${maxRounds + 1}…`;
           const bar = document.getElementById('scp-thinking-bar');
           if (bar) bar.style.display = 'flex';
 
           for (const eh of extraHistory) {
-              session.messages.push({ id: `tc_hist_${Date.now()}`, role: eh.role, content: eh.content, timestamp: Date.now(), _tcTemp: true });
+              const tempMsg = { id: `tc_hist_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`, role: eh.role, content: eh.content, timestamp: Date.now(), _tcTemp: true };
+              if (eh.signature) tempMsg.signature = eh.signature;
+              session.messages.push(tempMsg);
           }
 
           onRoundStart();
-          const cursor2 = document.createElement('span');
-          cursor2.className = 'scp-stream-cursor';
+          const cursor2 = (contentEl && typeof document !== 'undefined' && typeof document.createElement === 'function')
+              ? Object.assign(document.createElement('span'), { className: 'scp-stream-cursor' })
+              : null;
 
           const tempSession = {
               ...session,
@@ -16650,16 +19664,16 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
           let nextResult;
           try {
-              nextResult = await callGenerate(tempSession, settings, null, (t, r) => {
+              nextResult = await callGenerate(tempSession, settings, null, (t, r, rMs, rDone) => {
                   liveRender.schedule(() => {
-                      _updateLiveUI(t, r);
-                      if (contentEl) contentEl.appendChild(cursor2);
+                      _updateLiveUI(t, r, rMs, rDone, stepNum);
+                      if (contentEl && cursor2) contentEl.appendChild(cursor2);
                   });
               });
           } finally {
               liveRender.flush();
               session.messages = session.messages.filter(m => !m._tcTemp);
-              cursor2.remove();
+              cursor2?.remove();
           }
 
           if (nextResult === null) break;
@@ -16668,13 +19682,26 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
           roundText = nextResult.text || '';
           roundReasoning = nextResult.reasoning || null;
+          roundSignature = nextResult.signature || null;
 
           accumulatedText += '\n\n' + roundText;
           if (roundReasoning) {
               accumulatedReasoning = accumulatedReasoning ? accumulatedReasoning + '\n\n' + roundReasoning : roundReasoning;
+              const stepMs = typeof nextResult.reasoningMs === 'number' ? nextResult.reasoningMs : null;
+              reasoningRounds.push({ round: stepNum, text: roundReasoning, ms: stepMs });
+              if (stepMs !== null) { totalReasoningMs += stepMs; hasAnyReasoningMs = true; }
+          } else if (typeof nextResult.reasoningMs === 'number') {
+              totalReasoningMs += nextResult.reasoningMs;
+              hasAnyReasoningMs = true;
           }
 
-          result = { text: accumulatedText, reasoning: accumulatedReasoning };
+          result = {
+              text: accumulatedText,
+              reasoning: accumulatedReasoning,
+              reasoningMs: hasAnyReasoningMs ? totalReasoningMs : null,
+              reasoningRounds: reasoningRounds.length ? reasoningRounds : undefined,
+              signature: roundSignature,
+          };
       }
 
       // Report a final reply that looks like it tried to call a tool we could not read.
@@ -16683,16 +19710,6 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       }
 
       return { result, hitMaxTokens, rounds };
-  }
-
-  // Calls to run for one round: from the reply text, or, if the text has none, from the thinking
-  // (e.g. a reasoning template that captured an unclosed <think> holding the call).
-  function _toolCallsForRound(text, reasoning) {
-      const fromText = parseToolCallsLenient(text || '');
-      if (fromText.length) return { calls: fromText, fromReasoning: false };
-      const fromReasoning = parseToolCallsLenient(reasoning || '');
-      if (fromReasoning.length) _dbgAdd('TOOL_CALL_FROM_REASONING', { names: fromReasoning.map(c => c.name) });
-      return { calls: fromReasoning, fromReasoning: fromReasoning.length > 0 };
   }
 
   async function runGenerate(session, userText, addUserMsg = true, processedAtts = null) {
@@ -16715,6 +19732,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
       const liveRender = createRenderThrottle();
       let lastReasoningMs = null;
+      let tagThinkStartMs = null;
+      let tagThinkFinalMs = null;
       const cleanupCursor = () => {
           liveRender.flush();
           if (cursorEl && cursorEl.parentNode) cursorEl.remove();
@@ -16723,17 +19742,17 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
       const onChunk = (text, reasoning, reasoningMs, reasoningDone) => {
           isStreaming = true;
-          if (reasoningMs) lastReasoningMs = reasoningMs;
+          if (typeof reasoningMs === 'number') lastReasoningMs = reasoningMs;
           streamAccumText = text;
           streamAccumReasoning = reasoning;
 
           if (!streamMsgId) {
-              const placeholder = { id: `msg_${Date.now()}`, role: 'assistant', content: '', reasoning: null, timestamp: Date.now() };
+              const placeholder = { id: `msg_${Date.now()}`, role: 'assistant', content: '', reasoning: null, reasoningMs: null, timestamp: Date.now() };
               session.messages.push(placeholder);
               streamMsgId = placeholder.id;
-              
+
               appendMsgEl(placeholder, true);
-              
+
               streamMsgEl = document.querySelector(`.scp-msg[data-id="${streamMsgId}"]`);
               if (streamMsgEl) {
                   const body = streamMsgEl.querySelector('.scp-msg-body');
@@ -16766,7 +19785,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           if (streamContentEl) {
               let procReasoning = reasoning || '';
               let procText = stripMemoryBlock(text);
-              
+
               let tcIndex = 0;
               if (procReasoning) {
                   const resR = extractToolCallPlaceholders(procReasoning, tcIndex);
@@ -16776,18 +19795,33 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               const resC = extractToolCallPlaceholders(procText, tcIndex);
               procText = resC.text;
 
-              if (reasoning && streamReasoningBlockEl) {
-                  streamReasoningBlockEl.style.display = '';
-                  streamReasoningContentEl.innerHTML = renderMarkdown(procReasoning);
-                  postProcessHTMLBlocks(streamReasoningContentEl);
-                  const secs = reasoningMs ? (reasoningMs / 1000).toFixed(1) : null;
-                  streamReasoningSummaryEl.textContent = reasoningDone
-                      ? `Thought for ${secs}s`
-                      : secs ? `Thinking for ${secs}s…` : 'Thinking…';
+              // Extract inline <think>/<thinking> tags (including unclosed streaming tags)
+              // so tag-based thinking streams into the reasoning box instead of the reply.
+              const dispObj = getDisplayContent(procText, settings, { streaming: true });
+              const mergedReasoning = dispObj.reasoning
+                  ? (procReasoning ? `${procReasoning}\n\n${dispObj.reasoning}` : dispObj.reasoning)
+                  : procReasoning;
+
+              if (dispObj.reasoning && !reasoning) {
+                  if (tagThinkStartMs === null) tagThinkStartMs = performance.now();
+                  if (dispObj.content.trim().length > 0 && tagThinkFinalMs === null) {
+                      tagThinkFinalMs = performance.now() - tagThinkStartMs;
+                  }
               }
 
-              streamContentEl.innerHTML = renderMarkdown(procText);
-              if (procText && cursorEl) streamContentEl.appendChild(cursorEl);
+              if (mergedReasoning && streamReasoningBlockEl) {
+                  streamReasoningBlockEl.style.display = '';
+                  streamReasoningContentEl.innerHTML = renderMarkdown(mergedReasoning);
+                  postProcessHTMLBlocks(streamReasoningContentEl);
+                  const effectiveMs = typeof reasoningMs === 'number'
+                      ? reasoningMs
+                      : (tagThinkFinalMs ?? (tagThinkStartMs !== null ? performance.now() - tagThinkStartMs : null));
+                  const isDone = reasoningDone || (!!dispObj.reasoning && !reasoning && tagThinkFinalMs !== null);
+                  streamReasoningSummaryEl.textContent = formatReasoningLabel(effectiveMs, 1, !isDone);
+              }
+
+              streamContentEl.innerHTML = renderMarkdown(dispObj.content);
+              if (dispObj.content && cursorEl) streamContentEl.appendChild(cursorEl);
               postProcessHTMLBlocks(streamContentEl);
 
               if (state.activeToolCalls.length || tcIndex > 0) {
@@ -16811,7 +19845,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                   const { presetPayload, file, ...rest } = a;
                   return rest;
               });
-              const msgObj = addMessage(session, 'user', userText, { 
+              const msgObj = addMessage(session, 'user', userText, {
                   attachments: atts
               });
               appendMsgEl(msgObj);
@@ -16827,6 +19861,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               profile: settings.connectionProfileId || null,
               maxTokens: settings.maxTokens,
               streaming: settings.forceStreaming,
+              reasoningEffort: settings.reasoningEffort || 'follow_st',
               ctxDepth: settings.contextDepth,
               tokensIn
           });
@@ -16835,6 +19870,11 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
           cleanupCursor();
           let hitMaxTokens = !!result?.isMaxTokens;
+
+          // Settle tag-based thinking timer if provider emitted inline <think> without structured reasoning.
+          if (result && result.reasoningMs == null && tagThinkStartMs !== null) {
+              result.reasoningMs = tagThinkFinalMs ?? (performance.now() - tagThinkStartMs);
+          }
 
           // An empty reply is usually a provider block or an error SillyTavern swallowed while
           // streaming; say which when the response tells us.
@@ -16849,7 +19889,9 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               const loop = await runToolRounds({
                   session, settings, firstResult: result, excludeMsgId: streamMsgId,
                   msgEl: streamMsgEl, contentEl: streamContentEl,
-                  reasoningBlockEl: streamReasoningBlockEl, reasoningContentEl: streamReasoningContentEl,
+                  reasoningBlockEl: streamReasoningBlockEl,
+                  reasoningSummaryEl: streamReasoningSummaryEl,
+                  reasoningContentEl: streamReasoningContentEl,
                   liveRender, warnIfEmpty,
                   onRoundStart: () => { isStreaming = false; streamAccumText = ''; },
               });
@@ -16860,7 +19902,12 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           if (result === null) {
               if (streamMsgId && isStreaming && streamAccumText) {
                   const msg = session.messages.find(m => m.id === streamMsgId);
-                  if (msg) { msg.content = streamAccumText; msg.reasoning = streamAccumReasoning || null; saveSessionsToMetadata(); }
+                  if (msg) {
+                      msg.content = streamAccumText;
+                      msg.reasoning = streamAccumReasoning || null;
+                      msg.reasoningMs = lastReasoningMs ?? null;
+                      saveSessionsToMetadata();
+                  }
                   if (streamContentEl) { streamContentEl.innerHTML = renderMarkdown(streamAccumText); postProcessHTMLBlocks(streamContentEl); }
               } else if (streamMsgId) {
                   const idx = session.messages.findIndex(m => m.id === streamMsgId);
@@ -16873,37 +19920,49 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               return;
           }
 
-          const { text: rawFullText, reasoning: fullReasoning } = result;
+          const { text: rawFullText, reasoning: fullReasoning, reasoningMs: finalReasoningMs, reasoningRounds } = result;
           processMemoryUpdates(rawFullText, streamMsgId);
           const fullText = stripMemoryBlock(rawFullText);
+          const storedReasoningMs = typeof finalReasoningMs === 'number' ? finalReasoningMs : (lastReasoningMs ?? null);
 
           if (streamMsgId) {
               const msg = session.messages.find(m => m.id === streamMsgId);
-              if (msg) { 
-                  msg.content = fullText; 
-                  msg.reasoning = fullReasoning || null; 
-                  msg.toolCalls = state.activeToolCalls.length ? _compactToolCallsForStorage(state.activeToolCalls) : undefined; 
+              if (msg) {
+                  msg.content = fullText;
+                  msg.reasoning = fullReasoning || null;
+                  msg.reasoningMs = storedReasoningMs;
+                  msg.reasoningRounds = reasoningRounds || undefined;
+                  msg.toolCalls = state.activeToolCalls.length ? _compactToolCallsForStorage(state.activeToolCalls) : undefined;
               }
               saveSessionsToMetadata();
 
               if (msg && streamMsgEl) {
                   _renderMsgBodyContent(streamMsgEl, msg);
-                  // The "thinking finished" signal never arrives when a reply has no text (e.g. it
-                  // was cut off while thinking), so settle the label here.
-                  const summaryEl = streamMsgEl.querySelector('.scp-reasoning-summary');
-                  if (summaryEl && fullReasoning && /…$/.test(summaryEl.textContent)) {
-                      summaryEl.textContent = lastReasoningMs ? `Thought for ${(lastReasoningMs / 1000).toFixed(1)}s` : 'Thoughts';
-                  }
               }
 
               if (msg) {
-                  msg.swipes = [{ content: fullText, reasoning: fullReasoning || null }];
+                  msg.swipes = [{
+                      content: fullText,
+                      reasoning: fullReasoning || null,
+                      reasoningMs: storedReasoningMs,
+                      reasoningRounds: reasoningRounds || undefined,
+                  }];
                   msg.swipeIndex = 0;
                   saveSessionsToMetadata();
               }
           } else {
-              const newMsg = addMessage(session, 'assistant', fullText, { reasoning: fullReasoning || null, toolCalls: state.activeToolCalls.length ? JSON.parse(JSON.stringify(state.activeToolCalls)) : undefined });
-              newMsg.swipes = [{ content: fullText, reasoning: fullReasoning || null }];
+              const newMsg = addMessage(session, 'assistant', fullText, {
+                  reasoning: fullReasoning || null,
+                  reasoningMs: storedReasoningMs,
+                  reasoningRounds: reasoningRounds || undefined,
+                  toolCalls: state.activeToolCalls.length ? _compactToolCallsForStorage(state.activeToolCalls) : undefined,
+              });
+              newMsg.swipes = [{
+                  content: fullText,
+                  reasoning: fullReasoning || null,
+                  reasoningMs: storedReasoningMs,
+                  reasoningRounds: reasoningRounds || undefined,
+              }];
               newMsg.swipeIndex = 0;
               saveSessionsToMetadata();
               appendMsgEl(newMsg);
@@ -16930,7 +19989,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           if (tokensOut > 0) recordStat(SM.tokOut, tokensOut);
 
           playCompletionSound();
-          _dbgAdd('GEN_DONE', { chars: fullText?.length || 0, hasReasoning: !!fullReasoning, tokensOut });
+          _dbgAdd('GEN_DONE', { chars: fullText?.length || 0, hasReasoning: !!fullReasoning, reasoningMs: storedReasoningMs, tokensOut });
 
       } catch (err) {
           cleanupCursor();
@@ -16939,7 +19998,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               setGeneratingState(false);
               return;
           }
-          
+
           const inputEl = document.getElementById('scp-input');
           if (inputEl && inputEl.value.trim() === '' && userText) {
               inputEl.value = userText;
@@ -16947,7 +20006,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
           _dbgAdd('GEN_ERROR', { msg: err?.message || String(err), stack: err?.stack });
           console.error(`[${EXT_DISPLAY}] Generation failed:`, err);
-          
+
           showGenerationError(err);
       } finally {
           state.generating = false;
@@ -16964,7 +20023,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
   async function runContinue(session, targetMsgId) {
       _dbgAdd('CONTINUE_TRIGGERED', { targetMsgId });
-      
+
       if (state.generating) return;
       const targetMsg = session.messages.find(m => m.id === targetMsgId);
       if (!targetMsg || targetMsg.role !== 'assistant') return;
@@ -17010,7 +20069,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           const resC = extractToolCallPlaceholders(combined, tcIndex);
           let procText = resC.text;
 
-          const { content: disp } = getDisplayContent(procText, settings);
+          const { content: disp } = getDisplayContent(procText, settings, { streaming: true });
           if (streamContentEl) {
               streamContentEl.innerHTML = renderMarkdown(disp);
               if (cursorEl) streamContentEl.appendChild(cursorEl);
@@ -17036,7 +20095,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       try {
           const fullMessages = await assembleMessages(session, settings, CONTINUE_PROMPT);
           const fullPromptText = fullMessages.map(m => m.content).join('\n');
-          
+
           const tokensIn = await estimateTokens(fullPromptText);
 
           _dbgAdd('CONTINUE_START', {
@@ -17055,7 +20114,12 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                   const combined = _joinContinuation(originalContent, streamAccumContinuation);
                   targetMsg.content = combined;
                   if (targetMsg.swipes && targetMsg.swipeIndex !== undefined) {
-                      targetMsg.swipes[targetMsg.swipeIndex] = { content: combined, reasoning: targetMsg.reasoning || null };
+                      targetMsg.swipes[targetMsg.swipeIndex] = {
+                          content: combined,
+                          reasoning: targetMsg.reasoning || null,
+                          reasoningMs: targetMsg.reasoningMs ?? null,
+                          reasoningRounds: targetMsg.reasoningRounds || undefined,
+                      };
                   }
                   saveSessionsToMetadata();
                   _applyFinalContinuation(combined);
@@ -17063,25 +20127,42 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               return;
           }
 
-          const { text: rawContinuation, isMaxTokens } = result;
+          const { text: rawContinuation, reasoning: contReasoning, reasoningMs: contReasoningMs, isMaxTokens } = result;
           processMemoryUpdates(rawContinuation, targetMsgId);
           const continuation = stripMemoryBlock(rawContinuation);
           const combined = _joinContinuation(originalContent, continuation);
-          
+
           if (isMaxTokens) {
               toastr.warning('Generation stopped: reached Max Response Tokens limit.', EXT_DISPLAY, { timeOut: 10000 });
           }
 
           targetMsg.content = combined;
+          if (contReasoning) {
+              const existingRounds = Array.isArray(targetMsg.reasoningRounds) && targetMsg.reasoningRounds.length > 0
+                  ? [...targetMsg.reasoningRounds]
+                  : (targetMsg.reasoning ? [{ round: 1, text: targetMsg.reasoning, ms: targetMsg.reasoningMs ?? null }] : []);
+              const nextStep = existingRounds.length + 1;
+              existingRounds.push({ round: nextStep, text: contReasoning, ms: typeof contReasoningMs === 'number' ? contReasoningMs : null });
+              targetMsg.reasoningRounds = existingRounds;
+              targetMsg.reasoning = targetMsg.reasoning ? `${targetMsg.reasoning}\n\n${contReasoning}` : contReasoning;
+              if (typeof contReasoningMs === 'number') {
+                  targetMsg.reasoningMs = (typeof targetMsg.reasoningMs === 'number' ? targetMsg.reasoningMs : 0) + contReasoningMs;
+              }
+          }
 
           if (targetMsg.swipes && targetMsg.swipeIndex !== undefined) {
-              targetMsg.swipes[targetMsg.swipeIndex] = { content: combined, reasoning: targetMsg.reasoning || null };
+              targetMsg.swipes[targetMsg.swipeIndex] = {
+                  content: combined,
+                  reasoning: targetMsg.reasoning || null,
+                  reasoningMs: targetMsg.reasoningMs ?? null,
+                  reasoningRounds: targetMsg.reasoningRounds || undefined,
+              };
           }
           saveSessionsToMetadata();
           _applyFinalContinuation(combined);
 
           if (tokensIn > 0) recordStat(SM.tokIn, tokensIn);
-          
+
           const tokensOut = await estimateTokens(continuation);
           if (tokensOut > 0) recordStat(SM.tokOut, tokensOut);
 
@@ -17106,6 +20187,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       }
   }
 
+  // Backward-compatible barrel re-exporting the split LLM modules.
+
   var api = /*#__PURE__*/Object.freeze({
     __proto__: null,
     _buildAiContextForHistoryMsg: _buildAiContextForHistoryMsg,
@@ -17116,9 +20199,12 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
     assembleMessages: assembleMessages,
     buildSystemContent: buildSystemContent,
     callGenerate: callGenerate,
+    deepExtract: deepExtract,
     estimateTokens: estimateTokens,
     formatPayloadAsText: formatPayloadAsText,
     getMainChatSlice: getMainChatSlice,
+    registerPersonaPromptBuilder: registerPersonaPromptBuilder,
+    resolveReasoningParams: resolveReasoningParams,
     runContinue: runContinue,
     runGenerate: runGenerate,
     runToolRounds: runToolRounds
@@ -18321,6 +21407,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
     showQPIconPicker: showQPIconPicker
   });
 
+  registerPersonaPromptBuilder(buildPersonaAIInstructions);
+
   exports.ST_WorldInfo = null;
   exports.ST_Utils = null;
   exports.extVersion = '?';
@@ -18792,7 +21880,19 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               getSettings().contextDepth = val; 
               saveSettings();
               syncOverlayUI('contextDepth', val);
-              updateMsgCount(getCurrentSession());
+              updateMsgCount(getActiveSession(false));
+          });
+      }
+      const effortQuick = document.getElementById('scp-reasoning-effort-quick');
+      if (effortQuick) {
+          effortQuick.value = getSettings().reasoningEffort || 'follow_st';
+          effortQuick.addEventListener('change', () => {
+              const val = effortQuick.value || 'follow_st';
+              getSettings().reasoningEffort = val;
+              saveSettings();
+              syncOverlayUI('reasoningEffort', val);
+              const stSel = document.getElementById('scp-reasoning-effort');
+              if (stSel) stSel.value = val;
           });
       }
       setupDepthClickEdit();
@@ -18803,6 +21903,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       
       try { exports.ST_WorldInfo = await import('/scripts/world-info.js'); } catch(e) { console.warn('ST-Copilot: Could not import world-info.js'); }
       try { exports.ST_Utils = await import('/scripts/utils.js'); } catch(e) { console.warn('ST-Copilot: Could not import utils.js'); }
+      try { const br = await Promise.resolve().then(function () { return stBridge; }); await br.initHostModules(); } catch(_) {}
       
       await loadManifestVersion();
       
@@ -18858,16 +21959,12 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           es.on(et.CHAT_CHANGED || 'chat_changed', async () => {
               await onChatChanged();
               refreshSessionDropdown();
-              renderSession(getCurrentSession());
-          });
-          es.on(et.CHARACTER_SELECTED || 'character_selected', async () => {
-              await onChatChanged();
-              refreshSessionDropdown();
-              renderSession(getCurrentSession());
+              renderSession(getActiveSession(false));
           });
           es.on(et.APP_READY || 'app_ready', () => {
               updateProfilesList();
               updateSPConnProfileList();
+              addWandButton();
           });
 
           const cmEvents = [
@@ -18943,15 +22040,6 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
   } else {
       setTimeout(init, 0);
   }
-
-  var index = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    get ST_Utils () { return exports.ST_Utils; },
-    get ST_WorldInfo () { return exports.ST_WorldInfo; },
-    get __extPath () { return exports.__extPath; },
-    get extVersion () { return exports.extVersion; },
-    refreshSessionDropdown: refreshSessionDropdown
-  });
 
   exports.refreshSessionDropdown = refreshSessionDropdown;
 

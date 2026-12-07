@@ -85,34 +85,44 @@ export function postProcessToolCalls(containerEl, toolCalls) {
     }
 }
 
+let _toolsUiBound = false;
+
 export function setupToolsSettingsUI() {
     const s = getSettings();
     const listEl = document.getElementById('scp-sp-tools-list');
     if (!listEl) return;
     
     const ta = document.getElementById('scp-sp-tools-prompt');
-    if (ta) {
-        ta.value = s.toolsSystemPrompt || ''; 
-        ta.addEventListener('input', () => { getSettings().toolsSystemPrompt = ta.value; saveSettings(); });
-    }
-    
-    document.getElementById('scp-sp-tools-reset')?.addEventListener('click', () => {
-        getSettings().toolsSystemPrompt = ''; saveSettings();
-        if (ta) ta.value = DEFAULT_TOOLS_PROMPT;
-    });
+    if (ta) ta.value = s.toolsSystemPrompt || '';
 
     const setC = (id, val) => { const el = document.getElementById(id); if (el) el.checked = !!val; };
     const setV = (id, val) => { const el = document.getElementById(id); if (el) el.value = val ?? ''; };
     setC('scp-sp-tools-enabled', s.toolsEnabled);
     setV('scp-sp-tools-max-rounds', s.toolsMaxRounds ?? 5);
 
-    document.getElementById('scp-sp-tools-enabled')?.addEventListener('change', e => {
-        getSettings().toolsEnabled = e.target.checked; saveSettings();
-        const stEl = document.getElementById('scp-tools-enabled'); if (stEl) stEl.checked = e.target.checked;
-    });
-    document.getElementById('scp-sp-tools-max-rounds')?.addEventListener('input', e => {
-        getSettings().toolsMaxRounds = parseInt(e.target.value) || 5; saveSettings();
-    });
+    if (!_toolsUiBound) {
+        _toolsUiBound = true;
+        ta?.addEventListener('input', () => { getSettings().toolsSystemPrompt = ta.value; saveSettings(); });
+        document.getElementById('scp-sp-tools-reset')?.addEventListener('click', () => {
+            getSettings().toolsSystemPrompt = ''; saveSettings();
+            const taNow = document.getElementById('scp-sp-tools-prompt');
+            if (taNow) taNow.value = DEFAULT_TOOLS_PROMPT;
+        });
+        document.getElementById('scp-sp-tools-enabled')?.addEventListener('change', e => {
+            getSettings().toolsEnabled = e.target.checked; saveSettings();
+            const stEl = document.getElementById('scp-tools-enabled'); if (stEl) stEl.checked = e.target.checked;
+        });
+        document.getElementById('scp-sp-tools-max-rounds')?.addEventListener('input', e => {
+            getSettings().toolsMaxRounds = parseInt(e.target.value) || 5; saveSettings();
+        });
+        document.getElementById('scp-open-tools-settings')?.addEventListener('click', () => {
+            openSettingsPanel();
+            setTimeout(() => {
+                const tab = document.querySelector('[data-sptab="tools"]');
+                if (tab) tab.click();
+            }, 80);
+        });
+    }
 
     const streamingOff = s.forceStreaming === 'off';
 
@@ -138,14 +148,6 @@ export function setupToolsSettingsUI() {
         }
         listEl.appendChild(row);
     }
-
-    document.getElementById('scp-open-tools-settings')?.addEventListener('click', () => {
-        openSettingsPanel();
-        setTimeout(() => {
-            const tab = document.querySelector('[data-sptab="tools"]');
-            if (tab) tab.click();
-        }, 80);
-    });
 }
 
 let askUserResolve = null;

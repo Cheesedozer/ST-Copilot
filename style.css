@@ -1314,6 +1314,39 @@ details.scp-reasoning-block[open] .scp-reasoning-summary::before { transform: ro
     overflow-y: auto;
     line-height: 1.6;
 }
+.scp-reasoning-step + .scp-reasoning-step {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--scp-accent-dim);
+}
+.scp-reasoning-step-hdr {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--scp-accent);
+    opacity: 0.8;
+    margin-bottom: 4px;
+}
+.scp-toolbar-select {
+    background: rgba(255,255,255,0.06);
+    color: var(--scp-text);
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 5px;
+    font-size: 11px;
+    padding: 2px 5px;
+    height: 24px;
+    cursor: pointer;
+    outline: none;
+    max-width: 90px;
+}
+.scp-toolbar-select:hover, .scp-toolbar-select:focus {
+    border-color: var(--scp-accent-dim);
+}
+.scp-toolbar-select.scp-overridden {
+    border-color: var(--scp-accent);
+    color: var(--scp-accent);
+}
 
 /* ── HTML Block ──────────────────────────────────────────────── */
 
@@ -5159,3 +5192,231 @@ details.scp-cl-entry[open] .scp-cl-entry-summary::before { transform: rotate(90d
     color: rgba(255, 255, 255, 0.4) !important;
     box-shadow: none;
 }
+
+/* ── Shared Grouped Proposal Card ────────────────────────────────────────── */
+
+.scp-prop-card {
+    margin: 10px 0 4px;
+    border: 1px solid var(--scp-accent-dim);
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.24);
+    overflow: hidden;
+    font-size: 12px;
+}
+.scp-prop-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    background: var(--scp-accent-bg);
+    border-bottom: 1px solid var(--scp-accent-dim);
+    flex-wrap: wrap;
+}
+.scp-prop-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1;
+    min-width: 140px;
+}
+.scp-prop-icon { color: var(--scp-accent); display: flex; align-items: center; }
+.scp-prop-title { font-weight: 600; color: var(--scp-text); font-size: 12px; }
+.scp-prop-summary {
+    font-size: 10px;
+    color: var(--scp-text-muted);
+    background: rgba(0, 0, 0, 0.28);
+    padding: 2px 6px;
+    border-radius: 10px;
+}
+.scp-prop-header-extra { display: flex; align-items: center; gap: 4px; }
+.scp-prop-icon-btn {
+    background: transparent;
+    border: none;
+    color: var(--scp-text-muted);
+    cursor: pointer;
+    padding: 2px 6px;
+    font-size: 12px;
+    border-radius: 4px;
+}
+.scp-prop-icon-btn:hover { background: rgba(255,255,255,0.08); color: var(--scp-text); }
+.scp-prop-warning {
+    padding: 6px 10px;
+    font-size: 11px;
+    background: rgba(255, 180, 50, 0.14);
+    border-bottom: 1px solid rgba(255, 180, 50, 0.35);
+    color: #ffd080;
+}
+.scp-prop-filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    background: rgba(0, 0, 0, 0.14);
+}
+.scp-prop-pills { display: flex; flex-wrap: wrap; gap: 4px; flex: 1; }
+.scp-prop-pill {
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: var(--scp-text-muted);
+    border-radius: 12px;
+    padding: 2px 8px;
+    font-size: 10px;
+    cursor: pointer;
+}
+.scp-prop-pill.active {
+    background: var(--scp-accent-bg);
+    border-color: var(--scp-accent-dim);
+    color: var(--scp-accent);
+    font-weight: 600;
+}
+.scp-prop-search {
+    background: rgba(0, 0, 0, 0.3);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 5px;
+    color: var(--scp-text);
+    padding: 3px 7px;
+    font-size: 11px;
+    width: 130px;
+    outline: none;
+}
+.scp-prop-list {
+    max-height: 360px;
+    overflow-y: auto;
+    padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+.scp-prop-empty { padding: 14px; text-align: center; color: var(--scp-text-muted); font-size: 11px; }
+.scp-prop-item {
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 6px;
+    padding: 6px 8px;
+    background: rgba(255, 255, 255, 0.025);
+}
+.scp-prop-item-error { border-color: rgba(255, 92, 92, 0.55); background: rgba(255, 92, 92, 0.06); }
+.scp-prop-item-top { display: flex; align-items: flex-start; gap: 6px; }
+.scp-prop-cb { margin-top: 2px; accent-color: var(--scp-accent); cursor: pointer; }
+.scp-prop-badge {
+    font-size: 9px;
+    font-weight: 700;
+    padding: 2px 5px;
+    border-radius: 4px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    flex-shrink: 0;
+    background: rgba(124, 109, 250, 0.2);
+    color: var(--scp-accent);
+}
+.scp-prop-badge-add, .scp-prop-badge-create, .scp-prop-badge-add_greeting, .scp-prop-badge-add_tags {
+    background: rgba(76, 175, 125, 0.22); color: #6ee0a0;
+}
+.scp-prop-badge-delete, .scp-prop-badge-remove_greeting, .scp-prop-badge-remove_tags {
+    background: rgba(255, 92, 92, 0.22); color: #ff8c8c;
+}
+.scp-prop-badge-rename, .scp-prop-badge-rename_character {
+    background: rgba(255, 180, 50, 0.22); color: #ffd080;
+}
+.scp-prop-item-info { flex: 1; min-width: 0; }
+.scp-prop-item-title { font-weight: 600; color: var(--scp-text); word-break: break-word; }
+.scp-prop-item-sub { font-size: 10px; color: var(--scp-text-muted); margin-top: 1px; word-break: break-word; }
+.scp-prop-item-btns { display: flex; gap: 4px; flex-shrink: 0; }
+.scp-prop-mini-btn {
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: var(--scp-text-muted);
+    border-radius: 4px;
+    padding: 2px 6px;
+    font-size: 10px;
+    cursor: pointer;
+}
+.scp-prop-mini-btn:hover, .scp-prop-mini-btn.active {
+    border-color: var(--scp-accent-dim);
+    color: var(--scp-accent);
+}
+.scp-prop-item-preview {
+    margin-top: 5px;
+    padding: 4px 6px;
+    background: rgba(0, 0, 0, 0.2);
+    border-radius: 4px;
+    font-size: 11px;
+    color: var(--scp-text-muted);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 78px;
+    overflow: hidden;
+}
+.scp-prop-item-err-msg {
+    margin-top: 4px;
+    font-size: 11px;
+    color: #ff8c8c;
+}
+.scp-prop-edit-drawer {
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px dashed rgba(255, 255, 255, 0.1);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+.scp-prop-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    background: rgba(0, 0, 0, 0.18);
+    border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+.scp-prop-sel-controls { display: flex; gap: 6px; }
+.scp-prop-link-btn {
+    background: none;
+    border: none;
+    color: var(--scp-text-muted);
+    font-size: 11px;
+    cursor: pointer;
+    padding: 2px 4px;
+    text-decoration: underline;
+}
+.scp-prop-link-btn:hover { color: var(--scp-text); }
+.scp-prop-actions { display: flex; gap: 6px; margin-left: auto; }
+.scp-prop-btn {
+    border-radius: 5px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    border: 1px solid transparent;
+}
+.scp-prop-btn-primary {
+    background: var(--scp-accent);
+    color: #fff;
+}
+.scp-prop-btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
+.scp-prop-btn-ghost {
+    background: transparent;
+    border-color: rgba(255, 255, 255, 0.14);
+    color: var(--scp-text-muted);
+}
+.scp-prop-btn-ghost:hover { color: var(--scp-text); border-color: rgba(255, 255, 255, 0.3); }
+.scp-prop-btn-undo {
+    background: rgba(255, 180, 50, 0.18);
+    border-color: rgba(255, 180, 50, 0.45);
+    color: #ffd080;
+    padding: 3px 9px;
+}
+.scp-prop-btn-undo:hover { background: rgba(255, 180, 50, 0.3); }
+.scp-prop-result {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    background: rgba(76, 175, 125, 0.12);
+    border-top: 1px solid rgba(76, 175, 125, 0.3);
+    font-size: 11px;
+    color: #8ee8b5;
+}
+.scp-prop-result-err { color: #ff8c8c; }

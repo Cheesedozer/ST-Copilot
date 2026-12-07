@@ -35,9 +35,13 @@ test('the shipped guide is a known default, so saved unedited copies keep updati
     assert.ok(KNOWN_DEFAULT_PROMPT_HASHES.includes(promptHash(DEFAULT_CARD_GUIDE_PROMPT)));
 });
 
-test('new installs get the guide on and the Card Review quick prompt', () => {
+test('new installs get the guide on_demand by default and the Card Review quick prompt', () => {
     const s = S.getSettings();
     assert.equal(s.cardGuideEnabled, true);
+    assert.equal(s.cardGuideMode, 'on_demand');
+    const pointer = buildCardGuideInstructions(s);
+    assert.match(pointer, /get_card_craft_guide/);
+    assert.ok(pointer.length < 300, 'on_demand pointer should be compact to save tokens');
     assert.equal(s.quickPrompts.filter(q => q.id === CARD_REVIEW_QUICK_PROMPT.id).length, 1);
     assert.equal(s.charEditFields.creator_notes, false);
 });
