@@ -5420,3 +5420,33 @@ details.scp-cl-entry[open] .scp-cl-entry-summary::before { transform: rotate(90d
     color: #8ee8b5;
 }
 .scp-prop-result-err { color: #ff8c8c; }
+
+/* ─── Cutoff / Thinking Continuation Banner ────────────────────────────────── */
+.scp-cutoff-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 8px;
+    padding: 7px 10px;
+    border-radius: 7px;
+    background: rgba(255, 180, 50, 0.11);
+    border: 1px solid rgba(255, 180, 50, 0.35);
+    font-size: 11px;
+    color: #ffd080;
+}
+.scp-cutoff-text {
+    flex: 1 1 180px;
+    line-height: 1.35;
+}
+.scp-cutoff-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+.scp-cutoff-btn {
+    padding: 4px 9px;
+    font-size: 11px;
+}

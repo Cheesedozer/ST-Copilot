@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 globalThis.document = globalThis.document || { getElementById: () => null, querySelectorAll: () => [], querySelector: () => null };
 
-const { deepExtract, resolveReasoningParams, callGenerate, runToolRounds } = await import('../src/api.js');
+const { deepExtract, resolveReasoningParams, callGenerate, runToolRounds, buildContinuationRequest, cacheFullToolCalls, runContinue, _joinContinuation } = await import('../src/api.js');
 const { getDisplayContent, formatReasoningLabel } = await import('../src/utils/util-reasoning.js');
 
 test('deepExtract handles Anthropic SSE content_block_delta (thinking_delta, text_delta, signature_delta)', () => {
@@ -199,4 +199,155 @@ test('runToolRounds excludes tool time, tracks multi-step reasoningRounds, and f
     const round2Msgs = sentMessages[0];
     const assistWithSig = round2Msgs.find(m => m.role === 'assistant' && m.signature === 'sig_r1');
     assert.ok(assistWithSig, 'Round 1 thought signature must be forwarded on the assistant message in round 2');
+});
+
+test('buildContinuationRequest handles thinking cutoff without empty assistant turn and preserves completed tool results + thinking', () => {
+    const targetNoTools = {
+        id: 'a1',
+        role: 'assistant',
+        content: '',
+        reasoning: 'I was analyzing the plot arc and decided on three options...',
+        cutoffReason: 'thinking',
+    };
+    const sess1 = {
+        id: 's1',
+        messages: [
+            { id: 'u1', role: 'user', content: 'Give me plot twists.' },
+            targetNoTools,
+        ],
+    };
+    const req1 = buildContinuationRequest(sess1, targetNoTools);
+    assert.equal(req1.wasThinkingCutoff, true);
+    assert.equal(req1.pendingPrompt, null);
+    assert.equal(req1.tempSession.messages.length, 1, 'Must merge onto prior user turn with zero empty assistant turns');
+    assert.ok(req1.tempSession.messages[0].content.includes('<interrupted_thinking>'));
+    assert.ok(req1.tempSession.messages[0].content.includes('decided on three options'));
+
+    // With completed tool calls (full results cached in memory)
+    const targetWithTools = {
+        id: 'a2',
+        role: 'assistant',
+        content: '```tool_call\n{"name":"search_chat","input":{"queries":["castle"]}}\n```',
+        reasoning: 'Round 1 thought\n\nRound 2 thought cut off before writing final answer...',
+        signature: 'sig_claude_1',
+        cutoffReason: 'thinking',
+        toolCalls: [{ id: 'tc1', name: 'search_chat', input: { queries: ['castle'] }, status: 'done', result: 'compact' }],
+    };
+    cacheFullToolCalls('a2', [{ id: 'tc1', name: 'search_chat', input: { queries: ['castle'] }, status: 'done', result: { found: 1, fullDetail: 'UNTRUNCATED_RESULT' } }]);
+
+    const sess2 = {
+        id: 's2',
+        messages: [
+            { id: 'u2', role: 'user', content: 'Find the castle scene.' },
+            targetWithTools,
+        ],
+    };
+    const req2 = buildContinuationRequest(sess2, targetWithTools);
+    assert.equal(req2.wasThinkingCutoff, true);
+    assert.equal(req2.pendingPrompt, null);
+    assert.equal(req2.tempSession.messages.length, 3);
+    assert.equal(req2.tempSession.messages[1].role, 'assistant');
+    assert.equal(req2.tempSession.messages[1].signature, 'sig_claude_1');
+    assert.equal(req2.tempSession.messages[2].role, 'user');
+    assert.ok(req2.tempSession.messages[2].content.includes('UNTRUNCATED_RESULT'), 'Full cached tool result must be re-injected');
+    assert.ok(req2.tempSession.messages[2].content.includes('<interrupted_thinking>'));
+});
+
+test('runContinue resumes after Claude thinking cutoff with tool calls, executes new tool calls, merges reasoning, and honors effortOverride', async () => {
+    let callIdx = 0;
+    const sentPayloads = [];
+
+    globalThis.__stContext = {
+        mainApi: 'openai',
+        chat: [{ is_user: false, name: 'Aria', mes: 'The secret door opened at midnight.' }],
+        characters: [{ name: 'Aria', avatar: 'aria.png', data: {} }],
+        characterId: 0,
+        name1: 'User',
+        name2: 'Aria',
+        chatCompletionSettings: { chat_completion_source: 'claude', claude_model: 'claude-opus-4-6' },
+        extensionSettings: {
+            st_copilot: {
+                connectionSource: 'default',
+                forceStreaming: 'on',
+                toolsEnabled: true,
+                toolsEnabled_get_chat_stats: true,
+                toolsMaxRounds: 3,
+                reasoningEffort: 'high',
+                maxTokens: 8200,
+                contextDepth: 0,
+            },
+        },
+        saveSettingsDebounced: () => {},
+        getRequestHeaders: () => ({}),
+        ChatCompletionService: {
+            processRequest: async (payload) => {
+                sentPayloads.push(JSON.parse(JSON.stringify(payload)));
+                callIdx++;
+                if (callIdx === 1) {
+                    return (async function* () {
+                        yield { text: '', state: { reasoning: 'Continuing from my saved notes, let me check chat stats too.' } };
+                        yield {
+                            text: '```tool_call\n{"name":"get_chat_stats","input":{}}\n```',
+                            state: {
+                                reasoning: 'Continuing from my saved notes, let me check chat stats too.',
+                                signature: 'sig_cont_1',
+                            },
+                        };
+                    })();
+                }
+                return (async function* () {
+                    yield { text: '', state: { reasoning: 'Got the stats, now writing the answer.' } };
+                    yield {
+                        text: 'Here is the complete answer using both the earlier search and chat stats.',
+                        state: {
+                            reasoning: 'Got the stats, now writing the answer.',
+                            signature: 'sig_cont_2',
+                        },
+                    };
+                })();
+            },
+        },
+    };
+
+    const targetMsg = {
+        id: 'ast_cutoff',
+        role: 'assistant',
+        content: '```tool_call\n{"name":"search_chat","input":{"queries":["midnight"]}}\n```',
+        reasoning: 'Initial thinking that got cut off after search_chat...',
+        reasoningMs: 1200,
+        reasoningRounds: [{ round: 1, text: 'Initial thinking that got cut off after search_chat...', ms: 1200 }],
+        signature: 'sig_orig',
+        cutoffReason: 'thinking',
+        toolCalls: [{ id: 'tc_prev', name: 'search_chat', input: { queries: ['midnight'] }, status: 'done', result: { found: 1 } }],
+        swipes: [{ content: '', reasoning: 'Initial thinking...', cutoffReason: 'thinking' }],
+        swipeIndex: 0,
+    };
+    cacheFullToolCalls('ast_cutoff', targetMsg.toolCalls);
+
+    const session = {
+        id: 'sess_cont',
+        messages: [
+            { id: 'u_cont', role: 'user', content: 'Check midnight events and stats.' },
+            targetMsg,
+        ],
+    };
+
+    await runContinue(session, 'ast_cutoff', { effortOverride: 'low' });
+
+    assert.equal(callIdx, 2, 'Continuation must run its own tool round and produce final answer');
+    assert.equal(sentPayloads[0].reasoning_effort, 'low', 'effortOverride must be applied to continuation request');
+    assert.equal(globalThis.__stContext.extensionSettings.st_copilot.reasoningEffort, 'high', 'Saved effort setting must NOT be mutated');
+    assert.ok(targetMsg.content.includes('Here is the complete answer'));
+    assert.equal(targetMsg.cutoffReason, null, 'cutoffReason must clear once finished');
+    assert.equal(targetMsg.toolCalls.length, 2, 'Previous + new tool calls must both be preserved');
+    assert.equal(targetMsg.toolCalls[0].name, 'search_chat');
+    assert.equal(targetMsg.toolCalls[1].name, 'get_chat_stats');
+    assert.equal(targetMsg.reasoningRounds.length, 3, 'All 3 reasoning rounds (1 original + 2 continuation) must be tracked');
+    assert.equal(targetMsg.signature, 'sig_cont_2');
+});
+
+test('_joinContinuation handles empty existing text and fenced tool_call endings cleanly', () => {
+    assert.equal(_joinContinuation('', 'Hello'), 'Hello');
+    assert.equal(_joinContinuation('```tool_call\n{"name":"a"}\n```', 'Done.'), '```tool_call\n{"name":"a"}\n```\n\nDone.');
+    assert.equal(_joinContinuation('First sentence.', 'Second.'), 'First sentence. Second.');
 });

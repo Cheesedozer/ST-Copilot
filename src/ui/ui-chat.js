@@ -408,6 +408,7 @@ export function _renderMsgBodyContent(msgEl, msg) {
     msgEl.querySelectorAll('.scp-char-creation-card').forEach(c => c.remove());
     msgEl.querySelectorAll('.scp-chat-proposal-card').forEach(c => c.remove());
     msgEl.querySelectorAll('.scp-persona-proposal-card').forEach(c => c.remove());
+    msgEl.querySelectorAll('.scp-cutoff-banner').forEach(c => c.remove());
     msgEl.querySelectorAll('.scp-msg-hist-wrap').forEach(c => c.remove());
 
     let rBlock = msgEl.querySelector('.scp-reasoning-block');
@@ -519,6 +520,48 @@ export function _renderMsgBodyContent(msgEl, msg) {
         const swipeBar = body.querySelector('.scp-swipe-bar');
         if (swipeBar) body.insertBefore(hw, swipeBar);
         else body.appendChild(hw);
+    }
+
+    const effectiveCutoff = msg.cutoffReason || currentSwipe?.cutoffReason || (msg.role === 'assistant' && !msg.content?.trim() && !!msg.reasoning?.trim() ? 'thinking' : null);
+    if (msg.role === 'assistant' && effectiveCutoff) {
+        const banner = document.createElement('div');
+        banner.className = 'scp-cutoff-banner';
+        const label = document.createElement('span');
+        label.className = 'scp-cutoff-text';
+        label.textContent = effectiveCutoff === 'thinking'
+            ? '⚠ Cut off while thinking (tool results & thoughts saved).'
+            : (effectiveCutoff === 'max_tokens'
+                ? '⚠ Response cut off at Max Tokens limit.'
+                : '⚠ Generation stopped partway through.');
+
+        const actionsWrap = document.createElement('div');
+        actionsWrap.className = 'scp-cutoff-actions';
+
+        const contBtn = document.createElement('button');
+        contBtn.type = 'button';
+        contBtn.className = 'scp-prop-btn scp-prop-btn-primary scp-cutoff-btn';
+        contBtn.textContent = 'Continue from here';
+        contBtn.addEventListener('click', () => {
+            if (apiMod) apiMod.runContinue(getCurrentSession(), msg.id);
+        });
+        actionsWrap.appendChild(contBtn);
+
+        if (effectiveCutoff === 'thinking') {
+            const lowBtn = document.createElement('button');
+            lowBtn.type = 'button';
+            lowBtn.className = 'scp-prop-btn scp-prop-btn-ghost scp-cutoff-btn';
+            lowBtn.title = 'Continue this message with Low thinking effort so the model spends its tokens writing the answer';
+            lowBtn.textContent = 'Continue (Low Effort)';
+            lowBtn.addEventListener('click', () => {
+                if (apiMod) apiMod.runContinue(getCurrentSession(), msg.id, { effortOverride: 'low' });
+            });
+            actionsWrap.appendChild(lowBtn);
+        }
+
+        banner.append(label, actionsWrap);
+        const swipeBar = body.querySelector('.scp-swipe-bar');
+        if (swipeBar) body.insertBefore(banner, swipeBar);
+        else body.appendChild(banner);
     }
 
     _updateMsgTokenCount(msgEl, msg.content, true);
@@ -759,6 +802,8 @@ export function navigateSwipe(session, msgId, dir) {
     msg.reasoning = sw.reasoning || null;
     msg.reasoningMs = sw.reasoningMs ?? null;
     msg.reasoningRounds = sw.reasoningRounds || undefined;
+    msg.signature = sw.signature || undefined;
+    msg.cutoffReason = sw.cutoffReason || null;
     saveSessionsToMetadata();
     updateMsgCount(session);
     return true;
@@ -920,6 +965,9 @@ export async function _runSwipeRegen(session, msgId, wrapEl) {
         let result = await apiMod.callGenerate(tempSession, settings, null, onChunk);
         cleanupCursor();
 
+        let hitMaxTokens = !!result?.isMaxTokens;
+        let cutoffInThinking = !String(result?.text || '').trim() && !!String(result?.reasoning || '').trim();
+
         // A regenerated reply may call tools too; run them like a normal send does.
         if (result !== null && getEnabledTools().length > 0) {
             const loop = await apiMod.runToolRounds({
@@ -929,6 +977,8 @@ export async function _runSwipeRegen(session, msgId, wrapEl) {
                 liveRender,
             });
             result = loop.result;
+            cutoffInThinking = loop.cutoffInThinking;
+            if (loop.rounds > 0) hitMaxTokens = loop.hitMaxTokens;
         }
 
         if (result === null) {
@@ -939,26 +989,40 @@ export async function _runSwipeRegen(session, msgId, wrapEl) {
             msgData.reasoning = prev?.reasoning || null;
             msgData.reasoningMs = prev?.reasoningMs ?? null;
             msgData.reasoningRounds = prev?.reasoningRounds || undefined;
+            msgData.signature = prev?.signature || undefined;
+            msgData.cutoffReason = prev?.cutoffReason || null;
             saveSessionsToMetadata();
             _renderMsgBodyContent(wrapEl, msgData);
             updateSwipeBar(wrapEl, session, msgId);
             return;
         }
 
-        const { text: rawText, reasoning: fullReasoning, reasoningMs: fullReasoningMs, reasoningRounds } = result;
+        const { text: rawText, reasoning: fullReasoning, reasoningMs: fullReasoningMs, reasoningRounds, signature: regenSig } = result;
         const fullText = rawText;
+        const regenCutoff = (cutoffInThinking || (!fullText.trim() && !!fullReasoning?.trim()))
+            ? 'thinking'
+            : (hitMaxTokens ? 'max_tokens' : null);
 
         msgData.swipes[msgData.swipeIndex] = {
             content: fullText,
             reasoning: fullReasoning || null,
             reasoningMs: fullReasoningMs ?? null,
             reasoningRounds: reasoningRounds || undefined,
+            signature: regenSig || undefined,
+            cutoffReason: regenCutoff,
         };
         msgData.content = fullText;
         msgData.reasoning = fullReasoning || null;
         msgData.reasoningMs = fullReasoningMs ?? null;
         msgData.reasoningRounds = reasoningRounds || undefined;
-        msgData.toolCalls = state.activeToolCalls.length ? apiMod._compactToolCallsForStorage(state.activeToolCalls) : undefined;
+        msgData.signature = regenSig || undefined;
+        msgData.cutoffReason = regenCutoff;
+        if (state.activeToolCalls.length) {
+            apiMod.cacheFullToolCalls?.(msgData.id, state.activeToolCalls);
+            msgData.toolCalls = apiMod._compactToolCallsForStorage(state.activeToolCalls);
+        } else {
+            msgData.toolCalls = undefined;
+        }
         state.activeToolCalls = [];
         saveSessionsToMetadata();
 

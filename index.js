@@ -12562,6 +12562,10 @@ ${scopeHtml}
       return [...KNOWN_TOOL_NAMES()].some(n => text.includes(n));
   }
 
+  function stripToolCallsFromText(text) {
+      return text.replace(/```tool_call[\s\S]*?```/gi, '').trim();
+  }
+
   function buildToolCallsSystemBlock() {
       const tools = getEnabledTools();
       if (!tools.length) return '';
@@ -15046,6 +15050,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       msgEl.querySelectorAll('.scp-char-creation-card').forEach(c => c.remove());
       msgEl.querySelectorAll('.scp-chat-proposal-card').forEach(c => c.remove());
       msgEl.querySelectorAll('.scp-persona-proposal-card').forEach(c => c.remove());
+      msgEl.querySelectorAll('.scp-cutoff-banner').forEach(c => c.remove());
       msgEl.querySelectorAll('.scp-msg-hist-wrap').forEach(c => c.remove());
 
       let rBlock = msgEl.querySelector('.scp-reasoning-block');
@@ -15157,6 +15162,48 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           const swipeBar = body.querySelector('.scp-swipe-bar');
           if (swipeBar) body.insertBefore(hw, swipeBar);
           else body.appendChild(hw);
+      }
+
+      const effectiveCutoff = msg.cutoffReason || currentSwipe?.cutoffReason || (msg.role === 'assistant' && !msg.content?.trim() && !!msg.reasoning?.trim() ? 'thinking' : null);
+      if (msg.role === 'assistant' && effectiveCutoff) {
+          const banner = document.createElement('div');
+          banner.className = 'scp-cutoff-banner';
+          const label = document.createElement('span');
+          label.className = 'scp-cutoff-text';
+          label.textContent = effectiveCutoff === 'thinking'
+              ? '⚠ Cut off while thinking (tool results & thoughts saved).'
+              : (effectiveCutoff === 'max_tokens'
+                  ? '⚠ Response cut off at Max Tokens limit.'
+                  : '⚠ Generation stopped partway through.');
+
+          const actionsWrap = document.createElement('div');
+          actionsWrap.className = 'scp-cutoff-actions';
+
+          const contBtn = document.createElement('button');
+          contBtn.type = 'button';
+          contBtn.className = 'scp-prop-btn scp-prop-btn-primary scp-cutoff-btn';
+          contBtn.textContent = 'Continue from here';
+          contBtn.addEventListener('click', () => {
+              if (apiMod) apiMod.runContinue(getCurrentSession(), msg.id);
+          });
+          actionsWrap.appendChild(contBtn);
+
+          if (effectiveCutoff === 'thinking') {
+              const lowBtn = document.createElement('button');
+              lowBtn.type = 'button';
+              lowBtn.className = 'scp-prop-btn scp-prop-btn-ghost scp-cutoff-btn';
+              lowBtn.title = 'Continue this message with Low thinking effort so the model spends its tokens writing the answer';
+              lowBtn.textContent = 'Continue (Low Effort)';
+              lowBtn.addEventListener('click', () => {
+                  if (apiMod) apiMod.runContinue(getCurrentSession(), msg.id, { effortOverride: 'low' });
+              });
+              actionsWrap.appendChild(lowBtn);
+          }
+
+          banner.append(label, actionsWrap);
+          const swipeBar = body.querySelector('.scp-swipe-bar');
+          if (swipeBar) body.insertBefore(banner, swipeBar);
+          else body.appendChild(banner);
       }
 
       _updateMsgTokenCount(msgEl, msg.content, true);
@@ -15397,6 +15444,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       msg.reasoning = sw.reasoning || null;
       msg.reasoningMs = sw.reasoningMs ?? null;
       msg.reasoningRounds = sw.reasoningRounds || undefined;
+      msg.signature = sw.signature || undefined;
+      msg.cutoffReason = sw.cutoffReason || null;
       saveSessionsToMetadata();
       updateMsgCount(session);
       return true;
@@ -15558,6 +15607,9 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           let result = await apiMod.callGenerate(tempSession, settings, null, onChunk);
           cleanupCursor();
 
+          let hitMaxTokens = !!result?.isMaxTokens;
+          let cutoffInThinking = !String(result?.text || '').trim() && !!String(result?.reasoning || '').trim();
+
           // A regenerated reply may call tools too; run them like a normal send does.
           if (result !== null && getEnabledTools().length > 0) {
               const loop = await apiMod.runToolRounds({
@@ -15567,6 +15619,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                   liveRender,
               });
               result = loop.result;
+              cutoffInThinking = loop.cutoffInThinking;
+              if (loop.rounds > 0) hitMaxTokens = loop.hitMaxTokens;
           }
 
           if (result === null) {
@@ -15577,26 +15631,40 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               msgData.reasoning = prev?.reasoning || null;
               msgData.reasoningMs = prev?.reasoningMs ?? null;
               msgData.reasoningRounds = prev?.reasoningRounds || undefined;
+              msgData.signature = prev?.signature || undefined;
+              msgData.cutoffReason = prev?.cutoffReason || null;
               saveSessionsToMetadata();
               _renderMsgBodyContent(wrapEl, msgData);
               updateSwipeBar(wrapEl, session, msgId);
               return;
           }
 
-          const { text: rawText, reasoning: fullReasoning, reasoningMs: fullReasoningMs, reasoningRounds } = result;
+          const { text: rawText, reasoning: fullReasoning, reasoningMs: fullReasoningMs, reasoningRounds, signature: regenSig } = result;
           const fullText = rawText;
+          const regenCutoff = (cutoffInThinking || (!fullText.trim() && !!fullReasoning?.trim()))
+              ? 'thinking'
+              : (hitMaxTokens ? 'max_tokens' : null);
 
           msgData.swipes[msgData.swipeIndex] = {
               content: fullText,
               reasoning: fullReasoning || null,
               reasoningMs: fullReasoningMs ?? null,
               reasoningRounds: reasoningRounds || undefined,
+              signature: regenSig || undefined,
+              cutoffReason: regenCutoff,
           };
           msgData.content = fullText;
           msgData.reasoning = fullReasoning || null;
           msgData.reasoningMs = fullReasoningMs ?? null;
           msgData.reasoningRounds = reasoningRounds || undefined;
-          msgData.toolCalls = state.activeToolCalls.length ? apiMod._compactToolCallsForStorage(state.activeToolCalls) : undefined;
+          msgData.signature = regenSig || undefined;
+          msgData.cutoffReason = regenCutoff;
+          if (state.activeToolCalls.length) {
+              apiMod.cacheFullToolCalls?.(msgData.id, state.activeToolCalls);
+              msgData.toolCalls = apiMod._compactToolCallsForStorage(state.activeToolCalls);
+          } else {
+              msgData.toolCalls = undefined;
+          }
           state.activeToolCalls = [];
           saveSessionsToMetadata();
 
@@ -19108,6 +19176,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           let reasoningStartMs = null;
           let finalReasoningMs = null;
           let reasoningDone = false;
+          let customFinishReason = null;
 
           try {
               const url = (settings.customUrl || 'http://localhost:5000/v1').replace(/\/+$/, '') + '/chat/completions';
@@ -19162,6 +19231,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                           if (l.startsWith('data: ')) {
                               try {
                                   const data = JSON.parse(l.slice(6));
+                                  const fr = data?.choices?.[0]?.finish_reason || data?.delta?.stop_reason || data?.stop_reason || data?.candidates?.[0]?.finishReason;
+                                  if (fr) customFinishReason = fr;
                                   const ext = deepExtract(data);
                                   if (ext.t) text += ext.t;
                                   if (ext.r) {
@@ -19190,6 +19261,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                   }
               } else {
                   const data = await res.json();
+                  customFinishReason = data?.choices?.[0]?.finish_reason || data?.stop_reason || data?.candidates?.[0]?.finishReason || null;
                   const ext = deepExtract(data);
                   text = ext.t || '';
                   reasoning = ext.r;
@@ -19202,7 +19274,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           }
 
           state.abortController = null;
-          return { text: text.trim(), reasoning, reasoningMs: finalReasoningMs, signature, isMaxTokens: false };
+          return { text: text.trim(), reasoning, reasoningMs: finalReasoningMs, signature, isMaxTokens: isMaxTokensReason(customFinishReason) };
       }
 
       const service = ctx.ConnectionManagerRequestService;
@@ -19416,8 +19488,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               lastValue = value;
           }
 
-          const finishReason = lastValue?.finish_reason || lastValue?.state?.finish_reason || lastValue?.stop_reason;
-          const isMaxTokens = finishReason === 'length' || finishReason === 'max_tokens' || finishReason === 'stop_limit';
+          const finishReason = lastValue?.finish_reason || lastValue?.state?.finish_reason || lastValue?.stop_reason || lastValue?.candidates?.[0]?.finishReason;
+          const isMaxTokens = isMaxTokensReason(finishReason);
 
           state.abortController = null;
           return withDiag({ text, reasoning, reasoningMs: null, signature, isMaxTokens });
@@ -19469,8 +19541,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           finalReasoningMs = performance.now() - reasoningStartMs;
       }
 
-      const finishReason = lastValue?.finish_reason || lastValue?.state?.finish_reason || lastValue?.stop_reason;
-      const isMaxTokens = finishReason === 'length' || finishReason === 'max_tokens' || finishReason === 'stop_limit';
+      const finishReason = lastValue?.finish_reason || lastValue?.state?.finish_reason || lastValue?.stop_reason || lastValue?.candidates?.[0]?.finishReason;
+      const isMaxTokens = isMaxTokensReason(finishReason);
 
       state.abortController = null;
       return withDiag({ text: text.trim(), reasoning, reasoningMs: finalReasoningMs, signature, isMaxTokens });
@@ -19491,6 +19563,27 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       });
   }
 
+  // Keep full (untruncated) tool call results in memory for recent messages so clicking Continue
+  // after a mid-thinking cutoff hands the model the exact tool outputs without re-running tools.
+  const _liveToolResultsByMsgId = new Map();
+  const MAX_CACHED_TOOL_MSGS = 15;
+  function cacheFullToolCalls(msgId, toolCalls) {
+      if (!msgId || !Array.isArray(toolCalls) || !toolCalls.length) return;
+      _liveToolResultsByMsgId.delete(msgId);
+      _liveToolResultsByMsgId.set(msgId, JSON.parse(JSON.stringify(toolCalls)));
+      while (_liveToolResultsByMsgId.size > MAX_CACHED_TOOL_MSGS) {
+          const oldest = _liveToolResultsByMsgId.keys().next().value;
+          _liveToolResultsByMsgId.delete(oldest);
+      }
+  }
+  function getFullToolCalls(msg) {
+      if (!msg) return [];
+      if (msg.id && _liveToolResultsByMsgId.has(msg.id)) {
+          return _liveToolResultsByMsgId.get(msg.id);
+      }
+      return Array.isArray(msg.toolCalls) ? msg.toolCalls : [];
+  }
+
   // Calls to run for one round: from the reply text, or, if the text has none, from the thinking
   // (e.g. a reasoning template that captured an unclosed <think> holding the call).
   function _toolCallsForRound(text, reasoning) {
@@ -19502,11 +19595,12 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
   }
 
   // Runs tool calls from a reply and feeds the results back, up to the configured number of
-  // rounds. Shared by normal sends and regenerated swipes. Returns the combined result.
+  // rounds. Shared by normal sends, continuations, and regenerated swipes. Returns the combined result.
   async function runToolRounds({
       session, settings, firstResult, excludeMsgId, msgEl, contentEl,
       reasoningBlockEl = null, reasoningSummaryEl = null, reasoningContentEl = null,
       liveRender, warnIfEmpty = () => {}, onRoundStart = () => {},
+      existingPrefixText = '', existingReasoning = null, existingReasoningMs = 0, existingStepsCount = 0,
   }) {
       const maxRounds = settings.toolsMaxRounds ?? 5;
       let roundText = firstResult.text || '';
@@ -19524,7 +19618,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
       if (roundReasoning) {
           const ms1 = typeof firstResult.reasoningMs === 'number' ? firstResult.reasoningMs : null;
-          reasoningRounds.push({ round: 1, text: roundReasoning, ms: ms1 });
+          reasoningRounds.push({ round: existingStepsCount + 1, text: roundReasoning, ms: ms1 });
           if (ms1 !== null) { totalReasoningMs += ms1; hasAnyReasoningMs = true; }
       } else if (typeof firstResult.reasoningMs === 'number') {
           totalReasoningMs += firstResult.reasoningMs;
@@ -19542,8 +19636,11 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
       const _updateLiveUI = (tempText = '', tempReasoning = null, tempReasoningMs = null, tempReasoningDone = false, activeStep = null) => {
           if (!msgEl || !contentEl) return;
-          let combinedText = tempText ? accumulatedText + '\n\n' + tempText : accumulatedText;
-          let combinedReasoning = accumulatedReasoning || '';
+          const baseText = existingPrefixText ? _joinContinuation(existingPrefixText, accumulatedText) : accumulatedText;
+          let combinedText = tempText ? (baseText ? baseText + '\n\n' + tempText : tempText) : baseText;
+          let combinedReasoning = existingReasoning
+              ? (accumulatedReasoning ? existingReasoning + '\n\n' + accumulatedReasoning : existingReasoning)
+              : (accumulatedReasoning || '');
           if (tempReasoning) {
               combinedReasoning = combinedReasoning ? combinedReasoning + '\n\n' + tempReasoning : tempReasoning;
           }
@@ -19570,8 +19667,11 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               reasoningContentEl.innerHTML = renderMarkdown(mergedReasoning);
               postProcessHTMLBlocks(reasoningContentEl);
               if (reasoningSummaryEl) {
-                  const liveMs = (typeof tempReasoningMs === 'number' ? totalReasoningMs + tempReasoningMs : (hasAnyReasoningMs ? totalReasoningMs : null));
-                  const stepCount = activeStep || Math.max(1, reasoningRounds.length);
+                  const baseMs = typeof existingReasoningMs === 'number' ? existingReasoningMs : 0;
+                  const liveMs = (typeof tempReasoningMs === 'number'
+                      ? baseMs + totalReasoningMs + tempReasoningMs
+                      : (hasAnyReasoningMs || baseMs > 0 ? baseMs + totalReasoningMs : null));
+                  const stepCount = activeStep || Math.max(1, existingStepsCount + reasoningRounds.length);
                   const inProgress = !!tempReasoning && !tempReasoningDone;
                   reasoningSummaryEl.textContent = formatReasoningLabel(liveMs, stepCount, inProgress);
               }
@@ -19663,10 +19763,16 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           };
 
           let nextResult;
+          let roundStreamText = '';
+          let roundStreamReasoning = null;
+          let roundStreamReasoningMs = null;
           try {
               nextResult = await callGenerate(tempSession, settings, null, (t, r, rMs, rDone) => {
+                  roundStreamText = t || '';
+                  roundStreamReasoning = r || null;
+                  if (typeof rMs === 'number') roundStreamReasoningMs = rMs;
                   liveRender.schedule(() => {
-                      _updateLiveUI(t, r, rMs, rDone, stepNum);
+                      _updateLiveUI(t, r, rMs, rDone, existingStepsCount + stepNum);
                       if (contentEl && cursor2) contentEl.appendChild(cursor2);
                   });
               });
@@ -19676,7 +19782,29 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               cursor2?.remove();
           }
 
-          if (nextResult === null) break;
+          if (nextResult === null) {
+              // Preserve partial streamed text or thinking from an aborted/interrupted tool round
+              if (roundStreamText || roundStreamReasoning) {
+                  roundText = roundStreamText;
+                  roundReasoning = roundStreamReasoning;
+                  if (roundStreamText) {
+                      accumulatedText = accumulatedText ? accumulatedText + '\n\n' + roundStreamText : roundStreamText;
+                  }
+                  if (roundStreamReasoning) {
+                      accumulatedReasoning = accumulatedReasoning ? accumulatedReasoning + '\n\n' + roundStreamReasoning : roundStreamReasoning;
+                      reasoningRounds.push({ round: existingStepsCount + stepNum, text: roundStreamReasoning, ms: roundStreamReasoningMs });
+                      if (typeof roundStreamReasoningMs === 'number') { totalReasoningMs += roundStreamReasoningMs; hasAnyReasoningMs = true; }
+                  }
+                  result = {
+                      text: accumulatedText,
+                      reasoning: accumulatedReasoning,
+                      reasoningMs: hasAnyReasoningMs ? totalReasoningMs : null,
+                      reasoningRounds: reasoningRounds.length ? reasoningRounds : undefined,
+                      signature: roundSignature,
+                  };
+              }
+              break;
+          }
           hitMaxTokens = !!nextResult.isMaxTokens;
           warnIfEmpty(nextResult);
 
@@ -19684,11 +19812,13 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           roundReasoning = nextResult.reasoning || null;
           roundSignature = nextResult.signature || null;
 
-          accumulatedText += '\n\n' + roundText;
+          if (roundText) {
+              accumulatedText = accumulatedText ? accumulatedText + '\n\n' + roundText : roundText;
+          }
           if (roundReasoning) {
               accumulatedReasoning = accumulatedReasoning ? accumulatedReasoning + '\n\n' + roundReasoning : roundReasoning;
               const stepMs = typeof nextResult.reasoningMs === 'number' ? nextResult.reasoningMs : null;
-              reasoningRounds.push({ round: stepNum, text: roundReasoning, ms: stepMs });
+              reasoningRounds.push({ round: existingStepsCount + stepNum, text: roundReasoning, ms: stepMs });
               if (stepMs !== null) { totalReasoningMs += stepMs; hasAnyReasoningMs = true; }
           } else if (typeof nextResult.reasoningMs === 'number') {
               totalReasoningMs += nextResult.reasoningMs;
@@ -19709,7 +19839,11 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           _dbgAdd('TOOL_CALL_UNPARSED', { round: rounds, textTail: roundText.slice(-400), reasoningTail: (roundReasoning || '').slice(-400) });
       }
 
-      return { result, hitMaxTokens, rounds };
+      // True when the final model round produced thinking but zero visible reply text
+      // (whether on round 1 or on round N after executing tool calls).
+      const cutoffInThinking = !String(roundText || '').trim() && !!String(roundReasoning || '').trim();
+
+      return { result, hitMaxTokens, cutoffInThinking, rounds };
   }
 
   async function runGenerate(session, userText, addUserMsg = true, processedAtts = null) {
@@ -19885,6 +20019,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           };
           warnIfEmpty(result);
 
+          let cutoffInThinking = !String(result?.text || '').trim() && !!String(result?.reasoning || '').trim();
           if (result !== null && getEnabledTools().length > 0) {
               const loop = await runToolRounds({
                   session, settings, firstResult: result, excludeMsgId: streamMsgId,
@@ -19896,22 +20031,36 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                   onRoundStart: () => { isStreaming = false; streamAccumText = ''; },
               });
               result = loop.result;
+              cutoffInThinking = loop.cutoffInThinking;
               if (loop.rounds > 0) hitMaxTokens = loop.hitMaxTokens;
           }
 
           if (result === null) {
-              if (streamMsgId && isStreaming && streamAccumText) {
+              if (streamMsgId && isStreaming && (streamAccumText || streamAccumReasoning)) {
                   const msg = session.messages.find(m => m.id === streamMsgId);
                   if (msg) {
-                      msg.content = streamAccumText;
+                      msg.content = streamAccumText || '';
                       msg.reasoning = streamAccumReasoning || null;
                       msg.reasoningMs = lastReasoningMs ?? null;
+                      msg.cutoffReason = streamAccumText ? 'aborted' : 'thinking';
+                      if (state.activeToolCalls.length) {
+                          cacheFullToolCalls(msg.id, state.activeToolCalls);
+                          msg.toolCalls = _compactToolCallsForStorage(state.activeToolCalls);
+                      }
+                      msg.swipes = [{
+                          content: msg.content,
+                          reasoning: msg.reasoning,
+                          reasoningMs: msg.reasoningMs,
+                          cutoffReason: msg.cutoffReason,
+                      }];
+                      msg.swipeIndex = 0;
                       saveSessionsToMetadata();
+                      if (streamMsgEl) _renderMsgBodyContent(streamMsgEl, msg);
                   }
-                  if (streamContentEl) { streamContentEl.innerHTML = renderMarkdown(streamAccumText); postProcessHTMLBlocks(streamContentEl); }
+                  state.activeToolCalls = [];
               } else if (streamMsgId) {
                   const idx = session.messages.findIndex(m => m.id === streamMsgId);
-                  if (idx >= 0 && !session.messages[idx].content) {
+                  if (idx >= 0 && !session.messages[idx].content && !session.messages[idx].reasoning) {
                       session.messages.splice(idx, 1);
                       streamMsgEl?.remove();
                       updateMsgCount(session);
@@ -19920,11 +20069,17 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               return;
           }
 
-          const { text: rawFullText, reasoning: fullReasoning, reasoningMs: finalReasoningMs, reasoningRounds } = result;
+          const { text: rawFullText, reasoning: fullReasoning, reasoningMs: finalReasoningMs, reasoningRounds, signature: finalSig } = result;
           processMemoryUpdates(rawFullText, streamMsgId);
           const fullText = stripMemoryBlock(rawFullText);
           const storedReasoningMs = typeof finalReasoningMs === 'number' ? finalReasoningMs : (lastReasoningMs ?? null);
 
+          // A reply (or final tool round) that thought but wrote nothing almost always ran out of
+          // Max Tokens while thinking. Record cutoffReason so the UI offers 1-click Continue.
+          const thoughtButNoAnswer = cutoffInThinking || (!fullText.trim() && !!fullReasoning?.trim());
+          const cutoffReason = thoughtButNoAnswer ? 'thinking' : (hitMaxTokens ? 'max_tokens' : null);
+
+          let savedMsg = null;
           if (streamMsgId) {
               const msg = session.messages.find(m => m.id === streamMsgId);
               if (msg) {
@@ -19932,38 +20087,47 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                   msg.reasoning = fullReasoning || null;
                   msg.reasoningMs = storedReasoningMs;
                   msg.reasoningRounds = reasoningRounds || undefined;
-                  msg.toolCalls = state.activeToolCalls.length ? _compactToolCallsForStorage(state.activeToolCalls) : undefined;
-              }
-              saveSessionsToMetadata();
-
-              if (msg && streamMsgEl) {
-                  _renderMsgBodyContent(streamMsgEl, msg);
-              }
-
-              if (msg) {
+                  msg.signature = finalSig || undefined;
+                  msg.cutoffReason = cutoffReason;
+                  if (state.activeToolCalls.length) {
+                      cacheFullToolCalls(msg.id, state.activeToolCalls);
+                      msg.toolCalls = _compactToolCallsForStorage(state.activeToolCalls);
+                  } else {
+                      msg.toolCalls = undefined;
+                  }
                   msg.swipes = [{
                       content: fullText,
                       reasoning: fullReasoning || null,
                       reasoningMs: storedReasoningMs,
                       reasoningRounds: reasoningRounds || undefined,
+                      signature: finalSig || undefined,
+                      cutoffReason,
                   }];
                   msg.swipeIndex = 0;
-                  saveSessionsToMetadata();
+                  savedMsg = msg;
               }
+              saveSessionsToMetadata();
+              if (savedMsg && streamMsgEl) _renderMsgBodyContent(streamMsgEl, savedMsg);
           } else {
               const newMsg = addMessage(session, 'assistant', fullText, {
                   reasoning: fullReasoning || null,
                   reasoningMs: storedReasoningMs,
                   reasoningRounds: reasoningRounds || undefined,
+                  signature: finalSig || undefined,
+                  cutoffReason,
                   toolCalls: state.activeToolCalls.length ? _compactToolCallsForStorage(state.activeToolCalls) : undefined,
               });
+              if (state.activeToolCalls.length) cacheFullToolCalls(newMsg.id, state.activeToolCalls);
               newMsg.swipes = [{
                   content: fullText,
                   reasoning: fullReasoning || null,
                   reasoningMs: storedReasoningMs,
                   reasoningRounds: reasoningRounds || undefined,
+                  signature: finalSig || undefined,
+                  cutoffReason,
               }];
               newMsg.swipeIndex = 0;
+              savedMsg = newMsg;
               saveSessionsToMetadata();
               appendMsgEl(newMsg);
           }
@@ -19971,17 +20135,13 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           _refreshSwipeBars(session);
           state.activeToolCalls = [];
 
-          // A reply that thought but wrote nothing almost always ran out of Max Tokens while
-          // thinking. When streaming, SillyTavern does not pass the finish reason on, so this
-          // outcome is the reliable signal.
-          const thoughtButNoAnswer = !fullText.trim() && !!fullReasoning?.trim();
           if (hitMaxTokens || thoughtButNoAnswer) {
               const limit = parseInt(settings.maxTokens) || 8200;
               const why = thoughtButNoAnswer
-                  ? `The model stopped after thinking, before writing an answer. This usually means its thinking used up the Max Tokens limit (${limit}).`
-                  : `The reply was cut off at the Max Tokens limit (${limit}).`;
-              toastr.warning(`${why} Raise Max Tokens in Copilot settings, or lower the model's reasoning effort.`, EXT_DISPLAY, { timeOut: 20000 });
-              _dbgAdd('GEN_MAX_TOKENS', { limit, chars: fullText.length, hasReasoning: !!fullReasoning, finishReasonSeen: hitMaxTokens });
+                  ? `The model stopped while thinking (Max Tokens: ${limit}). Use "Continue from here" on the message to pick up without re-running tools.`
+                  : `The reply was cut off at the Max Tokens limit (${limit}). Use "Continue from here" to finish it.`;
+              toastr.warning(why, EXT_DISPLAY, { timeOut: 14000 });
+              _dbgAdd('GEN_MAX_TOKENS', { limit, chars: fullText.length, hasReasoning: !!fullReasoning, cutoffReason, finishReasonSeen: hitMaxTokens });
           }
 
           if (tokensIn > 0) recordStat(SM.tokIn, tokensIn);
@@ -19989,7 +20149,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           if (tokensOut > 0) recordStat(SM.tokOut, tokensOut);
 
           playCompletionSound();
-          _dbgAdd('GEN_DONE', { chars: fullText?.length || 0, hasReasoning: !!fullReasoning, reasoningMs: storedReasoningMs, tokensOut });
+          _dbgAdd('GEN_DONE', { chars: fullText?.length || 0, hasReasoning: !!fullReasoning, reasoningMs: storedReasoningMs, tokensOut, cutoffReason });
 
       } catch (err) {
           cleanupCursor();
@@ -20011,38 +20171,179 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       } finally {
           state.generating = false;
           setGeneratingState(false);
+          _refreshContinueBtns();
       }
   }
 
   function _joinContinuation(existing, continuation) {
-      if (!continuation) return existing;
+      if (!continuation) return existing || '';
+      if (!existing || !existing.trim()) return continuation;
       const trimmed = existing.trimEnd();
+      if (trimmed.endsWith('```')) return trimmed + '\n\n' + continuation;
       const needsSpace = /[\w.,!?;:'")\]}>]$/.test(trimmed);
       return trimmed + (needsSpace ? ' ' : '') + continuation;
   }
 
-  async function runContinue(session, targetMsgId) {
-      _dbgAdd('CONTINUE_TRIGGERED', { targetMsgId });
+  const INTERRUPTED_THINKING_MAX_CHARS = 6000;
+  const CONTINUE_TEXT_PROMPT = 'Continue your response exactly from where you left off. Do not repeat any previously written text.';
+
+  /**
+   * Build a clean temporary session and continuation prompt for resuming an interrupted message.
+   * - Handles mid-thinking cutoffs (never sends an empty assistant message that Anthropic/Claude rejects).
+   * - Re-injects completed tool calls and their full results so Claude/Gemini does NOT redo tool calls.
+   * - Passes the tail of the model's interrupted thinking inside <interrupted_thinking> so it picks up seamlessly.
+   */
+  function buildContinuationRequest(session, targetMsg) {
+      const msgs = Array.isArray(session?.messages) ? session.messages : [];
+      const targetIdx = msgs.findIndex(m => m.id === targetMsg.id);
+      const priorMessages = targetIdx >= 0 ? msgs.slice(0, targetIdx) : [...msgs];
+
+      const fullToolCalls = getFullToolCalls(targetMsg);
+      const rawContent = String(targetMsg.content || '');
+      const visibleAnswer = stripToolCallsFromText(rawContent).trim();
+      const hasReasoning = !!String(targetMsg.reasoning || '').trim();
+      const wasThinkingCutoff = targetMsg.cutoffReason === 'thinking' || (!visibleAnswer && hasReasoning);
+
+      const buildThinkingSnippet = () => {
+          const raw = String(targetMsg.reasoning || '').trim();
+          if (!raw) return '';
+          const trimmed = raw.length > INTERRUPTED_THINKING_MAX_CHARS
+              ? `…(earlier thinking omitted)…\n${raw.slice(-INTERRUPTED_THINKING_MAX_CHARS)}`
+              : raw;
+          return `<interrupted_thinking>\n${trimmed}\n</interrupted_thinking>`;
+      };
+
+      const buildToolResultsXml = () => fullToolCalls.map(e => {
+          const body = typeof e.result === 'string' ? e.result : JSON.stringify(e.result, null, 2);
+          return `<tool_result name="${e.name}" status="${e.status || 'done'}">\n${e.name === 'read_preset' ? protectVerbatim(body) : body}\n</tool_result>`;
+      }).join('\n');
+
+      const buildToolCallsEcho = () => fullToolCalls.map(tc =>
+          '```tool_call\n' + JSON.stringify({ name: tc.name, input: tc.input || {} }) + '\n```'
+      ).join('\n');
+
+      const thinkingResumeNote = fullToolCalls.length > 0
+          ? 'Your previous response was cut off while thinking after completing the tool calls above. All completed tool results and your partial reasoning are included so you do not need to redo them. Continue directly from that point — call any remaining tools if needed, or write your complete final response now.'
+          : 'Your previous response was cut off while thinking before you finished writing your answer. Your partial reasoning is included above so you do not need to redo it. Continue directly from that point — call tools if needed, or write your complete final response now.';
+
+      const tempMsgs = [...priorMessages];
+
+      if (fullToolCalls.length > 0) {
+          // Reconstruct completed tool calls + results as proper assistant -> user turns
+          const callTurn = {
+              id: `cont_tc_ast_${Date.now()}`,
+              role: 'assistant',
+              content: buildToolCallsEcho(),
+              timestamp: Date.now(),
+          };
+          if (targetMsg.signature) callTurn.signature = targetMsg.signature;
+          tempMsgs.push(callTurn);
+
+          const toolResultsBlock = `<tool_results>\n${buildToolResultsXml()}\n</tool_results>`;
+          if (wasThinkingCutoff || !visibleAnswer) {
+              const parts = [toolResultsBlock];
+              const thinkBlock = buildThinkingSnippet();
+              if (thinkBlock) parts.push(thinkBlock);
+              parts.push(thinkingResumeNote);
+              tempMsgs.push({
+                  id: `cont_tc_usr_${Date.now()}`,
+                  role: 'user',
+                  content: parts.join('\n\n'),
+                  timestamp: Date.now(),
+              });
+              return { tempSession: { ...session, messages: tempMsgs }, pendingPrompt: null, wasThinkingCutoff: true };
+          }
+
+          // Had visible partial text AFTER the tool calls
+          tempMsgs.push({
+              id: `cont_tc_usr_${Date.now()}`,
+              role: 'user',
+              content: `${toolResultsBlock}\n\nCONTINUE your response using these results.`,
+              timestamp: Date.now(),
+          });
+          tempMsgs.push({
+              id: targetMsg.id,
+              role: 'assistant',
+              content: visibleAnswer,
+              timestamp: targetMsg.timestamp || Date.now(),
+              ...(targetMsg.signature ? { signature: targetMsg.signature } : {}),
+          });
+          return { tempSession: { ...session, messages: tempMsgs }, pendingPrompt: CONTINUE_TEXT_PROMPT, wasThinkingCutoff: false };
+      }
+
+      // No tool calls on this message
+      if (wasThinkingCutoff || !visibleAnswer) {
+          const thinkBlock = buildThinkingSnippet();
+          const resumeBlock = [thinkBlock, thinkingResumeNote].filter(Boolean).join('\n\n');
+          // Merge cleanly onto the preceding user message if it's a plain text user turn
+          // so strict user/assistant alternation (preferred by Claude/Anthropic) is preserved.
+          const lastPrior = tempMsgs[tempMsgs.length - 1];
+          if (lastPrior && lastPrior.role === 'user' && typeof lastPrior.content === 'string') {
+              tempMsgs[tempMsgs.length - 1] = {
+                  ...lastPrior,
+                  content: `${lastPrior.content}\n\n${resumeBlock}`,
+              };
+              return { tempSession: { ...session, messages: tempMsgs }, pendingPrompt: null, wasThinkingCutoff: true };
+          }
+          return { tempSession: { ...session, messages: tempMsgs }, pendingPrompt: resumeBlock, wasThinkingCutoff: true };
+      }
+
+      // Standard mid-answer continuation (no tool calls, has partial visible text)
+      tempMsgs.push(targetMsg);
+      return { tempSession: { ...session, messages: tempMsgs }, pendingPrompt: CONTINUE_TEXT_PROMPT, wasThinkingCutoff: false };
+  }
+
+  async function runContinue(session, targetMsgId, { effortOverride = null } = {}) {
+      _dbgAdd('CONTINUE_TRIGGERED', { targetMsgId, effortOverride });
 
       if (state.generating) return;
       const targetMsg = session.messages.find(m => m.id === targetMsgId);
       if (!targetMsg || targetMsg.role !== 'assistant') return;
 
       state.generating = true;
-      state.activeToolCalls = [];
-      const settings = getEffectiveSettings();
+      const existingToolCalls = getFullToolCalls(targetMsg);
+      state.activeToolCalls = existingToolCalls.length ? JSON.parse(JSON.stringify(existingToolCalls)) : [];
+
+      const baseSettings = getEffectiveSettings();
+      const settings = effortOverride
+          ? { ...baseSettings, reasoningEffort: effortOverride, reasoningBudgetTokens: 0 }
+          : baseSettings;
       setGeneratingState(true);
 
-      const CONTINUE_PROMPT = 'Continue your response exactly from where you left off. Do not repeat any previously written text.';
-
       let streamContentEl = null;
+      let reasoningBlockEl = null;
+      let reasoningSummaryEl = null;
+      let reasoningContentEl = null;
       let cursorEl = null;
       let isStreaming = false;
       let streamAccumContinuation = '';
-      const originalContent = targetMsg.content;
+      let streamAccumReasoning = null;
+      let lastContReasoningMs = null;
 
-      const targetEl = document.querySelector(`.scp-msg[data-id="${targetMsgId}"]`);
-      if (targetEl) streamContentEl = targetEl.querySelector('.scp-msg-content');
+      const originalContent = targetMsg.content || '';
+      const existingReasoning = targetMsg.reasoning || null;
+      const existingReasoningMs = typeof targetMsg.reasoningMs === 'number' ? targetMsg.reasoningMs : 0;
+      const existingRounds = Array.isArray(targetMsg.reasoningRounds) && targetMsg.reasoningRounds.length > 0
+          ? [...targetMsg.reasoningRounds]
+          : (existingReasoning ? [{ round: 1, text: existingReasoning, ms: targetMsg.reasoningMs ?? null }] : []);
+      const existingStepsCount = existingRounds.length;
+
+      const targetEl = typeof document !== 'undefined' ? document.querySelector(`.scp-msg[data-id="${targetMsgId}"]`) : null;
+      if (targetEl) {
+          targetEl.querySelectorAll('.scp-cutoff-banner').forEach(b => b.remove());
+          streamContentEl = targetEl.querySelector('.scp-msg-content');
+          reasoningBlockEl = targetEl.querySelector('.scp-reasoning-block');
+          if (!reasoningBlockEl && typeof document.createElement === 'function') {
+              const body = targetEl.querySelector('.scp-msg-body');
+              reasoningBlockEl = document.createElement('details');
+              reasoningBlockEl.className = 'scp-reasoning-block';
+              reasoningBlockEl.style.display = existingReasoning ? '' : 'none';
+              reasoningBlockEl.innerHTML = `<summary class="scp-reasoning-summary"></summary><div class="scp-reasoning-content"></div>`;
+              if (body) body.insertBefore(reasoningBlockEl, streamContentEl);
+          }
+          reasoningSummaryEl = reasoningBlockEl?.querySelector('.scp-reasoning-summary') || null;
+          reasoningContentEl = reasoningBlockEl?.querySelector('.scp-reasoning-content') || null;
+      }
 
       const liveRender = createRenderThrottle();
       const cleanupCursor = () => {
@@ -20051,34 +20352,63 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           cursorEl = null;
       };
 
-      const onChunk = (text) => {
+      const onChunk = (text, reasoning, reasoningMs, reasoningDone) => {
           isStreaming = true;
-          streamAccumContinuation = text;
-          if (!cursorEl) {
+          streamAccumContinuation = text || '';
+          streamAccumReasoning = reasoning || null;
+          if (typeof reasoningMs === 'number') lastContReasoningMs = reasoningMs;
+          if (!cursorEl && typeof document !== 'undefined' && typeof document.createElement === 'function') {
               cursorEl = document.createElement('span');
               cursorEl.className = 'scp-stream-cursor';
               const bar = document.getElementById('scp-thinking-bar');
               if (bar) bar.style.display = 'flex';
           }
-          liveRender.schedule(() => renderContinueChunk(text));
+          liveRender.schedule(() => renderContinueChunk(text, reasoning, reasoningMs, reasoningDone));
       };
 
-      const renderContinueChunk = (text) => {
+      const renderContinueChunk = (text, reasoning, reasoningMs, reasoningDone) => {
+          if (!targetEl || (!streamContentEl && !reasoningBlockEl)) return;
           const combined = _joinContinuation(originalContent, text);
-          let tcIndex = 0;
-          const resC = extractToolCallPlaceholders(combined, tcIndex);
-          let procText = resC.text;
+          let combinedReasoning = existingReasoning
+              ? (reasoning ? `${existingReasoning}\n\n${reasoning}` : existingReasoning)
+              : (reasoning || '');
 
-          const { content: disp } = getDisplayContent(procText, settings, { streaming: true });
+          let tcIndex = 0;
+          if (combinedReasoning) {
+              const resR = extractToolCallPlaceholders(combinedReasoning, tcIndex);
+              combinedReasoning = resR.text;
+              tcIndex = resR.nextIndex;
+          }
+          const resC = extractToolCallPlaceholders(combined, tcIndex);
+          const procText = resC.text;
+
+          const dispObj = getDisplayContent(procText, settings, { streaming: true });
+          const mergedReasoning = dispObj.reasoning
+              ? (combinedReasoning ? `${combinedReasoning}\n\n${dispObj.reasoning}` : dispObj.reasoning)
+              : combinedReasoning;
+
+          if (mergedReasoning && reasoningBlockEl && reasoningContentEl) {
+              reasoningBlockEl.style.display = '';
+              reasoningContentEl.innerHTML = renderMarkdown(mergedReasoning);
+              postProcessHTMLBlocks(reasoningContentEl);
+              if (reasoningSummaryEl) {
+                  const liveMs = typeof reasoningMs === 'number'
+                      ? existingReasoningMs + reasoningMs
+                      : (existingReasoningMs > 0 ? existingReasoningMs : null);
+                  const stepCount = existingStepsCount + (reasoning ? 1 : 0);
+                  reasoningSummaryEl.textContent = formatReasoningLabel(liveMs, Math.max(1, stepCount), !!reasoning && !reasoningDone);
+              }
+          }
+
           if (streamContentEl) {
-              streamContentEl.innerHTML = renderMarkdown(disp);
-              if (cursorEl) streamContentEl.appendChild(cursorEl);
+              streamContentEl.innerHTML = renderMarkdown(dispObj.content);
+              if (dispObj.content && cursorEl) streamContentEl.appendChild(cursorEl);
               postProcessHTMLBlocks(streamContentEl);
 
-              if (resC.nextIndex > 0) {
-                  const liveTCs = parseToolCallsFromText(combined);
-                  const displayed = liveTCs.map((tc, i) => targetMsg.toolCalls?.[i] || {
-                      id: `live_${i}`, name: tc.name, input: tc.input, status: 'done', result: undefined
+              if (state.activeToolCalls.length || resC.nextIndex > 0) {
+                  const liveTCs = parseToolCallsFromText((reasoning || '') + '\n' + combined);
+                  const displayed = liveTCs.map((tc, i) => state.activeToolCalls[i] || {
+                      id: `live_${i}`, name: tc.name, input: tc.input, status: 'running', result: undefined
                   });
                   postProcessToolCalls(targetEl, displayed);
               }
@@ -20087,68 +20417,145 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       };
 
       const _applyFinalContinuation = (fullCombined) => {
-          const { content: disp } = getDisplayContent(fullCombined, settings);
-          if (streamContentEl) { streamContentEl.innerHTML = renderMarkdown(disp); postProcessHTMLBlocks(streamContentEl); }
-          _renderMsgBodyContent(targetEl, targetMsg);
+          if (targetEl) {
+              const { content: disp } = getDisplayContent(fullCombined, settings);
+              if (streamContentEl) { streamContentEl.innerHTML = renderMarkdown(disp); postProcessHTMLBlocks(streamContentEl); }
+              _renderMsgBodyContent(targetEl, targetMsg);
+          }
       };
 
       try {
-          const fullMessages = await assembleMessages(session, settings, CONTINUE_PROMPT);
+          const { tempSession, pendingPrompt, wasThinkingCutoff } = buildContinuationRequest(session, targetMsg);
+          const fullMessages = await assembleMessages(tempSession, settings, pendingPrompt);
           const fullPromptText = fullMessages.map(m => m.content).join('\n');
-
           const tokensIn = await estimateTokens(fullPromptText);
 
           _dbgAdd('CONTINUE_START', {
               src: settings.connectionSource,
               maxTokens: settings.maxTokens,
               streaming: settings.forceStreaming,
+              reasoningEffort: settings.reasoningEffort || 'follow_st',
+              wasThinkingCutoff,
+              existingToolCalls: existingToolCalls.length,
               ctxDepth: settings.contextDepth,
               tokensIn
           });
 
-          const result = await callGenerate(session, settings, CONTINUE_PROMPT, onChunk);
+          let result = await callGenerate(tempSession, settings, pendingPrompt, onChunk);
           cleanupCursor();
 
+          let hitMaxTokens = !!result?.isMaxTokens;
+          let cutoffInThinking = !String(result?.text || '').trim() && !!String(result?.reasoning || '').trim();
+
+          const warnIfEmpty = res => {
+              if (!res || res.text.trim() || res.reasoning?.trim()) return;
+              const why = explainEmptyReply(res.diag);
+              toastr.warning(why ? `⚠ The AI returned no text. ${why}` : '⚠ Continuation returned an empty response.', EXT_DISPLAY, { timeOut: why ? 30000 : 10000 });
+          };
+          warnIfEmpty(result);
+
+          // Execute any tool calls emitted during the continuation!
+          if (result !== null && getEnabledTools().length > 0) {
+              const loop = await runToolRounds({
+                  session: tempSession,
+                  settings,
+                  firstResult: result,
+                  excludeMsgId: null,
+                  msgEl: targetEl,
+                  contentEl: streamContentEl,
+                  reasoningBlockEl,
+                  reasoningSummaryEl,
+                  reasoningContentEl,
+                  liveRender,
+                  warnIfEmpty,
+                  existingPrefixText: originalContent,
+                  existingReasoning,
+                  existingReasoningMs,
+                  existingStepsCount,
+                  onRoundStart: () => { isStreaming = false; streamAccumContinuation = ''; },
+              });
+              result = loop.result;
+              cutoffInThinking = loop.cutoffInThinking;
+              if (loop.rounds > 0) hitMaxTokens = loop.hitMaxTokens;
+          }
+
           if (result === null) {
-              if (isStreaming && streamAccumContinuation) {
+              if (isStreaming && (streamAccumContinuation || streamAccumReasoning)) {
                   const combined = _joinContinuation(originalContent, streamAccumContinuation);
                   targetMsg.content = combined;
+                  if (streamAccumReasoning) {
+                      const mergedRounds = [...existingRounds, { round: existingStepsCount + 1, text: streamAccumReasoning, ms: lastContReasoningMs }];
+                      targetMsg.reasoningRounds = mergedRounds;
+                      targetMsg.reasoning = existingReasoning ? `${existingReasoning}\n\n${streamAccumReasoning}` : streamAccumReasoning;
+                      if (typeof lastContReasoningMs === 'number') {
+                          targetMsg.reasoningMs = existingReasoningMs + lastContReasoningMs;
+                      }
+                  }
+                  targetMsg.cutoffReason = streamAccumContinuation ? 'aborted' : 'thinking';
+                  if (state.activeToolCalls.length) {
+                      cacheFullToolCalls(targetMsg.id, state.activeToolCalls);
+                      targetMsg.toolCalls = _compactToolCallsForStorage(state.activeToolCalls);
+                  }
                   if (targetMsg.swipes && targetMsg.swipeIndex !== undefined) {
                       targetMsg.swipes[targetMsg.swipeIndex] = {
                           content: combined,
                           reasoning: targetMsg.reasoning || null,
                           reasoningMs: targetMsg.reasoningMs ?? null,
                           reasoningRounds: targetMsg.reasoningRounds || undefined,
+                          signature: targetMsg.signature || undefined,
+                          cutoffReason: targetMsg.cutoffReason,
                       };
                   }
                   saveSessionsToMetadata();
                   _applyFinalContinuation(combined);
               }
+              state.activeToolCalls = [];
               return;
           }
 
-          const { text: rawContinuation, reasoning: contReasoning, reasoningMs: contReasoningMs, isMaxTokens } = result;
+          const {
+              text: rawContinuation,
+              reasoning: contReasoning,
+              reasoningMs: contReasoningMs,
+              reasoningRounds: contRounds,
+              signature: contSig,
+          } = result;
           processMemoryUpdates(rawContinuation, targetMsgId);
           const continuation = stripMemoryBlock(rawContinuation);
           const combined = _joinContinuation(originalContent, continuation);
 
-          if (isMaxTokens) {
-              toastr.warning('Generation stopped: reached Max Response Tokens limit.', EXT_DISPLAY, { timeOut: 10000 });
+          const contCutoffReason = cutoffInThinking
+              ? 'thinking'
+              : (hitMaxTokens ? 'max_tokens' : null);
+
+          if (contCutoffReason) {
+              const limit = parseInt(settings.maxTokens) || 8200;
+              const why = contCutoffReason === 'thinking'
+                  ? `Continuation stopped while thinking again (Max Tokens: ${limit}). Try "Continue (Low Effort)" or raise Max Tokens.`
+                  : `Continuation stopped at Max Tokens (${limit}). You can click Continue again.`;
+              toastr.warning(why, EXT_DISPLAY, { timeOut: 14000 });
           }
 
           targetMsg.content = combined;
+          targetMsg.cutoffReason = contCutoffReason;
+          if (contSig) targetMsg.signature = contSig;
+
           if (contReasoning) {
-              const existingRounds = Array.isArray(targetMsg.reasoningRounds) && targetMsg.reasoningRounds.length > 0
-                  ? [...targetMsg.reasoningRounds]
-                  : (targetMsg.reasoning ? [{ round: 1, text: targetMsg.reasoning, ms: targetMsg.reasoningMs ?? null }] : []);
-              const nextStep = existingRounds.length + 1;
-              existingRounds.push({ round: nextStep, text: contReasoning, ms: typeof contReasoningMs === 'number' ? contReasoningMs : null });
-              targetMsg.reasoningRounds = existingRounds;
-              targetMsg.reasoning = targetMsg.reasoning ? `${targetMsg.reasoning}\n\n${contReasoning}` : contReasoning;
+              const newRounds = Array.isArray(contRounds) && contRounds.length > 0
+                  ? contRounds
+                  : [{ round: existingStepsCount + 1, text: contReasoning, ms: typeof contReasoningMs === 'number' ? contReasoningMs : null }];
+              const mergedRounds = [...existingRounds, ...newRounds.map((r, i) => ({ ...r, round: existingStepsCount + i + 1 }))];
+              targetMsg.reasoningRounds = mergedRounds;
+              targetMsg.reasoning = existingReasoning ? `${existingReasoning}\n\n${contReasoning}` : contReasoning;
               if (typeof contReasoningMs === 'number') {
-                  targetMsg.reasoningMs = (typeof targetMsg.reasoningMs === 'number' ? targetMsg.reasoningMs : 0) + contReasoningMs;
+                  targetMsg.reasoningMs = existingReasoningMs + contReasoningMs;
               }
           }
+          if (state.activeToolCalls.length) {
+              cacheFullToolCalls(targetMsg.id, state.activeToolCalls);
+              targetMsg.toolCalls = _compactToolCallsForStorage(state.activeToolCalls);
+          }
+          state.activeToolCalls = [];
 
           if (targetMsg.swipes && targetMsg.swipeIndex !== undefined) {
               targetMsg.swipes[targetMsg.swipeIndex] = {
@@ -20156,19 +20563,20 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                   reasoning: targetMsg.reasoning || null,
                   reasoningMs: targetMsg.reasoningMs ?? null,
                   reasoningRounds: targetMsg.reasoningRounds || undefined,
+                  signature: targetMsg.signature || undefined,
+                  cutoffReason: contCutoffReason,
               };
           }
           saveSessionsToMetadata();
           _applyFinalContinuation(combined);
 
           if (tokensIn > 0) recordStat(SM.tokIn, tokensIn);
-
           const tokensOut = await estimateTokens(continuation);
           if (tokensOut > 0) recordStat(SM.tokOut, tokensOut);
 
           updateMsgCount(session);
           playCompletionSound();
-          _dbgAdd('CONTINUE_DONE', { chars: continuation?.length || 0, tokensOut });
+          _dbgAdd('CONTINUE_DONE', { chars: continuation?.length || 0, tokensOut, cutoffReason: contCutoffReason });
 
       } catch (err) {
           cleanupCursor();
@@ -20184,6 +20592,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       } finally {
           state.generating = false;
           setGeneratingState(false);
+          _refreshContinueBtns();
       }
   }
 
@@ -20197,11 +20606,14 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
     _joinContinuation: _joinContinuation,
     _liveChatCompletionFields: _liveChatCompletionFields,
     assembleMessages: assembleMessages,
+    buildContinuationRequest: buildContinuationRequest,
     buildSystemContent: buildSystemContent,
+    cacheFullToolCalls: cacheFullToolCalls,
     callGenerate: callGenerate,
     deepExtract: deepExtract,
     estimateTokens: estimateTokens,
     formatPayloadAsText: formatPayloadAsText,
+    getFullToolCalls: getFullToolCalls,
     getMainChatSlice: getMainChatSlice,
     registerPersonaPromptBuilder: registerPersonaPromptBuilder,
     resolveReasoningParams: resolveReasoningParams,

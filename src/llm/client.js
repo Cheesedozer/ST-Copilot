@@ -238,6 +238,7 @@ export async function callGenerate(session, settings, pendingText, onChunk) {
         let reasoningStartMs = null;
         let finalReasoningMs = null;
         let reasoningDone = false;
+        let customFinishReason = null;
 
         try {
             const url = (settings.customUrl || 'http://localhost:5000/v1').replace(/\/+$/, '') + '/chat/completions';
@@ -292,6 +293,8 @@ export async function callGenerate(session, settings, pendingText, onChunk) {
                         if (l.startsWith('data: ')) {
                             try {
                                 const data = JSON.parse(l.slice(6));
+                                const fr = data?.choices?.[0]?.finish_reason || data?.delta?.stop_reason || data?.stop_reason || data?.candidates?.[0]?.finishReason;
+                                if (fr) customFinishReason = fr;
                                 const ext = deepExtract(data);
                                 if (ext.t) text += ext.t;
                                 if (ext.r) {
@@ -320,6 +323,7 @@ export async function callGenerate(session, settings, pendingText, onChunk) {
                 }
             } else {
                 const data = await res.json();
+                customFinishReason = data?.choices?.[0]?.finish_reason || data?.stop_reason || data?.candidates?.[0]?.finishReason || null;
                 const ext = deepExtract(data);
                 text = ext.t || '';
                 reasoning = ext.r;
@@ -332,7 +336,7 @@ export async function callGenerate(session, settings, pendingText, onChunk) {
         }
 
         state.abortController = null;
-        return { text: text.trim(), reasoning, reasoningMs: finalReasoningMs, signature, isMaxTokens: false };
+        return { text: text.trim(), reasoning, reasoningMs: finalReasoningMs, signature, isMaxTokens: isMaxTokensReason(customFinishReason) };
     }
 
     const service = ctx.ConnectionManagerRequestService;
@@ -546,8 +550,8 @@ export async function callGenerate(session, settings, pendingText, onChunk) {
             lastValue = value;
         }
 
-        const finishReason = lastValue?.finish_reason || lastValue?.state?.finish_reason || lastValue?.stop_reason;
-        const isMaxTokens = finishReason === 'length' || finishReason === 'max_tokens' || finishReason === 'stop_limit';
+        const finishReason = lastValue?.finish_reason || lastValue?.state?.finish_reason || lastValue?.stop_reason || lastValue?.candidates?.[0]?.finishReason;
+        const isMaxTokens = isMaxTokensReason(finishReason);
 
         state.abortController = null;
         return withDiag({ text, reasoning, reasoningMs: null, signature, isMaxTokens });
@@ -599,8 +603,8 @@ export async function callGenerate(session, settings, pendingText, onChunk) {
         finalReasoningMs = performance.now() - reasoningStartMs;
     }
 
-    const finishReason = lastValue?.finish_reason || lastValue?.state?.finish_reason || lastValue?.stop_reason;
-    const isMaxTokens = finishReason === 'length' || finishReason === 'max_tokens' || finishReason === 'stop_limit';
+    const finishReason = lastValue?.finish_reason || lastValue?.state?.finish_reason || lastValue?.stop_reason || lastValue?.candidates?.[0]?.finishReason;
+    const isMaxTokens = isMaxTokensReason(finishReason);
 
     state.abortController = null;
     return withDiag({ text: text.trim(), reasoning, reasoningMs: finalReasoningMs, signature, isMaxTokens });
