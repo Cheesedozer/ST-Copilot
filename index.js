@@ -7067,22 +7067,28 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
   }
 
   const V1_MIRROR_FIELDS = new Set(['description', 'personality', 'scenario', 'first_mes', 'mes_example']);
+  const V3_ARRAY_STRING_FIELDS = new Set(['group_only_greetings', 'source']);
+  const V3_OBJECT_FIELDS = new Set(['creator_notes_multilingual']);
+  const V3_READONLY_COMPLEX_FIELDS = new Set(['assets', 'character_book']);
 
   /**
    * Validate a character card object before committing to SillyTavern.
-   * Rejects corrupted shapes (such as non-array alternate_greetings or non-string items)
-   * and checks V1/V2 mirror consistency.
+   * Rejects corrupted shapes (such as non-array alternate_greetings/group_only_greetings or non-string items)
+   * and checks V1/V2/V3 mirror consistency.
    */
   function validateCharacterCard(card) {
       const errors = [];
       if (!card || typeof card !== 'object') {
           return { ok: false, errors: ['Card object is missing'] };
       }
-      if (typeof card.name !== 'string' || !card.name.trim()) {
+      const effectiveName = typeof card.name === 'string' && card.name.trim()
+          ? card.name
+          : (typeof card.data?.name === 'string' ? card.data.name : '');
+      if (!effectiveName.trim()) {
           errors.push('Character name must be a non-empty string');
       }
       if (!card.data || typeof card.data !== 'object') {
-          errors.push('Card V2 data object is missing');
+          errors.push('Card V2/V3 data object is missing');
       } else {
           if (card.data.alternate_greetings !== undefined) {
               if (!Array.isArray(card.data.alternate_greetings)) {
@@ -7090,6 +7096,16 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
               } else if (!card.data.alternate_greetings.every(g => typeof g === 'string')) {
                   errors.push('Every entry in data.alternate_greetings must be a string');
               }
+          }
+          if (card.data.group_only_greetings !== undefined && card.data.group_only_greetings !== null) {
+              if (!Array.isArray(card.data.group_only_greetings)) {
+                  errors.push('data.group_only_greetings must be an array of strings');
+              } else if (!card.data.group_only_greetings.every(g => typeof g === 'string')) {
+                  errors.push('Every entry in data.group_only_greetings must be a string');
+              }
+          }
+          if (card.data.nickname !== undefined && card.data.nickname !== null && typeof card.data.nickname !== 'string') {
+              errors.push('data.nickname must be a string');
           }
           if (card.data.tags !== undefined) {
               if (!Array.isArray(card.data.tags)) {
@@ -7118,13 +7134,13 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       const d = char?.data && typeof char.data === 'object' ? _deepCloneSafe(char.data) : {};
       return {
           avatar: char.avatar,
-          name: char.name || '',
-          description: char.description ?? d.description ?? '',
-          personality: char.personality ?? d.personality ?? '',
-          scenario: char.scenario ?? d.scenario ?? '',
-          first_mes: char.first_mes ?? d.first_mes ?? '',
-          mes_example: char.mes_example ?? d.mes_example ?? '',
-          creatorcomment: char.creatorcomment ?? d.creator_notes ?? '',
+          name: char.name || d.name || '',
+          description: d.description ?? char.description ?? '',
+          personality: d.personality ?? char.personality ?? '',
+          scenario: d.scenario ?? char.scenario ?? '',
+          first_mes: d.first_mes ?? char.first_mes ?? '',
+          mes_example: d.mes_example ?? char.mes_example ?? '',
+          creatorcomment: d.creator_notes ?? char.creatorcomment ?? '',
           tags: Array.isArray(d.tags) ? [...d.tags] : getTagsForCharacter(char),
           data: d,
       };
@@ -7197,18 +7213,23 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       const applied = [];
       const failed = [];
 
+      const srcData = char.data && typeof char.data === 'object' ? char.data : {};
       // Clone working card state so failed validation never mutates the live card.
+      // Prefer authoritative V2/V3 data.* fields over legacy V1 top-level fields, which on
+      // imported V3 cards are often empty or stale and would otherwise cause false V1/V2 mismatches.
       const working = _deepCloneSafe({
           avatar: char.avatar,
-          name: char.name || '',
-          description: char.description ?? char.data?.description ?? '',
-          personality: char.personality ?? char.data?.personality ?? '',
-          scenario: char.scenario ?? char.data?.scenario ?? '',
-          first_mes: char.first_mes ?? char.data?.first_mes ?? '',
-          mes_example: char.mes_example ?? char.data?.mes_example ?? '',
-          creatorcomment: char.creatorcomment ?? char.data?.creator_notes ?? '',
-          tags: Array.isArray(char.data?.tags) ? [...char.data.tags] : getTagsForCharacter(char),
-          data: char.data && typeof char.data === 'object' ? char.data : {},
+          spec: char.spec,
+          spec_version: char.spec_version,
+          name: char.name || srcData.name || '',
+          description: srcData.description ?? char.description ?? '',
+          personality: srcData.personality ?? char.personality ?? '',
+          scenario: srcData.scenario ?? char.scenario ?? '',
+          first_mes: srcData.first_mes ?? char.first_mes ?? '',
+          mes_example: srcData.mes_example ?? char.mes_example ?? '',
+          creatorcomment: srcData.creator_notes ?? char.creatorcomment ?? '',
+          tags: Array.isArray(srcData.tags) ? [...srcData.tags] : getTagsForCharacter(char),
+          data: srcData,
       });
       if (!Array.isArray(working.data.alternate_greetings)) {
           working.data.alternate_greetings = typeof working.data.alternate_greetings === 'string' && working.data.alternate_greetings
@@ -7241,6 +7262,29 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       }
 
       const setFieldOnWorking = (field, value) => {
+          if (V3_READONLY_COMPLEX_FIELDS.has(field)) {
+              throw new Error(`"${field}" is a structured card object and cannot be overwritten as plain text`);
+          }
+          if (V3_ARRAY_STRING_FIELDS.has(field)) {
+              if (!Array.isArray(value)) {
+                  throw new Error(`"${field}" must be an array of strings`);
+              }
+              const arr = value.map(item => String(item ?? ''));
+              working.data[field] = arr;
+              mergePayload.data[field] = arr;
+              hasCardMutation = true;
+              return;
+          }
+          if (V3_OBJECT_FIELDS.has(field)) {
+              if (!value || typeof value !== 'object' || Array.isArray(value)) {
+                  throw new Error(`"${field}" must be a plain object`);
+              }
+              const cloned = _deepCloneSafe(value);
+              working.data[field] = cloned;
+              mergePayload.data[field] = cloned;
+              hasCardMutation = true;
+              return;
+          }
           if (field === 'creator_notes') {
               const s = String(value ?? '');
               working.data.creator_notes = s;

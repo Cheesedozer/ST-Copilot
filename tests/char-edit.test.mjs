@@ -294,3 +294,89 @@ test('createCharacterAPI writes full V2 fields via follow-up merge-attributes an
     }
 });
 
+test('V3 cards with empty/stale top-level V1 fields edit and undo cleanly while protecting structured V3 fields', async () => {
+    const fetchCalls = [];
+    const v3Card = {
+        spec: 'chara_card_v3',
+        spec_version: '3.0',
+        avatar: 'seraphina.png',
+        name: '', // Pure V3 card where name/description only live cleanly in data.*
+        description: '', // Stale/empty V1 top-level field
+        personality: 'OLD STALE V1 TEXT',
+        scenario: '',
+        first_mes: '',
+        mes_example: '',
+        creatorcomment: '',
+        data: {
+            name: 'Seraphina',
+            nickname: 'Sera',
+            description: 'Authoritative V3 description.',
+            personality: 'Authoritative V3 personality.',
+            scenario: 'Old V3 scenario.',
+            first_mes: 'Greetings.',
+            mes_example: '',
+            creator_notes: 'V3 notes.',
+            tags: ['V3', 'Fantasy'],
+            alternate_greetings: ['Alt V3 greeting 1.'],
+            group_only_greetings: ['Group intro 1.'],
+            assets: [{ type: 'icon', uri: 'ccdefault:', name: 'main', ext: 'png' }],
+            creator_notes_multilingual: { en: 'V3 notes.', ja: 'V3メモ' },
+            character_book: { name: 'V3 Lore', entries: [{ id: 1, content: 'Keep V3 lore' }] },
+            extensions: { custom_v3: { ok: true } },
+        },
+    };
+
+    globalThis.__stContext = {
+        characters: [v3Card],
+        characterId: 0,
+        name1: 'User',
+        getRequestHeaders: () => ({}),
+        getOneCharacter: async () => {},
+        importTags: async () => {},
+    };
+    globalThis.fetch = async (url, opts) => {
+        fetchCalls.push({ url, body: opts?.body ? JSON.parse(opts.body) : null });
+        return { ok: true, status: 200, text: async () => '' };
+    };
+
+    try {
+        // Editing scenario + alternate_greetings must NOT fail validation due to stale V1 description/personality
+        const res = await applyCardOpsEngine(v3Card, [
+            { field: 'scenario', action: 'overwrite', value: 'Updated V3 scenario.' },
+            { field: 'alternate_greetings', action: 'add_greeting', value: 'Alt V3 greeting 2.' },
+        ]);
+
+        assert.equal(res.failed.length, 0, `Expected 0 failures, got: ${JSON.stringify(res.failed)}`);
+        assert.equal(res.applied.length, 2);
+        assert.equal(v3Card.data.scenario, 'Updated V3 scenario.');
+        assert.equal(v3Card.scenario, 'Updated V3 scenario.');
+        assert.deepEqual(v3Card.data.alternate_greetings, ['Alt V3 greeting 1.', 'Alt V3 greeting 2.']);
+        // Untouched V3 fields must remain intact
+        assert.equal(v3Card.data.description, 'Authoritative V3 description.');
+        assert.equal(v3Card.data.nickname, 'Sera');
+        assert.deepEqual(v3Card.data.group_only_greetings, ['Group intro 1.']);
+        assert.deepEqual(v3Card.data.assets, [{ type: 'icon', uri: 'ccdefault:', name: 'main', ext: 'png' }]);
+        assert.deepEqual(v3Card.data.creator_notes_multilingual, { en: 'V3 notes.', ja: 'V3メモ' });
+
+        // Guard: attempting to overwrite structured V3 fields as plain text must be rejected
+        const badRes = await applyCardOpsEngine(v3Card, [
+            { field: 'assets', action: 'overwrite', value: 'broken' },
+            { field: 'group_only_greetings', action: 'overwrite', value: 'not an array' },
+        ]);
+        assert.equal(badRes.applied.length, 0);
+        assert.equal(badRes.failed.length, 2);
+        assert.deepEqual(v3Card.data.group_only_greetings, ['Group intro 1.']);
+
+        // Undo restores authoritative V3 fields cleanly (not empty V1 strings)
+        const undone = await undoCardEdit(v3Card, res.backupId);
+        assert.equal(undone, true);
+        assert.equal(v3Card.data.scenario, 'Old V3 scenario.');
+        assert.equal(v3Card.description, 'Authoritative V3 description.');
+        assert.equal(v3Card.data.description, 'Authoritative V3 description.');
+        assert.deepEqual(v3Card.data.alternate_greetings, ['Alt V3 greeting 1.']);
+    } finally {
+        delete globalThis.__stContext;
+    }
+});
+
+
