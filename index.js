@@ -2766,13 +2766,32 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
   async function refreshCharacter(avatar) {
       const ctx = getSTContext();
+      let refreshed = false;
       if (avatar && typeof ctx.getOneCharacter === 'function') {
-          try { await ctx.getOneCharacter(avatar); return true; } catch (_) {}
+          try { await ctx.getOneCharacter(avatar); refreshed = true; } catch (_) {}
       }
-      if (typeof ctx.getCharacters === 'function') {
-          try { await ctx.getCharacters(); return true; } catch (_) {}
+      if (!refreshed && typeof ctx.getCharacters === 'function') {
+          try { await ctx.getCharacters(); refreshed = true; } catch (_) {}
       }
-      return false;
+
+      // Repopulate SillyTavern / SillyBunny's open Character Editor form (#form_create)
+      // when the edited card is the currently active solo character. Without this,
+      // getOneCharacter() only updates characters[] in memory while the open editor keeps
+      // stale textareas that overwrite disk if the user clicks Save or triggers auto-save.
+      if (refreshed && avatar && !ctx.groupId) {
+          const freshCtx = getSTContext();
+          const activeIdx = freshCtx.characterId;
+          const activeChar = !freshCtx.groupId && activeIdx !== undefined && activeIdx !== null && String(activeIdx) !== ''
+              ? freshCtx.characters?.[activeIdx]
+              : null;
+          if (activeChar && activeChar.avatar === avatar && typeof freshCtx.selectCharacterById === 'function') {
+              try {
+                  await freshCtx.selectCharacterById(String(activeIdx), { switchMenu: false });
+              } catch (_) {}
+          }
+      }
+
+      return refreshed;
   }
 
   function getWorldNames() {

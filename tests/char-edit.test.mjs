@@ -13,6 +13,7 @@ import {
 } from '../src/features/feature-character-engine.js';
 import { reconstructCharChangesBlock } from '../src/features/feature-character-ui.js';
 import { executeTool } from '../src/features/feature-tools-engine.js';
+import { refreshCharacter } from '../src/core/st-bridge.js';
 
 const fence = (name, body) => 'Here you go.\n```' + name + '\n' + body + '\n```';
 
@@ -378,5 +379,41 @@ test('V3 cards with empty/stale top-level V1 fields edit and undo cleanly while 
         delete globalThis.__stContext;
     }
 });
+
+test('refreshCharacter refreshes open editor via selectCharacterById({ switchMenu: false }) only for active solo character', async () => {
+    const selectCalls = [];
+    const getOneCalls = [];
+    const chars = [
+        { name: 'Active', avatar: 'active.png' },
+        { name: 'Other', avatar: 'other.png' },
+    ];
+
+    globalThis.__stContext = {
+        characters: chars,
+        characterId: 0,
+        groupId: null,
+        getOneCharacter: async (av) => { getOneCalls.push(av); },
+        selectCharacterById: async (id, opts) => { selectCalls.push({ id, opts }); },
+    };
+
+    try {
+        // 1. Active solo character -> refreshes both memory and open Character Editor form
+        await refreshCharacter('active.png');
+        assert.deepEqual(getOneCalls, ['active.png']);
+        assert.deepEqual(selectCalls, [{ id: '0', opts: { switchMenu: false } }]);
+
+        // 2. Non-active character -> does NOT switch away from active character
+        await refreshCharacter('other.png');
+        assert.equal(selectCalls.length, 1);
+
+        // 3. Group chat -> never calls selectCharacterById (would clear group chat)
+        globalThis.__stContext.groupId = 'grp_1';
+        await refreshCharacter('active.png');
+        assert.equal(selectCalls.length, 1);
+    } finally {
+        delete globalThis.__stContext;
+    }
+});
+
 
 
