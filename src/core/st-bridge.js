@@ -183,8 +183,251 @@ export function reloadWorldInfoEditor(name) {
     const ctx = getSTContext();
     try {
         if (typeof ctx.reloadEditor === 'function') ctx.reloadEditor(name);
+        else if (typeof ctx.reloadWorldInfoEditor === 'function') ctx.reloadWorldInfoEditor(name, true);
         else if (typeof _stWorldInfo?.reloadEditor === 'function') _stWorldInfo.reloadEditor(name);
     } catch (_) {}
+}
+
+export function resolveCharacterEntity(charOrAvatar) {
+    if (!charOrAvatar) return getActiveCharacter();
+    const chars = getAllCharacters();
+    if (typeof charOrAvatar === 'object' && charOrAvatar.avatar) {
+        return chars.find(c => c === charOrAvatar || c?.avatar === charOrAvatar.avatar) || charOrAvatar;
+    }
+    const q = String(charOrAvatar).trim();
+    if (!q) return getActiveCharacter();
+    const qLow = q.toLowerCase();
+    const qNoExt = qLow.replace(/\.[^/.]+$/, '');
+    return chars.find(c => c?.avatar === q)
+        || chars.find(c => String(c?.avatar || '').toLowerCase() === qLow)
+        || chars.find(c => String(c?.avatar || '').toLowerCase().replace(/\.[^/.]+$/, '') === qNoExt)
+        || chars.find(c => String(c?.name || '').trim().toLowerCase() === qLow)
+        || null;
+}
+
+export function getCharaFilenameForAvatar(avatar, charIdx = null) {
+    if (!avatar) return '';
+    if (typeof _stUtils?.getCharaFilename === 'function') {
+        try {
+            const fn = _stUtils.getCharaFilename(charIdx, { manualAvatarKey: avatar });
+            if (fn) return fn;
+        } catch (_) {}
+    }
+    return String(avatar).replace(/\.[^/.]+$/, '');
+}
+
+function _getWorldInfoSettingsContainer() {
+    const ctx = getSTContext();
+    if (_stWorldInfo?.world_info && typeof _stWorldInfo.world_info === 'object') return _stWorldInfo.world_info;
+    if (typeof window !== 'undefined' && window.world_info && typeof window.world_info === 'object') return window.world_info;
+    if (ctx.world_info && typeof ctx.world_info === 'object') return ctx.world_info;
+    ctx.world_info = { charLore: [] };
+    return ctx.world_info;
+}
+
+function _addBookToHostLists(bookName) {
+    const ctx = getSTContext();
+    const lists = [
+        ctx.world_names,
+        _stWorldInfo?.world_names,
+        typeof window !== 'undefined' ? window.world_names : null,
+    ];
+    for (const arr of lists) {
+        if (Array.isArray(arr) && !arr.includes(bookName)) {
+            arr.push(bookName);
+        }
+    }
+}
+
+function _removeBookFromHostLists(bookName) {
+    const ctx = getSTContext();
+    const lists = [
+        ctx.world_names,
+        _stWorldInfo?.world_names,
+        typeof window !== 'undefined' ? window.world_names : null,
+    ];
+    for (const arr of lists) {
+        if (Array.isArray(arr)) {
+            const idx = arr.indexOf(bookName);
+            if (idx !== -1) arr.splice(idx, 1);
+        }
+    }
+}
+
+export async function createWorldInfoBook(name, initialData = { entries: {} }) {
+    const bookName = String(name || '').trim();
+    if (!bookName) throw new Error('Lorebook name cannot be empty');
+
+    const ctx = getSTContext();
+    const existing = getWorldNames();
+    const alreadyExisted = existing.some(n => String(n).toLowerCase() === bookName.toLowerCase());
+    const resolvedName = alreadyExisted
+        ? existing.find(n => String(n).toLowerCase() === bookName.toLowerCase())
+        : bookName;
+
+    if (!alreadyExisted) {
+        let createdViaHost = false;
+        if (typeof ctx.createNewWorldInfo === 'function') {
+            await ctx.createNewWorldInfo(resolvedName, { interactive: false });
+            createdViaHost = true;
+        } else if (typeof _stWorldInfo?.createNewWorldInfo === 'function') {
+            await _stWorldInfo.createNewWorldInfo(resolvedName, { interactive: false });
+            createdViaHost = true;
+        } else if (typeof window !== 'undefined' && typeof window.createNewWorldInfo === 'function') {
+            await window.createNewWorldInfo(resolvedName, { interactive: false });
+            createdViaHost = true;
+        }
+
+        const payload = {
+            entries: (initialData && typeof initialData.entries === 'object') ? { ...initialData.entries } : {},
+            extensions: (initialData && typeof initialData.extensions === 'object') ? { ...initialData.extensions } : {},
+        };
+
+        if (!createdViaHost || Object.keys(payload.entries).length > 0) {
+            await saveWorldInfoBook(resolvedName, payload, true);
+        }
+        _addBookToHostLists(resolvedName);
+        if (typeof ctx.updateWorldInfoList === 'function') {
+            try { await ctx.updateWorldInfoList(); } catch (_) {}
+        }
+    } else if (initialData && initialData.entries && Object.keys(initialData.entries).length > 0) {
+        await saveWorldInfoBook(resolvedName, initialData, true);
+    }
+
+    return { ok: true, name: resolvedName, created: !alreadyExisted, alreadyExisted };
+}
+
+export async function deleteWorldInfoBook(name) {
+    const bookName = String(name || '').trim();
+    if (!bookName) return false;
+    const ctx = getSTContext();
+    try {
+        if (typeof ctx.deleteWorldInfo === 'function') {
+            await ctx.deleteWorldInfo(bookName);
+        } else {
+            const res = await fetch('/api/worldinfo/delete', {
+                method: 'POST',
+                headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name: bookName }),
+            });
+            if (!res.ok && res.status !== 404) return false;
+        }
+        _removeBookFromHostLists(bookName);
+        if (typeof ctx.updateWorldInfoList === 'function') {
+            try { await ctx.updateWorldInfoList(); } catch (_) {}
+        }
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
+
+export function getCharacterLorebookBindings(charOrAvatar) {
+    const char = resolveCharacterEntity(charOrAvatar);
+    if (!char || !char.avatar) return null;
+    const charaFileName = getCharaFilenameForAvatar(char.avatar);
+    const primary = String(char.data?.extensions?.world ?? char.world ?? '').trim();
+    const wiSettings = _getWorldInfoSettingsContainer();
+    const charLore = Array.isArray(wiSettings.charLore) ? wiSettings.charLore : [];
+    const rec = charLore.find(e => e && (e.name === charaFileName || e.name === char.avatar));
+    const extraBooks = Array.isArray(rec?.extraBooks) ? [...rec.extraBooks] : [];
+    return { char, avatar: char.avatar, charaFileName, primary, extraBooks };
+}
+
+function _persistExtraBooksForChar(char, nextExtraBooks) {
+    const ctx = getSTContext();
+    const charaFileName = getCharaFilenameForAvatar(char.avatar);
+    const wiSettings = _getWorldInfoSettingsContainer();
+    if (!Array.isArray(wiSettings.charLore)) wiSettings.charLore = [];
+    const cleanNext = [...new Set((nextExtraBooks || []).map(b => String(b || '').trim()).filter(Boolean))];
+
+    // Remove any existing records under either stem or full avatar name, then re-insert cleanly if non-empty
+    wiSettings.charLore = wiSettings.charLore.filter(e => e && e.name !== charaFileName && e.name !== char.avatar);
+    if (cleanNext.length > 0) {
+        wiSettings.charLore.push({ name: charaFileName, extraBooks: cleanNext });
+    }
+
+    if (typeof _stWorldInfo?.saveWorldInfoSettings === 'function') _stWorldInfo.saveWorldInfoSettings();
+    else if (typeof window !== 'undefined' && typeof window.saveWorldInfoSettings === 'function') window.saveWorldInfoSettings();
+    ctx.saveSettingsDebounced?.();
+    if (typeof _stWorldInfo?.printWorldInfoCharacters === 'function') _stWorldInfo.printWorldInfoCharacters();
+    else if (typeof window !== 'undefined' && typeof window.printWorldInfoCharacters === 'function') window.printWorldInfoCharacters();
+}
+
+async function _persistPrimaryBookForChar(char, nextPrimary) {
+    const worldVal = String(nextPrimary || '').trim();
+    const existingExt = (char.data?.extensions && typeof char.data.extensions === 'object')
+        ? { ...char.data.extensions }
+        : {};
+    existingExt.world = worldVal;
+
+    const mergePayload = {
+        avatar: char.avatar,
+        world: worldVal,
+        data: {
+            extensions: existingExt,
+        },
+    };
+    const res = await fetch('/api/characters/merge-attributes', {
+        method: 'POST',
+        headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify(mergePayload),
+    });
+    if (!res.ok) {
+        const errText = await res.text().catch(() => res.statusText);
+        throw new Error(`Failed to update character primary lorebook: HTTP ${res.status}: ${errText}`);
+    }
+    if (!char.data) char.data = {};
+    char.data.extensions = existingExt;
+    char.world = worldVal;
+    await refreshCharacter(char.avatar);
+}
+
+export async function bindLorebookToCharacter(charOrAvatar, bookName, { slot = 'primary', action = 'bind' } = {}) {
+    const cleanBook = String(bookName || '').trim();
+    if (!cleanBook) throw new Error('Lorebook name is required for character binding');
+    const bindings = getCharacterLorebookBindings(charOrAvatar);
+    if (!bindings) throw new Error(`Target character "${charOrAvatar || '(active)'}" not found`);
+
+    const { char, primary: prevPrimary, extraBooks: prevExtraBooks } = bindings;
+    const normSlot = String(slot || 'primary').toLowerCase() === 'extra' ? 'extra' : 'primary';
+    const normAct = String(action || 'bind').toLowerCase() === 'unbind' ? 'unbind' : 'bind';
+
+    if (normSlot === 'primary') {
+        const nextPrimary = normAct === 'unbind'
+            ? (prevPrimary === cleanBook ? '' : prevPrimary)
+            : cleanBook;
+        await _persistPrimaryBookForChar(char, nextPrimary);
+    } else {
+        const nextExtra = normAct === 'unbind'
+            ? prevExtraBooks.filter(b => b !== cleanBook)
+            : (prevExtraBooks.includes(cleanBook) ? prevExtraBooks : [...prevExtraBooks, cleanBook]);
+        _persistExtraBooksForChar(char, nextExtra);
+    }
+
+    return {
+        ok: true,
+        avatar: char.avatar,
+        charName: char.name || char.avatar,
+        bookName: cleanBook,
+        slot: normSlot,
+        action: normAct,
+        prevPrimary,
+        prevExtraBooks,
+    };
+}
+
+export async function restoreCharacterLorebookBindings(charOrAvatar, { prevPrimary, prevExtraBooks } = {}) {
+    const bindings = getCharacterLorebookBindings(charOrAvatar);
+    if (!bindings) return false;
+    const { char } = bindings;
+    if (prevPrimary !== undefined) {
+        await _persistPrimaryBookForChar(char, prevPrimary);
+    }
+    if (Array.isArray(prevExtraBooks)) {
+        _persistExtraBooksForChar(char, prevExtraBooks);
+    }
+    return true;
 }
 
 export async function uploadUserFile(fileName, content, { isBase64 = false, keepalive = false } = {}) {

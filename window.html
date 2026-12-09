@@ -11,6 +11,7 @@
             <span class="scp-char-badge" id="scp-char-badge"></span>
         </div>
         <div class="scp-header-right">
+            <button class="scp-hbtn" id="scp-dock-mode-btn" title="Switch between Docked Right Sidebar and Floating Window">${I.dockRight}</button>
             <button class="scp-hbtn scp-search-hbtn" id="scp-search-btn" title="Search in chat (Ctrl+F)">${I.search}</button>
             <button class="scp-hbtn scp-hbtn-ghost" id="scp-ghost-btn" title="Toggle Ghost Mode — transparent & click-through">${I.ghost}</button>
             <button class="scp-hbtn scp-hbtn-gear" id="scp-ext-settings-btn" title="Settings">${I.gear}<span class="scp-gear-ov-dot" id="scp-gear-ov-dot" style="display:none"></span></button>
@@ -19,53 +20,41 @@
         </div>
     </div>
 
-    <div class="scp-toolbar">
-        <div class="scp-sess-wrap">
+    <div class="scp-toolbar scp-toolbar--v3">
+        <div class="scp-sess-wrap scp-sess-wrap--wide">
             <div class="scp-sess-dropdown" id="scp-sess-dropdown">
                 <button class="scp-sess-trigger" id="scp-sess-trigger">
+                    <span class="scp-sess-trigger-pin" id="scp-sess-trigger-pin" style="display:none">📌</span>
                     <span class="scp-sess-trigger-name" id="scp-sess-name">Session</span>
                     ${I.chevron}
                 </button>
-                <div class="scp-sess-panel" id="scp-sess-panel">
+                <div class="scp-sess-panel scp-sess-panel--v3" id="scp-sess-panel">
+                    <div class="scp-sess-filters" id="scp-sess-tabs">
+                        <button type="button" class="scp-sess-filter-btn active" data-sess-filter="current">Current</button>
+                        <button type="button" class="scp-sess-filter-btn" data-sess-filter="pinned">Pinned</button>
+                        <button type="button" class="scp-sess-filter-btn" data-sess-filter="all">All</button>
+                    </div>
+                    <div class="scp-sess-search-wrap">
+                        <input type="text" id="scp-sess-search" class="scp-sess-search" placeholder="Filter sessions or linked entities…" autocomplete="off" spellcheck="false">
+                    </div>
                     <div class="scp-sess-list" id="scp-sess-list"></div>
                     <div class="scp-sess-footer">
                         <button class="scp-sess-new-btn" id="scp-new-sess-btn">
                             ${I.plus}<span>New Session</span>
                         </button>
-                        <div style="display:flex;gap:4px;padding:5px 5px 2px;border-top:var(--scp-border)">
-                            <button class="scp-sess-new-btn" id="scp-export-sess-btn" style="color:var(--scp-text-muted);font-size:10px">
-                                <i class="fa-solid fa-file-export"></i><span>Export</span>
-                            </button>
-                            <button class="scp-sess-new-btn" id="scp-import-sess-btn" style="color:var(--scp-text-muted);font-size:10px">
-                                <i class="fa-solid fa-file-import"></i><span>Import</span>
-                            </button>
+                        <div class="scp-sess-footer-actions">
+                            <button class="scp-sess-foot-btn" id="scp-rename-sess-btn" title="Rename active session">${I.edit}<span>Rename</span></button>
+                            <button class="scp-sess-foot-btn" id="scp-export-sess-btn" title="Export active session"><i class="fa-solid fa-file-export"></i><span>Export</span></button>
+                            <button class="scp-sess-foot-btn" id="scp-import-sess-btn" title="Import session JSON"><i class="fa-solid fa-file-import"></i><span>Import</span></button>
+                            <button class="scp-sess-foot-btn scp-sess-foot-danger" id="scp-del-sess-btn" title="Delete active session">${I.trash}<span>Delete</span></button>
                         </div>
                     </div>
                 </div>
             </div>
-            <button class="scp-tbtn" id="scp-rename-sess-btn" title="Rename session">${I.edit}</button>
-            <button class="scp-tbtn scp-tbtn-danger" id="scp-del-sess-btn" title="Delete session">${I.trash}</button>
         </div>
-        <div class="scp-toolbar-sep"></div>
-        <label class="scp-depth-label" title="Main chat messages injected into each request">Ctx</label>
-        <input type="range" id="scp-depth-slider" class="scp-slider scp-depth-slider" min="0" max="100" step="1" value="15">
-        <span class="scp-depth-val scp-depth-clickable" id="scp-depth-val" title="Click to enter exact value">15</span>
-        <div class="scp-toolbar-sep"></div>
-        <div class="scp-pick-wrap">
-            <button class="scp-tbtn" id="scp-pick-btn" title="Pick specific chat messages for context (replaces Ctx slider)">${I.pick}</button>
-            <span class="scp-pick-badge" id="scp-pick-badge" style="display:none"></span>
-        </div>
-        <select id="scp-reasoning-effort-quick" class="scp-toolbar-select" title="Thinking Effort">
-            <option value="follow_st">Think: ST</option>
-            <option value="off">Think: Off</option>
-            <option value="min">Think: Min</option>
-            <option value="low">Think: Low</option>
-            <option value="medium">Think: Med</option>
-            <option value="high">Think: High</option>
-            <option value="max">Think: Max</option>
-        </select>
+        <button class="scp-tbtn scp-pin-btn" id="scp-pin-sess-btn" title="Pin session across chats (keeps this canon session open when you switch characters)">${I.pin}</button>
         <div class="scp-menu-dropdown" id="scp-menu-dropdown">
-            <button class="scp-tbtn" id="scp-menu-trigger" title="Menu">${I.menu}</button>
+            <button class="scp-tbtn" id="scp-menu-trigger" title="Workspace Managers (Characters & Lorebooks)">${I.layers}</button>
             <div class="scp-menu-panel" id="scp-menu-panel">
                 <button class="scp-menu-item" id="scp-menu-lb-item">${I.book}<span>Lorebook Manager</span></button>
                 <button class="scp-menu-item" id="scp-menu-char-item">${I.user}<span>Character Manager</span></button>
@@ -91,21 +80,50 @@
         <button class="scp-stop-btn" id="scp-stop-btn" title="Abort">${I.stop}</button>
     </div>
 
+    <div class="scp-composer-popovers">
+        <div id="scp-composer-popover" class="scp-composer-popover" style="display:none"></div>
+        <div id="scp-token-popover" class="scp-token-popover" style="display:none"></div>
+        <div id="scp-chat-ctx-popover" class="scp-chat-ctx-popover" style="display:none">
+            <div class="scp-chat-pop-row">
+                <label class="scp-depth-label" for="scp-depth-slider" title="Main chat messages injected into each request">Chat History Depth</label>
+                <input type="range" id="scp-depth-slider" class="scp-slider scp-depth-slider" min="0" max="100" step="1" value="15">
+                <span class="scp-depth-val scp-depth-clickable" id="scp-depth-val" title="Click to enter exact value">15</span>
+            </div>
+            <div class="scp-chat-pop-row">
+                <div class="scp-pick-wrap">
+                    <button type="button" class="scp-action-btn" id="scp-pick-btn" title="Pick specific chat messages for context (replaces depth slider)">${I.pick}<span>Pick Messages</span></button>
+                    <span class="scp-pick-badge" id="scp-pick-badge" style="display:none"></span>
+                </div>
+                <select id="scp-reasoning-effort-quick" class="scp-toolbar-select" title="Thinking Effort">
+                    <option value="follow_st">Think: ST</option>
+                    <option value="off">Think: Off</option>
+                    <option value="min">Think: Min</option>
+                    <option value="low">Think: Low</option>
+                    <option value="medium">Think: Med</option>
+                    <option value="high">Think: High</option>
+                    <option value="max">Think: Max</option>
+                </select>
+            </div>
+        </div>
+    </div>
+
     <div class="scp-actions-bar">
         <button class="scp-action-btn" id="scp-inspect-btn" title="View raw context payload">${I.search}<span>Context</span></button>
         <button class="scp-action-btn" id="scp-regen-btn" title="Regenerate last response">${I.refresh}<span>Regen</span></button>
-        <button class="scp-action-btn scp-qp-toggle-action" id="scp-qp-toggle-btn" title="Quick Prompts">${I.lightning}</button>
+        <button class="scp-action-btn scp-qp-toggle-action" id="scp-qp-toggle-btn" title="Quick Prompts (or type / in input)">${I.lightning}</button>
         <button class="scp-action-btn scp-fav-toggle-action" id="scp-fav-btn" title="Starred Messages">${I.star}</button>
         <div class="scp-flex-grow"></div>
-        <span class="scp-token-count" id="scp-token-count" title="Estimated payload tokens"></span>
+        <span class="scp-token-count" id="scp-token-count" title="Click for Token Budget Breakdown"></span>
         <span class="scp-msg-count" id="scp-msg-count"></span>
     </div>
 
     <div class="scp-qp-bar" id="scp-qp-bar"></div>
 
+    <div class="scp-context-tray" id="scp-context-tray"></div>
+
     <div class="scp-input-row">
         <button class="scp-attach-btn" id="scp-attach-btn" title="Attach files or images">${I.paperclip}</button>
-        <textarea id="scp-input" class="scp-input" placeholder="Ask about the roleplay…" rows="1"></textarea>
+        <textarea id="scp-input" class="scp-input" placeholder="Ask Copilot… type @ for context or / for commands" rows="1"></textarea>
         <button class="scp-send-btn" id="scp-send-btn" title="Send (Enter)">${I.send}</button>
     </div>
 

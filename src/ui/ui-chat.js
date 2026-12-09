@@ -1,6 +1,6 @@
 import { I, EXT_DISPLAY, THEME_PRESETS, WIN_ID } from '../constants.js';
 import { state } from '../state.js';
-import { getSettings, saveSettings, getCurrentSession, getActiveSession, saveSessionsToMetadata, addMessage, deleteMsg, truncateAfter, truncateFrom, expandMacros, getEffectiveSettings, getBindingKey, initChatBucket, isBucketForCurrentChat, isMessageStarred, toggleStarMessage } from '../session.js';
+import { getSettings, saveSettings, getCurrentSession, getActiveSession, saveSessionsToMetadata, addMessage, deleteMsg, truncateAfter, truncateFrom, expandMacros, getEffectiveSettings, getBindingKey, initChatBucket, isBucketForCurrentChat, isActiveSessionPinned, isMessageStarred, toggleStarMessage } from '../session.js';
 import { _dbgAdd } from '../utils/util-debug.js';
 import { escHtml, autoResize, showCustomDialog, copyText, createRenderThrottle } from '../utils/util-dom.js';
 import { getCharInfo } from '../utils/util-st.js';
@@ -22,6 +22,7 @@ import { parseToolCallsFromText, getEnabledTools } from '../features/feature-too
 import { postProcessToolCalls } from '../features/feature-tools-ui.js';
 import { recordStat, SM } from '../features/feature-stats.js';
 import { _processAttachmentsBeforeSend, _mergeContent, _renderAttachmentPreviews, _openImageLightbox, _openTextLightbox } from '../features/feature-attachments.js';
+import { shouldUseUnifiedChangesetCard, renderUnifiedChangesetCard } from './changeset-ui.js';
 
 let apiMod = null;
 import('../api.js').then(m => apiMod = m);
@@ -408,6 +409,7 @@ export function _renderMsgBodyContent(msgEl, msg) {
     msgEl.querySelectorAll('.scp-char-creation-card').forEach(c => c.remove());
     msgEl.querySelectorAll('.scp-chat-proposal-card').forEach(c => c.remove());
     msgEl.querySelectorAll('.scp-persona-proposal-card').forEach(c => c.remove());
+    msgEl.querySelectorAll('.scp-changeset-proposal-card').forEach(c => c.remove());
     msgEl.querySelectorAll('.scp-cutoff-banner').forEach(c => c.remove());
     msgEl.querySelectorAll('.scp-msg-hist-wrap').forEach(c => c.remove());
 
@@ -490,11 +492,15 @@ export function _renderMsgBodyContent(msgEl, msg) {
             contentEl.innerHTML = renderMarkdown(getDisplayContent(stripped, settings).content);
             postProcessHTMLBlocks(contentEl);
             
-            if (lbChanges?.length) renderProposalCard(lbChanges, msgEl);
-            if (charChanges?.length) renderCharProposalCard(charChanges, msgEl);
+            if (shouldUseUnifiedChangesetCard({ charChanges, lbChanges, personaChanges })) {
+                renderUnifiedChangesetCard({ charChanges, lbChanges, personaChanges }, msgEl);
+            } else {
+                if (lbChanges?.length) renderProposalCard(lbChanges, msgEl);
+                if (charChanges?.length) renderCharProposalCard(charChanges, msgEl);
+                if (personaChanges?.length) renderPersonaProposalCard(personaChanges, msgEl);
+            }
             if (charCreation) renderCharCreationCard(charCreation, msgEl);
             if (chatChanges?.length) renderChatProposalCard(chatChanges, msgEl);
-            if (personaChanges?.length) renderPersonaProposalCard(personaChanges, msgEl);
             if (presetChanges?.length) renderPresetProposalCard(presetChanges, msgEl);
         } else {
             contentEl.innerHTML = renderMarkdown(getDisplayContent(displayText, settings).content);
@@ -2095,18 +2101,21 @@ export function showGenerationError(err) {
 
 export async function onChatChanged() {
     // CHAT_CHANGED also fires for the same chat (e.g. after chat edits); only a real
-    // switch should cancel a Copilot generation or clear per-chat transient state.
+    // switch should cancel a Copilot generation or clear per-chat transient state—unless pinned.
     const switchedChat = !isBucketForCurrentChat();
-    if (state.generating && switchedChat) {
+    const pinned = isActiveSessionPinned();
+    if (state.generating && switchedChat && !pinned) {
         state.abortController?.abort();
         state.generating = false;
         setGeneratingState(false);
     }
-    if (switchedChat) {
+    if (switchedChat && !pinned) {
         if (state.pendingAttachments?.length) {
             state.pendingAttachments = [];
             _renderAttachmentPreviews();
         }
+    }
+    if (switchedChat) {
         clearLastActiveEntries();
         import('../features/feature-character-manager-ui.js').then(m => m.resetCharManagerOnChatChange?.()).catch(() => {});
     }

@@ -5,8 +5,8 @@ import { escHtml } from '../utils/util-dom.js';
 import { _sanitizeProposedTags, applySearchReplaceToField, _repairJSON, _ensureWrapped } from '../utils/util-text.js';
 import { getTagsForCharacter, getUserPersona, getAuthorsNote } from '../utils/util-st.js';
 import { _getAspectEvolutiaCharFields, _getAspectEvolutiaPersonaFields } from '../integrations/integ-evolutia.js';
-import { createBackup, getBackup } from '../core/backup.js';
-import { refreshCharacter, getActivePersonaId } from '../core/st-bridge.js';
+import { createBackup, getBackup, registerUndoStepHandler } from '../core/backup.js';
+import { refreshCharacter, getActivePersonaId, resolveCharacterEntity } from '../core/st-bridge.js';
 
 export function getEffectiveCharField(settings, k) {
     const ovKey = 'charField_' + k;
@@ -63,7 +63,7 @@ export function getActiveCharacterEntities() {
     }
     return entities;
 }
-function buildSingleCharacterBlock(settings, entity) {
+export function buildSingleCharacterBlock(settings, entity) {
     const ctx = SillyTavern.getContext();
     const { char, id: charId } = entity;
     const d = char.data || {};
@@ -111,7 +111,7 @@ function buildSingleCharacterBlock(settings, entity) {
         }
     }
 
-    if (eff('authors_note')) {
+    if (eff('authors_note') && isMainChar) {
         const an = getAuthorsNote();
         if (an) parts.push(`<authors_note>\n${an}\n</authors_note>`);
     }
@@ -119,6 +119,8 @@ function buildSingleCharacterBlock(settings, entity) {
     if (!parts.length) return '';
     return `<character name="${escHtml(char.name)}">\n${parts.join('\n\n')}\n</character>`;
 }
+
+export const buildSingleCharacterBlockForEntity = buildSingleCharacterBlock;
 
 export function buildCharacterContextBlock(settings) {
     const entities = getActiveCharacterEntities();
@@ -202,56 +204,94 @@ function _levenshtein(a, b) {
     return dp[m][n];
 }
 
-export function resolveCharacterByName(aiName, entities = null) {
-    if (!aiName) return null;
+function _getSessionScopeCharacterEntities() {
     const ctx = SillyTavern.getContext();
-    const list = entities || getActiveCharacterEntities();
-    if (!list.length) return null;
+    const active = getActiveCharacterEntities();
+    const seen = new Set(active.map(e => e.id));
+    const list = [...active];
+    try {
+        const sess = getCurrentSession?.() || null;
+        const wsItems = Array.isArray(sess?.workspace?.items) ? sess.workspace.items : [];
+        for (const it of wsItems) {
+            if (it.type !== 'character' || !it.id || seen.has(it.id)) continue;
+            const c = (ctx.characters || []).find(ch => ch && (ch.avatar === it.id || ch.name === it.id));
+            if (c && !seen.has(c.avatar)) {
+                seen.add(c.avatar);
+                list.push({ id: c.avatar, name: c.name, avatar: c.avatar, char: c, isPersona: false });
+            }
+        }
+    } catch (_) {}
+    return list;
+}
 
-    let found = list.find(e => e.char.name === aiName);
+function _matchCharInList(aiName, list) {
+    if (!aiName || !list?.length) return null;
+    const normAi = aiName.toLowerCase().trim();
+    const stem = s => String(s || '').replace(/\.png$/i, '').toLowerCase().trim();
+
+    let found = list.find(e => e.char.name === aiName || e.char.avatar === aiName);
     if (found) return found.char;
 
-    const normAi = aiName.toLowerCase().trim();
-    found = list.find(e => e.char.name.toLowerCase().trim() === normAi);
+    found = list.find(e => e.char.name?.toLowerCase().trim() === normAi || stem(e.char.avatar) === normAi);
     if (found) return found.char;
 
     found = list.find(e => {
-        const n = e.char.name.toLowerCase().trim();
-        return n.includes(normAi) || normAi.includes(n);
+        const n = (e.char.name || '').toLowerCase().trim();
+        return n && (n.includes(normAi) || normAi.includes(n));
     });
     if (found) return found.char;
 
-    if (list.length === 1) {
-        const userName = (ctx.name1 || '').toLowerCase().trim();
-        if (normAi !== userName) return list[0].char;
-    }
-
     let best = null, bestDist = Infinity;
     for (const e of list) {
-        const dist = _levenshtein(normAi, e.char.name.toLowerCase().trim());
+        const dist = _levenshtein(normAi, (e.char.name || '').toLowerCase().trim());
         if (dist < bestDist) { bestDist = dist; best = e.char; }
     }
     if (best && bestDist <= 2) return best;
+    return null;
+}
+
+export function resolveCharacterByName(aiName, entities = null, { allowGlobal = true } = {}) {
+    if (!aiName) return null;
+    const ctx = SillyTavern.getContext();
+    const scopedList = entities || _getSessionScopeCharacterEntities();
+
+    const scopedMatch = _matchCharInList(aiName, scopedList);
+    if (scopedMatch) return scopedMatch;
+
+    if (!entities && allowGlobal && Array.isArray(ctx.characters) && ctx.characters.length) {
+        const globalEntities = ctx.characters
+            .filter(c => c && c.avatar)
+            .map(c => ({ id: c.avatar, name: c.name, avatar: c.avatar, char: c, isPersona: false }));
+        const globalMatch = _matchCharInList(aiName, globalEntities);
+        if (globalMatch) return globalMatch;
+    }
+
+    const normAi = aiName.toLowerCase().trim();
+    if (scopedList.length === 1 && (!Array.isArray(ctx.characters) || ctx.characters.length <= 1)) {
+        const userName = (ctx.name1 || '').toLowerCase().trim();
+        if (normAi !== userName) return scopedList[0].char;
+    }
 
     return null;
 }
 
 export function groupChangesByCharacter(changes) {
     const ctx = SillyTavern.getContext();
-    const entities = getActiveCharacterEntities();
+    const scopedEntities = _getSessionScopeCharacterEntities();
+    const allCharsCount = Array.isArray(ctx.characters) ? ctx.characters.length : scopedEntities.length;
     const groups = new Map();
 
     for (const change of changes) {
-        let resolvedChar = change.char ? resolveCharacterByName(change.char, entities) : null;
-        if (!resolvedChar && change.char && entities.length > 1 && change.field !== 'user_persona') {
-            // Guessing in a group chat could write one member's text into another member's card.
+        let resolvedChar = change.char ? resolveCharacterByName(change.char, null, { allowGlobal: true }) : null;
+        if (!resolvedChar && change.char && (scopedEntities.length > 1 || allCharsCount > 1) && change.field !== 'user_persona') {
+            // Never guess when multiple characters exist—writing into the wrong card corrupts canon.
             _dbgAdd('CHAR_ROUTE_UNRESOLVED', { char: change.char, field: change.field });
-            if (typeof toastr !== 'undefined') toastr.warning(`[CharEdit] No group member named "${escHtml(change.char)}"; skipped its "${escHtml(change.field)}" change.`, EXT_DISPLAY, { timeOut: 8000 });
+            if (typeof toastr !== 'undefined') toastr.warning(`[CharEdit] No character named "${escHtml(change.char)}"; skipped its "${escHtml(change.field)}" change.`, EXT_DISPLAY, { timeOut: 8000 });
             continue;
         }
         if (!resolvedChar) {
-            if (entities.length === 1) resolvedChar = entities[0].char;
-            else resolvedChar = ctx.characters?.[ctx.characterId] || entities[0]?.char || null;
+            if (scopedEntities.length === 1) resolvedChar = scopedEntities[0].char;
+            else resolvedChar = ctx.characters?.[ctx.characterId] || scopedEntities[0]?.char || null;
         }
         if (!resolvedChar) continue;
         const key = resolvedChar.avatar;
@@ -1239,6 +1279,12 @@ export async function undoCardEdit(char, backupId) {
         return false;
     }
 }
+
+registerUndoStepHandler('card', async (step) => {
+    const char = resolveCharacterEntity(step?.avatar);
+    if (!char || !step?.backupId) return false;
+    return await undoCardEdit(char, step.backupId);
+});
 
 export async function saveCharacterField(char, fieldId, newValue) {
     const ctx = SillyTavern.getContext();

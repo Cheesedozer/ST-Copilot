@@ -20,7 +20,17 @@
             <div class="scp-lb-sidebar">
                 <div class="scp-lb-sidebar-header">
                     <span class="scp-lb-sidebar-title">Lorebooks</span>
-                    <button class="scp-tbtn" id="scp-lb-refresh" title="Refresh list">${I.refresh}</button>
+                    <div style="display:flex;gap:4px;align-items:center">
+                        <button class="scp-tbtn" id="scp-lb-new-book" title="Create a new lorebook file">${I.plus}</button>
+                        <button class="scp-tbtn" id="scp-lb-refresh" title="Refresh list">${I.refresh}</button>
+                    </div>
+                </div>
+                <div class="scp-char-sidebar-tools">
+                    <div class="scp-mgr-scope-tabs" id="scp-lb-scope-tabs">
+                        <button type="button" class="scp-mgr-scope-btn active" data-scope="active">Active</button>
+                        <button type="button" class="scp-mgr-scope-btn" data-scope="all">All Books</button>
+                    </div>
+                    <input type="text" id="scp-lb-book-search" class="scp-mgr-search" placeholder="Filter lorebooks…" autocomplete="off" spellcheck="false">
                 </div>
                 <div class="scp-lb-book-list" id="scp-lb-book-list">
                     <div class="scp-lb-loading">Loading…</div>

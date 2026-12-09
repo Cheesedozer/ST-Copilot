@@ -9,10 +9,13 @@ import {
     stripLBChangesBlock, resolveLBChangeTarget, applyLBChangesEngine,
     undoLorebookEdit, wiCache, lastActiveEntries,
 } from './feature-lorebook-engine.js';
-import { getActivePersonaId, getHostWorldInfoModule, getHostUtilsModule } from '../core/st-bridge.js';
+import { getActivePersonaId, getHostWorldInfoModule, getHostUtilsModule, getWorldNames, createWorldInfoBook } from '../core/st-bridge.js';
+import { createChangeset, undoChangeset } from '../core/backup.js';
+import { attachToWorkspace, getEffectiveWorkspaceItems, attachWorkspaceItem, setWorkspaceItemMode, detachWorkspaceItem } from '../core/workspace.js';
 import { applySearchReplaceToField } from '../utils/util-text.js';
 import { openTextDiffModal } from '../utils/util-diff.js';
 import { createGroupedProposalCard } from '../ui/proposal-card.js';
+import { renderContextPills } from '../ui/ui-composer.js';
 
 import { applyCustomTheme, bringWindowToFront } from '../ui/ui-window.js';
 import { updateMsgCount, scrollToBottom, _renderMsgBodyContent, addHistoryToSwipe } from '../ui/ui-chat.js';
@@ -156,12 +159,30 @@ export function logLBHistoryChanges(changes, statusStr, afterMsgId = null) {
     if (!changes || !changes.length) return;
     try {
         const session = getCurrentSession();
-        const icons = { add: '✚', edit: '✎', update: '⚙', bulk_update: '⚙', patch: '✂', prepend: '⬆', append: '⬇', delete: '✕' };
+        const icons = {
+            create_book: '📚',
+            bind_character: '🔗',
+            unbind_character: '⛓️‍💥',
+            add: '✚',
+            edit: '✎',
+            update: '⚙',
+            bulk_update: '⚙',
+            patch: '✂',
+            prepend: '⬆',
+            append: '⬇',
+            delete: '✕',
+        };
         const statusIcon = statusStr === 'Accepted' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
         const actionText = statusStr === 'Accepted' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED (ignored)');
 
         const newLines = changes.map(c => {
             const act = (c.action || 'edit').toUpperCase();
+            if (c.action === 'create_book') {
+                return `${statusIcon} **${actionText}**: 📚 CREATE_BOOK \`${escHtml(c.worldName || '?')}\``;
+            }
+            if (c.action === 'bind_character' || c.action === 'unbind_character') {
+                return `${statusIcon} **${actionText}**: 🔗 ${act} \`${escHtml(c.worldName || '?')}\` (${escHtml(c.slot || 'primary')}) ↔ ${escHtml(c.character || '?')}`;
+            }
             const label = c.action === 'bulk_update'
                 ? `${(c.uids || []).length} entries`
                 : `"${escHtml(c.name || c.originalName || `Entry #${c.uid ?? '?'}`)}"`;
@@ -183,6 +204,11 @@ export async function applyLBChanges(changes, afterMsgId = null) {
             toastr.warning(`[LB] ${f.error}`, EXT_DISPLAY, { timeOut: 8000 });
         }
     }
+    if (result.createdBooks?.length) {
+        for (const bn of result.createdBooks) {
+            try { attachToWorkspace({ type: 'lorebook', id: bn, label: bn, mode: 'index' }); } catch (_) {}
+        }
+    }
     if (result.applied.length > 0) {
         recordStat(SM.lb, result.applied.length);
         logLBHistoryChanges(result.applied.map(a => a.change), 'Accepted', afterMsgId);
@@ -192,6 +218,15 @@ export async function applyLBChanges(changes, afterMsgId = null) {
 
 function _summarizeLBChange(c) {
     const parts = [];
+    if (c.action === 'create_book') {
+        parts.push('New World Info file');
+        return parts.join(' · ');
+    }
+    if (c.action === 'bind_character' || c.action === 'unbind_character') {
+        parts.push(`Character: ${c.character || '?'}`);
+        parts.push(`slot: ${c.slot || 'primary'}`);
+        return parts.join(' · ');
+    }
     if (c.worldName) parts.push(`in ${getDisplayName(c.worldName)}`);
     if (c.action === 'bulk_update') {
         parts.push(`UIDs: ${(c.uids || []).slice(0, 8).join(', ')}${(c.uids || []).length > 8 ? ` (+${c.uids.length - 8})` : ''}`);
@@ -212,6 +247,15 @@ function _summarizeLBChange(c) {
 }
 
 function _previewLBChange(c) {
+    if (c.action === 'create_book') {
+        return `Create new standalone lorebook "${c.worldName}"`;
+    }
+    if (c.action === 'bind_character') {
+        return `Bind "${c.worldName}" to ${c.character} (${c.slot || 'primary'} slot)`;
+    }
+    if (c.action === 'unbind_character') {
+        return `Unbind "${c.worldName}" from ${c.character} (${c.slot || 'primary'} slot)`;
+    }
     if (c.action === 'bulk_update') {
         const setStr = Object.entries(c.set || {}).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join(', ');
         return `Apply to ${(c.uids || []).length} entries: ${setStr}`;
@@ -235,6 +279,9 @@ export function renderProposalCard(changes, msgEl) {
     document.querySelector(`.scp-lb-proposal-card[data-for="${msgId}"]`)?.remove();
 
     const actionLabels = {
+        create_book: '+ Book',
+        bind_character: '🔗 Bind',
+        unbind_character: 'Unbind',
         add: '+ Add',
         edit: '✎ Edit',
         update: '⚙ Update',
@@ -247,9 +294,11 @@ export function renderProposalCard(changes, msgEl) {
 
     const items = changes.map((c, idx) => {
         const copy = { ...c };
-        const title = copy.action === 'bulk_update'
-            ? `Bulk update (${(copy.uids || []).length} entries)`
-            : (copy.name || copy.originalName || `Entry #${copy.uid ?? '?'}`);
+        let title = copy.name || copy.originalName || `Entry #${copy.uid ?? '?'}`;
+        if (copy.action === 'bulk_update') title = `Bulk update (${(copy.uids || []).length} entries)`;
+        else if (copy.action === 'create_book') title = `Create Lorebook: ${copy.worldName}`;
+        else if (copy.action === 'bind_character') title = `Bind "${copy.worldName}" → ${copy.character}`;
+        else if (copy.action === 'unbind_character') title = `Unbind "${copy.worldName}" × ${copy.character}`;
         return {
             id: `lb_${idx}`,
             action: copy.action || 'edit',
@@ -275,9 +324,8 @@ export function renderProposalCard(changes, msgEl) {
         saveSessionsToMetadata();
     };
 
-    // Track remaining pending changes & book backups for 1-click Undo.
+    // Track remaining pending changes & transactional undo steps for 1-click Undo.
     let pendingSet = new Set(items.map(it => it.id));
-    let lastBackupsByBook = {};
 
     const card = createGroupedProposalCard({
         cardClass: 'scp-lb-proposal-card',
@@ -309,6 +357,38 @@ export function renderProposalCard(changes, msgEl) {
                 row.append(lbl, el);
                 return row;
             };
+            if (c.action === 'create_book') {
+                const bnInp = document.createElement('input');
+                bnInp.type = 'text';
+                bnInp.className = 'scp-lb-pe-input';
+                bnInp.value = c.worldName || '';
+                bnInp.addEventListener('input', () => { c.worldName = bnInp.value; });
+                container.appendChild(mkRow('Book Name', bnInp));
+                return;
+            }
+            if (c.action === 'bind_character' || c.action === 'unbind_character') {
+                const bnInp = document.createElement('input');
+                bnInp.type = 'text';
+                bnInp.className = 'scp-lb-pe-input';
+                bnInp.value = c.worldName || '';
+                bnInp.addEventListener('input', () => { c.worldName = bnInp.value; });
+                const chInp = document.createElement('input');
+                chInp.type = 'text';
+                chInp.className = 'scp-lb-pe-input';
+                chInp.value = c.character || '';
+                chInp.addEventListener('input', () => { c.character = chInp.value; });
+                const slotSel = document.createElement('select');
+                slotSel.className = 'scp-lb-pe-input';
+                ['primary', 'extra'].forEach(s => {
+                    const o = document.createElement('option');
+                    o.value = s; o.textContent = s === 'primary' ? 'Primary Lorebook' : 'Additional Lorebook (Extra)';
+                    if ((c.slot || 'primary') === s) o.selected = true;
+                    slotSel.appendChild(o);
+                });
+                slotSel.addEventListener('change', () => { c.slot = slotSel.value; });
+                container.append(mkRow('Lorebook', bnInp), mkRow('Character', chInp), mkRow('Slot', slotSel));
+                return;
+            }
 
             const activeBooks = getActiveLorebookNames();
             const bookSelect = document.createElement('select');
@@ -457,8 +537,9 @@ export function renderProposalCard(changes, msgEl) {
             const remaining = items.filter(it => pendingSet.has(it.id)).map(it => it.data);
             syncPendingToMessage(remaining);
 
-            lastBackupsByBook = { ...lastBackupsByBook, ...(res.backupsByBook || {}) };
-            const backupKeys = Object.keys(lastBackupsByBook);
+            const csId = res.undoSteps?.length
+                ? createChangeset(`Lorebook batch (${appliedItems.length})`, res.undoSteps)
+                : null;
             if (appliedItems.length > 0) {
                 toastr.success(`[LB] Applied ${appliedItems.length} change${appliedItems.length === 1 ? '' : 's'}.`, EXT_DISPLAY);
             }
@@ -466,21 +547,15 @@ export function renderProposalCard(changes, msgEl) {
             return {
                 applied: appliedItems,
                 failed: failedItems,
-                backupId: backupKeys.length ? JSON.stringify(lastBackupsByBook) : null,
+                backupId: csId,
             };
         },
-        onUndo: async (backupToken) => {
-            let map = {};
-            try { map = JSON.parse(backupToken); } catch (_) { return false; }
-            let allOk = true;
-            for (const [bookName, bId] of Object.entries(map)) {
-                const ok = await undoLorebookEdit(bookName, bId);
-                if (!ok) allOk = false;
-            }
-            if (allOk) {
+        onUndo: async (changesetId) => {
+            const res = await undoChangeset(changesetId);
+            if (res.ok) {
                 toastr.info('[LB] Reverted lorebook changes from backup.', EXT_DISPLAY);
             }
-            return allOk;
+            return res.ok;
         },
         onDismiss: () => {
             const dismissed = items.filter(it => pendingSet.has(it.id)).map(it => it.data);
@@ -539,33 +614,57 @@ export function _applyLBBookCheckState(item, name, s) {
     }
 }
 
+let _lbScope = 'active'; // 'active' | 'all'
+let _lbBookSearch = '';
+
+function _getBookWorkspaceMode(bookName) {
+    const sess = getCurrentSession();
+    const ws = getEffectiveWorkspaceItems(sess);
+    const found = ws.find(it => it.type === 'lorebook' && it.id === bookName);
+    return found ? found.mode : null;
+}
+
 export async function refreshLorebookList() {
     const listEl = document.getElementById('scp-lb-book-list');
     if (!listEl) return;
     const ctx = SillyTavern.getContext();
     if (typeof ctx.updateWorldInfoList === 'function') ctx.updateWorldInfoList().catch(() => {});
+
+    document.querySelectorAll('#scp-lb-scope-tabs .scp-mgr-scope-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.scope === _lbScope);
+    });
+
     const activeNamesArray = getActiveLorebookNames();
+    const activeSet = new Set(activeNamesArray);
+    const wsBooks = getEffectiveWorkspaceItems(getCurrentSession())
+        .filter(it => it.type === 'lorebook' && it.id)
+        .map(it => it.id);
+    const allBooks = _lbScope === 'all'
+        ? [...new Set([...activeNamesArray, ...wsBooks, ...getWorldNames()])]
+        : [...new Set([...activeNamesArray, ...wsBooks])];
+
+    const q = _lbBookSearch.trim().toLowerCase();
+    const visibleNames = q
+        ? allBooks.filter(n => getDisplayName(n).toLowerCase().includes(q) || n.toLowerCase().includes(q))
+        : allBooks;
+
     const s = getSettings();
     listEl.innerHTML = '';
-    
-    if (!activeNamesArray.length) {
-        listEl.innerHTML = '<div class="scp-lb-loading">No active lorebooks found.<br><small style="opacity:.5">Link one to the character or select globally.</small></div>';
+
+    if (!visibleNames.length) {
+        listEl.innerHTML = `<div class="scp-lb-loading">${q ? 'No lorebooks match that filter.' : (_lbScope === 'active' ? 'No active lorebooks found.<br><small style="opacity:.5">Switch to "All Books" or click + to create a new lorebook.</small>' : 'No lorebooks installed yet.<br><small style="opacity:.5">Click + above to create one.</small>')}</div>`;
         return;
     }
-    
-    await Promise.all(activeNamesArray.map(name => fetchWorldInfoBook(name)));
-    
+
+    await Promise.all(visibleNames.slice(0, 40).map(name => fetchWorldInfoBook(name).catch(() => null)));
+
     const ST_WorldInfo = getHostWorldInfoModule();
     const ST_Utils = getHostUtilsModule();
 
-    // (G)
     const globalBooks = ST_WorldInfo?.selected_world_info || (ctx.worldInfoSettings?.globalSelect || []);
-
-    // (Ch)
     const chatMetadata = window.chat_metadata || ctx.chatMetadata || {};
     const chatBook = chatMetadata.world_info || null;
 
-    // (P)
     const pu = window.power_user || ctx.powerUserSettings || {};
     let personaBook = pu.persona_description_lorebook || null;
     if (!personaBook) {
@@ -575,7 +674,6 @@ export async function refreshLorebookList() {
         }
     }
 
-    // (C) - Active character (or active group members) only, avoiding O(all characters) scans
     const charBooks = new Set();
     const chars = window.characters || ctx.characters || [];
     const targetIndices = [];
@@ -605,43 +703,60 @@ export async function refreshLorebookList() {
 
     const getSourceInfo = (name) => {
         if (name === EMBEDDED_BOOK_KEY) return { cls: 'scp-lb-src-character', label: 'C', title: 'Embedded Character Lorebook' };
-        
         if (name === chatBook) return { cls: 'scp-lb-src-chat', label: 'Ch', title: 'Chat Lorebook' };
         if (name === personaBook) return { cls: 'scp-lb-src-persona', label: 'P', title: 'Persona Lorebook' };
         if (charBooks.has(name)) return { cls: 'scp-lb-src-character', label: 'C', title: 'Character Lorebook (Primary or Additional)' };
         if (globalBooks.includes(name)) return { cls: 'scp-lb-src-global', label: 'G', title: 'Global Lorebook' };
-
-        return { cls: 'scp-lb-src-global', label: 'G', title: 'Global Lorebook' };
+        return { cls: 'scp-lb-src-unbound', label: 'U', title: 'Unbound Installed Lorebook' };
     };
 
     const frag = document.createDocumentFragment();
-    for (const name of activeNamesArray) {
+    for (const name of visibleNames) {
         const displayName = getDisplayName(name);
         const isSelected = s.lorebookSelectedBooks.includes(name);
         const isExcluded = (s.lorebookExcludedBooks || []).includes(name);
         const item = document.createElement('div');
         item.className = `scp-lb-book-item${isSelected ? ' selected' : ''}${isExcluded ? ' lb-excluded' : ''}${state.lbActiveBook === name ? ' lb-book-open' : ''}`;
         item.dataset.name = name;
-        
+
         const cached = wiCache[name];
         const entryCount = cached ? Object.keys(cached.entries || {}).length : '…';
-        
+
         const srcInfo = getSourceInfo(name);
         const checkState = isSelected ? 'checked' : isExcluded ? 'excluded' : '';
-        
+        const wsMode = _getBookWorkspaceMode(name);
+
         item.innerHTML = `
             <div class="scp-lb-book-check${checkState ? ' ' + checkState : ''}" data-book="${escHtml(name)}"></div>
             <div class="scp-lb-book-info">
                 <span class="scp-lb-book-name">${escHtml(displayName)}</span>
                 <span class="scp-lb-book-meta">${entryCount} entries</span>
             </div>
-            <span class="scp-lb-src-badge ${srcInfo.cls}" title="${srcInfo.title}" style="margin-left: auto;">${srcInfo.label}</span>`;
-            
+            <button type="button" class="scp-mgr-ws-pill${wsMode ? ` scp-mgr-ws-pill--${wsMode}` : ''}" title="${wsMode ? `In session workspace (${wsMode}) — click to cycle` : 'Attach lorebook to active session workspace'}">${wsMode === 'full' ? 'Full' : wsMode === 'index' ? 'Idx' : wsMode === 'muted' ? 'Mute' : '+ Sess'}</button>
+            <span class="scp-lb-src-badge ${srcInfo.cls}" title="${srcInfo.title}">${srcInfo.label}</span>`;
+
         item.querySelector('.scp-lb-book-check').addEventListener('click', e => { e.stopPropagation(); toggleLorebookSelection(name); });
+        item.querySelector('.scp-mgr-ws-pill').addEventListener('click', e => {
+            e.stopPropagation();
+            const sess = getCurrentSession();
+            const cur = _getBookWorkspaceMode(name);
+            if (!cur) {
+                attachWorkspaceItem(sess, { type: 'lorebook', id: name, label: displayName, mode: 'index' });
+            } else if (cur === 'index') {
+                setWorkspaceItemMode(sess, 'lorebook', name, 'full');
+            } else if (cur === 'full') {
+                if (activeSet.has(name)) setWorkspaceItemMode(sess, 'lorebook', name, 'index');
+                else detachWorkspaceItem(sess, 'lorebook', name);
+            } else {
+                setWorkspaceItemMode(sess, 'lorebook', name, 'index');
+            }
+            renderContextPills();
+            refreshLorebookList();
+        });
         item.addEventListener('click', () => viewLorebookEntries(name));
         frag.appendChild(item);
     }
-    
+
     listEl.appendChild(frag);
     updateLBFooterInfo();
 }
@@ -892,7 +1007,41 @@ export function updateLBFooterInfo() {
 
 export function setupLorebookManagerListeners() {
     document.getElementById('scp-lb-close')?.addEventListener('click', closeLorebookManager);
-    
+
+    document.querySelectorAll('#scp-lb-scope-tabs .scp-mgr-scope-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            _lbScope = btn.dataset.scope || 'active';
+            refreshLorebookList();
+        });
+    });
+
+    document.getElementById('scp-lb-book-search')?.addEventListener('input', e => {
+        _lbBookSearch = e.target.value || '';
+        refreshLorebookList();
+    });
+
+    document.getElementById('scp-lb-new-book')?.addEventListener('click', async () => {
+        const name = await showCustomDialog({
+            type: 'prompt',
+            title: 'Create New Lorebook',
+            message: 'Enter a name for the new World Info lorebook:',
+            placeholder: 'e.g. Guild Codex',
+        });
+        if (!name || !name.trim()) return;
+        try {
+            const res = await createWorldInfoBook(name.trim(), { entries: {}, extensions: {} });
+            delete wiCache[res.name];
+            attachToWorkspace({ type: 'lorebook', id: res.name, label: res.name, mode: 'index' });
+            renderContextPills();
+            _lbScope = 'all';
+            await refreshLorebookList();
+            await viewLorebookEntries(res.name);
+            toastr.success(`Lorebook "${res.name}" created and attached to session.`, EXT_DISPLAY);
+        } catch (err) {
+            toastr.error(`Failed to create lorebook: ${err?.message || err}`, EXT_DISPLAY);
+        }
+    });
+
     document.getElementById('scp-lb-refresh')?.addEventListener('click', async () => {
         Object.keys(wiCache).forEach(k => delete wiCache[k]);
         await refreshLorebookList();

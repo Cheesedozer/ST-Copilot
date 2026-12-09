@@ -1,8 +1,15 @@
 import { EXT_DISPLAY, EMBEDDED_BOOK_KEY, DEFAULT_LB_MANAGE_PROMPT, LB_FORMAT_BLOCK } from '../constants.js';
 import { getSettings, getActiveSession, expandMacros } from '../session.js';
 import { _dbgAdd } from '../utils/util-debug.js';
-import { getHostWorldInfoModule, getHostUtilsModule, createWorldInfoEntry as bridgeCreateWIEntry } from '../core/st-bridge.js';
-import { createBackup, getBackup } from '../core/backup.js';
+import {
+    getHostWorldInfoModule,
+    getHostUtilsModule,
+    createWorldInfoEntry as bridgeCreateWIEntry,
+    createWorldInfoBook,
+    deleteWorldInfoBook,
+    bindLorebookToCharacter,
+} from '../core/st-bridge.js';
+import { createBackup, getBackup, registerUndoStepHandler } from '../core/backup.js';
 import { _repairJSON, applySearchReplaceToField } from '../utils/util-text.js';
 
 export const wiCache = {};
@@ -339,6 +346,14 @@ export async function buildLorebookContextBlock(settings) {
     lastActiveEntries = [];
     const selectedBooks = settings.lorebookSelectedBooks || [];
     const excludedBooks = new Set(settings.lorebookExcludedBooks || []);
+    try {
+        const activeSess = getActiveSession(false);
+        for (const it of (activeSess?.workspace?.items || [])) {
+            if (it?.type === 'lorebook' && it.mode === 'muted' && it.id) {
+                excludedBooks.add(it.id);
+            }
+        }
+    } catch (_) {}
     const overrides = settings.lorebookEntryOverrides || {};
     const loadedBooks = {};
     const _activeNamesSet = new Set(getActiveLorebookNames());
@@ -468,14 +483,20 @@ export async function buildLorebookContextBlock(settings) {
 export function buildLBAIInstructions(settings) {
     if (!settings.lorebookAIManageEnabled) return '';
     const excludedBooks = new Set(settings.lorebookExcludedBooks || []);
-    // Include ALL active non-excluded lorebooks (even when 0 entries triggered in this turn)
-    // plus any books from lastActiveEntries so Copilot always knows exact book names.
+    const wsItems = Array.isArray(getActiveSession(false)?.workspace?.items) ? getActiveSession(false).workspace.items : [];
+    const wsBooks = wsItems
+        .filter(it => it && it.type === 'lorebook' && it.mode !== 'muted' && it.id && !excludedBooks.has(it.id))
+        .map(it => getDisplayName(it.id));
+
+    // Include ALL active non-excluded lorebooks (even when 0 entries triggered in this turn),
+    // workspace-attached lorebooks, plus any books from lastActiveEntries so Copilot always knows exact book names.
     const activeSet = new Set([
         ...getActiveLorebookNames().filter(b => !excludedBooks.has(b)).map(b => getDisplayName(b)),
+        ...wsBooks,
         ...lastActiveEntries.filter(e => !excludedBooks.has(e.bookName)).map(e => e.displayName || e.bookName),
     ]);
     const activeBooks = [...activeSet];
-    const activeBooksStr = activeBooks.length > 0 ? activeBooks.map(b => `"${b}"`).join(', ') : 'None';
+    const activeBooksStr = activeBooks.length > 0 ? activeBooks.map(b => `"${b}"`).join(', ') : 'None (you may still discover books with list_all_lorebooks or create a new one with create_book)';
     
     let rawPrompt = settings.lorebookManagePrompt || DEFAULT_LB_MANAGE_PROMPT;
     
@@ -502,9 +523,25 @@ export function _parseLBDiffPatch(str) {
 export function _sanitizeLBChanges(changes) {
     if (!Array.isArray(changes)) return null;
     const valid = [];
-    for (const c of changes) {
-        if (!c || typeof c !== 'object') continue;
-        if (!['add', 'edit', 'update', 'bulk_update', 'patch', 'prepend', 'append', 'delete'].includes(c.action)) continue;
+    for (const raw of changes) {
+        if (!raw || typeof raw !== 'object') continue;
+        const c = { ...raw };
+        if (!['create_book', 'bind_character', 'unbind_character', 'add', 'edit', 'update', 'bulk_update', 'patch', 'prepend', 'append', 'delete'].includes(c.action)) continue;
+
+        if (c.action === 'create_book') {
+            c.worldName = String(c.worldName || c.name || c.book || '').trim();
+            if (!c.worldName) continue;
+            valid.push(c);
+            continue;
+        }
+        if (c.action === 'bind_character' || c.action === 'unbind_character') {
+            c.worldName = String(c.worldName || c.book || c.lorebook || '').trim();
+            c.character = String(c.character || c.char || c.avatar || '').trim();
+            c.slot = String(c.slot || 'primary').toLowerCase() === 'extra' ? 'extra' : 'primary';
+            if (!c.worldName || !c.character) continue;
+            valid.push(c);
+            continue;
+        }
         if (c.action === 'bulk_update') {
             if (!c.worldName || !Array.isArray(c.uids) || !c.uids.length || !c.set || typeof c.set !== 'object') continue;
             valid.push(c);
@@ -919,16 +956,61 @@ function _findEntryInBook(data, change) {
  */
 export async function applyLBChangesEngine(changes, { createMissingBook = true } = {}) {
     if (!Array.isArray(changes) || !changes.length) {
-        return { applied: [], failed: [], backupsByBook: {} };
+        return { applied: [], failed: [], backupsByBook: {}, createdBooks: [], bindingChanges: [], undoSteps: [] };
     }
 
-    // Group changes by resolved book name (preserving input order per book).
-    const grouped = new Map();
+    const createBookOps = [];
+    const entryOps = [];
+    const bindOps = [];
     const failed = [];
-    const activeBooks = getActiveLorebookNames();
+    const applied = [];
+    const backupsByBook = {};
+    const createdBooks = [];
+    const bindingChanges = [];
+    const undoSteps = [];
 
     for (const rawChange of changes) {
         const change = { ...rawChange };
+        if (change.action === 'create_book') {
+            createBookOps.push(change);
+        } else if (change.action === 'bind_character' || change.action === 'unbind_character') {
+            bindOps.push(change);
+        } else {
+            entryOps.push(change);
+        }
+    }
+
+    // 1) Create new lorebook files FIRST so subsequent `add` and `bind_character` ops can target them
+    for (const change of createBookOps) {
+        const bookName = String(change.worldName || change.name || '').trim();
+        if (!bookName) {
+            failed.push({ change, bookName: '', error: 'Missing worldName for create_book' });
+            continue;
+        }
+        try {
+            const res = await createWorldInfoBook(bookName, { entries: {}, extensions: {} });
+            delete wiCache[res.name];
+            if (res.created) {
+                createdBooks.push(res.name);
+                undoSteps.push({ kind: 'lorebook_created', bookName: res.name });
+            }
+            applied.push({
+                change: { ...change, worldName: res.name },
+                bookName: res.name,
+                summary: res.created
+                    ? `CREATE_BOOK "${res.name}"`
+                    : `CREATE_BOOK "${res.name}" (already existed)`,
+            });
+        } catch (err) {
+            failed.push({ change, bookName, error: err?.message || String(err) });
+        }
+    }
+
+    // 2) Group entry operations by resolved book name (preserving input order per book)
+    const grouped = new Map();
+    const activeBooks = getActiveLorebookNames();
+
+    for (const change of entryOps) {
         let bookName = change.worldName || '';
         if (bookName === getDisplayName(EMBEDDED_BOOK_KEY)) bookName = EMBEDDED_BOOK_KEY;
         if (!bookName && activeBooks.length === 1) bookName = activeBooks[0];
@@ -944,16 +1026,18 @@ export async function applyLBChangesEngine(changes, { createMissingBook = true }
         grouped.get(bookName).push(change);
     }
 
-    const applied = [];
-    const backupsByBook = {};
-
     for (const [bookName, bookChanges] of grouped.entries()) {
         await withBookLock(bookName, async () => {
-            // Ensure missing target book exists if any non-delete op targets it.
             delete wiCache[bookName];
             let data = await fetchWorldInfoBook(bookName);
+            let autoCreatedHere = false;
             if (!data && createMissingBook && bookChanges.some(c => c.action !== 'delete')) {
-                await bindNewLorebookToCharacter(bookName);
+                const createRes = await createWorldInfoBook(bookName, { entries: {}, extensions: {} });
+                if (createRes.created) {
+                    autoCreatedHere = true;
+                    createdBooks.push(createRes.name);
+                    undoSteps.push({ kind: 'lorebook_created', bookName: createRes.name });
+                }
                 delete wiCache[bookName];
                 data = await fetchWorldInfoBook(bookName);
                 if (!data) data = { entries: {}, extensions: {} };
@@ -1080,6 +1164,9 @@ export async function applyLBChangesEngine(changes, { createMissingBook = true }
                 try {
                     await saveWorldInfoBook(bookName, data);
                     backupsByBook[bookName] = backupId;
+                    if (!autoCreatedHere && !createdBooks.includes(bookName)) {
+                        undoSteps.push({ kind: 'lorebook_edit', bookName, backupId });
+                    }
                     applied.push(...bookApplied);
                 } catch (e) {
                     for (const item of bookApplied) {
@@ -1090,7 +1177,34 @@ export async function applyLBChangesEngine(changes, { createMissingBook = true }
         });
     }
 
-    return { applied, failed, backupsByBook };
+    // 3) Character-Lorebook bindings LAST (so newly created books exist and card binds cleanly)
+    for (const change of bindOps) {
+        const bookName = String(change.worldName || change.book || '').trim();
+        const character = String(change.character || change.char || change.avatar || '').trim();
+        const slot = String(change.slot || 'primary').toLowerCase() === 'extra' ? 'extra' : 'primary';
+        const bindAction = change.action === 'unbind_character' ? 'unbind' : 'bind';
+        try {
+            const res = await bindLorebookToCharacter(character, bookName, { slot, action: bindAction });
+            bindingChanges.push(res);
+            undoSteps.push({
+                kind: 'lorebook_binding',
+                avatar: res.avatar,
+                bookName: res.bookName,
+                slot: res.slot,
+                prevPrimary: res.prevPrimary,
+                prevExtraBooks: res.prevExtraBooks,
+            });
+            applied.push({
+                change,
+                bookName: res.bookName,
+                summary: `${bindAction.toUpperCase()} "${res.bookName}" (${res.slot}) ${bindAction === 'bind' ? 'to' : 'from'} ${res.charName}`,
+            });
+        } catch (err) {
+            failed.push({ change, bookName, error: err?.message || String(err) });
+        }
+    }
+
+    return { applied, failed, backupsByBook, createdBooks, bindingChanges, undoSteps };
 }
 
 export async function undoLorebookEdit(bookName, backupId) {
@@ -1107,3 +1221,14 @@ export async function undoLorebookEdit(bookName, backupId) {
         }
     });
 }
+
+registerUndoStepHandler('lorebook_edit', async (step) => {
+    if (!step?.bookName || !step?.backupId) return false;
+    return await undoLorebookEdit(step.bookName, step.backupId);
+});
+
+registerUndoStepHandler('lorebook_created', async (step) => {
+    if (!step?.bookName) return false;
+    delete wiCache[step.bookName];
+    return await deleteWorldInfoBook(step.bookName);
+});

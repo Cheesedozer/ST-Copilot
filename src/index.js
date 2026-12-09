@@ -1,17 +1,23 @@
 import { EXT_NAME, EXT_DISPLAY, CHANGELOG, I, WIN_ID, ICON_ID, MODAL_ID, ICON_STORAGE_KEY } from './constants.js';
 import { state } from './state.js';
-import { getSettings, saveSettings, initChatBucket, getChatBucket, setActiveSession, deleteCurrentSession, getCurrentSession, getActiveSession, exportCurrentSession, importSession, showSessionDialog } from './session.js';
+import {
+    getSettings, saveSettings, initChatBucket, getChatBucket, setActiveSession,
+    deleteCurrentSession, getCurrentSession, getActiveSession, exportCurrentSession,
+    importSession, showSessionDialog, listCentralSessions, loadAndActivateSession,
+    togglePinActiveSession, isActiveSessionPinned, saveSessionsToMetadata,
+} from './session.js';
 import { _dbgSetupGlobalErrorHandlers, _dbgAdd, dbgDownload, _dbgSnapshotSettings } from './utils/util-debug.js';
 import { showCustomDialog, escHtml, autoResize, copyText } from './utils/util-dom.js';
 import { setupExternalWIChangeListener } from './features/feature-lorebook-engine.js';
 
-import { restoreWindowState, applyCustomTheme, applyWindowBackground, hideWindow, showWindow, minimize, toggleVisibility, makeDraggable, makeResizable, makeIconDraggable, updateIconVisibility, toggleGhostMode, setupGhostHotkey, setupHotkey, bringWindowToFront } from './ui/ui-window.js';
+import { restoreWindowState, applyCustomTheme, applyWindowBackground, applyWindowMode, toggleWindowMode, syncDockedLayout, hideWindow, showWindow, minimize, toggleVisibility, makeDraggable, makeResizable, makeIconDraggable, updateIconVisibility, toggleGhostMode, setupGhostHotkey, setupHotkey, bringWindowToFront } from './ui/ui-window.js';
 import { setupSettingsPanelListeners, setupSettingsHandlers, updateSettingsUI, updateProfilesList, updateSPConnProfileList, _takeProfileSnapshot, openSettingsPanel, syncOverlayUI } from './ui/ui-settings.js';
 import { setupLorebookManagerListeners, openLorebookManager } from './features/feature-lorebook-ui.js';
 import { setupCharacterManagerListeners, openCharacterManager } from './features/feature-character-manager-ui.js';
 import { updateMemoryDot } from './features/feature-memory.js';
 import { setupChatPickerListeners, onChatChanged, updateDepthSlidersMax, renderSession, openSearch, navigateSearch, performSearch, closeSearch, openChatPicker, toggleSearchWholeWord, setupDepthClickEdit, updateMsgCount, setupSearchHotkey, setupMessagesScrollTracking } from './ui/ui-chat.js';
 import { checkChangelogAutoShow, setupChangelogListeners, openChangelog, openFavoritesPanel, closeFavoritesPanel, openInspector, renderQuickPromptsBar } from './ui/ui-widgets.js';
+import { setupComposerListeners, renderContextPills, isAutocompleteOpen } from './ui/ui-composer.js';
 import { _setupAttachButton } from './features/feature-attachments.js';
 import { registerPersonaPromptBuilder } from './llm/prompt-builder.js';
 import { buildPersonaAIInstructions } from './features/persona-engine.js';
@@ -75,67 +81,127 @@ async function injectUI() {
     }
 }
 
+let _sessFilter = 'current';
+let _sessSearchQuery = '';
+
+export function updatePinButtonUI() {
+    const pinned = isActiveSessionPinned();
+    const pinBtn = document.getElementById('scp-pin-sess-btn');
+    const pinBadge = document.getElementById('scp-sess-trigger-pin');
+    if (pinBtn) {
+        pinBtn.classList.toggle('active', pinned);
+        pinBtn.title = pinned
+            ? 'Session is pinned across chats — click to unpin'
+            : 'Pin session across chats (keeps this canon session open when you switch characters)';
+    }
+    if (pinBadge) pinBadge.style.display = pinned ? '' : 'none';
+}
+
 export function refreshSessionDropdown() {
     const bucket = getChatBucket();
-    const nameEl = document.getElementById('scp-sess-name'); 
+    const activeSess = getActiveSession(false) || bucket.sessions.find(s => s.id === bucket.activeSessionId);
+    const nameEl = document.getElementById('scp-sess-name');
     const listEl = document.getElementById('scp-sess-list');
     if (!nameEl || !listEl) return;
-    const activeSess = bucket.sessions.find(s => s.id === bucket.activeSessionId);
+
     nameEl.textContent = activeSess?.name || 'No Sessions';
+    updatePinButtonUI();
+
+    document.querySelectorAll('#scp-sess-tabs .scp-sess-filter-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.sessFilter === _sessFilter);
+    });
+
+    const entries = listCentralSessions({ filter: _sessFilter, query: _sessSearchQuery });
     listEl.innerHTML = '';
-    
-    if (!bucket.sessions.length) {
-        listEl.innerHTML = `<div class="scp-sess-empty-label">No sessions — create one below</div>`;
-    } else {
-        for (const sess of bucket.sessions) {
-            const item = document.createElement('div');
-            item.className = `scp-sess-item${sess.id === bucket.activeSessionId ? ' active' : ''}`;
-            item.dataset.id = sess.id;
 
-            const dot = document.createElement('span'); dot.className = 'scp-sess-item-dot';
-            const nameSpan = document.createElement('span'); nameSpan.className = 'scp-sess-item-name'; nameSpan.textContent = sess.name;
-            const count = document.createElement('span'); count.className = 'scp-sess-item-count'; count.textContent = sess.messages.length;
+    if (!entries.length) {
+        const msg = _sessSearchQuery
+            ? 'No sessions match that search.'
+            : (_sessFilter === 'pinned'
+                ? 'No pinned sessions yet — click 📌 to pin a canon session.'
+                : 'No sessions — create one below');
+        listEl.innerHTML = `<div class="scp-sess-empty-label">${escHtml(msg)}</div>`;
+        return;
+    }
 
-            item.appendChild(dot); item.appendChild(nameSpan); item.appendChild(count);
-            if (sess.isTemporary) {
-                const badge = document.createElement('span'); badge.className = 'scp-sess-tmp-badge';
-                badge.title = 'Temporary session — will be deleted on switch'; badge.textContent = 'tmp';
-                item.appendChild(badge);
-            }
-            
-            if (sess.id === bucket.activeSessionId) {
-                const tmpBtn = document.createElement('button');
-                tmpBtn.className = `scp-sess-tmp-btn${sess.isTemporary ? ' active' : ''}`;
-                tmpBtn.title = sess.isTemporary ? 'Make permanent' : 'Make temporary';
-                tmpBtn.innerHTML = '⏱';
-                tmpBtn.addEventListener('click', e => {
-                    e.stopPropagation();
-                    sess.isTemporary = !sess.isTemporary;
-                    import('./session.js').then(m => m.saveSessionsToMetadata());
-                    refreshSessionDropdown();
-                });
-                item.appendChild(tmpBtn);
-            }
+    for (const meta of entries) {
+        const isCurrent = activeSess && meta.id === activeSess.id;
+        const item = document.createElement('div');
+        item.className = `scp-sess-item${isCurrent ? ' active' : ''}`;
+        item.dataset.id = meta.id;
 
-            item.addEventListener('click', async () => {
-                const actSess = bucket.sessions.find(s => s.id === bucket.activeSessionId);
-                if (actSess && actSess.isTemporary && actSess.id !== sess.id) {
-                    const ok = await showCustomDialog({
-                        type: 'confirm',
-                        title: 'Delete Temporary Session?',
-                        message: 'Your current session is temporary. Switching will permanently delete it. Continue?'
-                    });
-                    if (!ok) return;
-                }
+        const mainCol = document.createElement('div');
+        mainCol.className = 'scp-sess-item-main';
 
-                setActiveSession(sess.id);
-                refreshSessionDropdown(); 
-                renderSession(getCurrentSession()); 
-                document.getElementById('scp-sess-panel')?.classList.remove('open');
-                document.getElementById('scp-sess-trigger')?.classList.remove('open');
-            });
-            listEl.appendChild(item);
+        const topRow = document.createElement('div');
+        topRow.className = 'scp-sess-item-top';
+
+        const dot = document.createElement('span');
+        dot.className = 'scp-sess-item-dot';
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'scp-sess-item-name';
+        nameSpan.textContent = `${meta.isPinned ? '📌 ' : ''}${meta.name || 'Session'}`;
+        const count = document.createElement('span');
+        count.className = 'scp-sess-item-count';
+        count.textContent = meta.messageCount ?? 0;
+
+        topRow.append(dot, nameSpan, count);
+        if (meta.isTemporary) {
+            const badge = document.createElement('span');
+            badge.className = 'scp-sess-tmp-badge';
+            badge.title = 'Temporary session — will be deleted on switch';
+            badge.textContent = 'tmp';
+            topRow.appendChild(badge);
         }
+        mainCol.appendChild(topRow);
+
+        const charTags = (meta.links?.characters || []).slice(0, 3).map(c => `🎭 ${String(c).replace(/\.[^/.]+$/, '')}`);
+        const bookTags = (meta.links?.lorebooks || []).slice(0, 2).map(b => `📚 ${b}`);
+        const allTags = [...charTags, ...bookTags];
+        if (allTags.length) {
+            const tagsRow = document.createElement('div');
+            tagsRow.className = 'scp-sess-item-tags';
+            tagsRow.textContent = allTags.join(' · ');
+            mainCol.appendChild(tagsRow);
+        }
+
+        item.appendChild(mainCol);
+
+        if (isCurrent && activeSess) {
+            const tmpBtn = document.createElement('button');
+            tmpBtn.className = `scp-sess-tmp-btn${activeSess.isTemporary ? ' active' : ''}`;
+            tmpBtn.title = activeSess.isTemporary ? 'Make permanent' : 'Make temporary';
+            tmpBtn.innerHTML = '⏱';
+            tmpBtn.addEventListener('click', e => {
+                e.stopPropagation();
+                activeSess.isTemporary = !activeSess.isTemporary;
+                saveSessionsToMetadata();
+                refreshSessionDropdown();
+            });
+            item.appendChild(tmpBtn);
+        }
+
+        item.addEventListener('click', async () => {
+            if (activeSess && activeSess.isTemporary && activeSess.id !== meta.id) {
+                const ok = await showCustomDialog({
+                    type: 'confirm',
+                    title: 'Delete Temporary Session?',
+                    message: 'Your current session is temporary. Switching will permanently delete it. Continue?',
+                });
+                if (!ok) return;
+            }
+
+            const loaded = await loadAndActivateSession(meta.id);
+            if (!loaded) {
+                setActiveSession(meta.id);
+            }
+            refreshSessionDropdown();
+            renderSession(getCurrentSession());
+            renderContextPills();
+            document.getElementById('scp-sess-panel')?.classList.remove('open');
+            document.getElementById('scp-sess-trigger')?.classList.remove('open');
+        });
+        listEl.appendChild(item);
     }
 }
 
@@ -179,19 +245,25 @@ function attachWindowListeners() {
 
     window.addEventListener('resize', () => {
         if (windowEl && windowEl.style.display !== 'none') {
-            try {
-                const saved = localStorage.getItem('scp-win-pos');
-                if (saved) {
-                    const { x, y } = JSON.parse(saved);
-                    if (x != null) {
-                        const r = windowEl.getBoundingClientRect();
-                        const maxLeft = Math.max(0, window.innerWidth - r.width);
-                        const maxTop = Math.max(0, window.innerHeight - r.height);
-                        windowEl.style.left = `${Math.max(0, Math.min(x, maxLeft))}px`;
-                        windowEl.style.top = `${Math.max(0, Math.min(y, maxTop))}px`;
+            if (windowEl.classList.contains('scp-window--docked')) {
+                const w = Math.max(340, Math.min(720, parseInt(getSettings().dockedWidth || 420, 10) || 420));
+                windowEl.style.width = `${Math.min(w, window.innerWidth)}px`;
+                syncDockedLayout();
+            } else {
+                try {
+                    const saved = localStorage.getItem('scp-win-pos');
+                    if (saved) {
+                        const { x, y } = JSON.parse(saved);
+                        if (x != null) {
+                            const r = windowEl.getBoundingClientRect();
+                            const maxLeft = Math.max(0, window.innerWidth - r.width);
+                            const maxTop = Math.max(0, window.innerHeight - r.height);
+                            windowEl.style.left = `${Math.max(0, Math.min(x, maxLeft))}px`;
+                            windowEl.style.top = `${Math.max(0, Math.min(y, maxTop))}px`;
+                        }
                     }
-                }
-            } catch(e) {}
+                } catch (e) {}
+            }
         }
         if (iconEl && iconEl.style.display !== 'none') {
             const vw = window.innerWidth;
@@ -209,17 +281,50 @@ function attachWindowListeners() {
                         iconEl.style.left = `${newLeft}px`;
                         iconEl.style.top = `${newTop}px`;
                     }
-                } catch(e) {}
+                } catch (e) {}
             }
         }
     });
 
+    document.getElementById('scp-dock-mode-btn')?.addEventListener('click', () => {
+        toggleWindowMode();
+    });
     document.getElementById('scp-min-btn')?.addEventListener('click', () => minimize());
     document.getElementById('scp-close-btn')?.addEventListener('click', () => hideWindow());
     document.getElementById('scp-ext-settings-btn')?.addEventListener('click', () => openSettingsPanel());
     if (iconEl) makeIconDraggable(iconEl);
 
     document.getElementById('scp-ghost-btn')?.addEventListener('click', () => toggleGhostMode());
+
+    document.getElementById('scp-pin-sess-btn')?.addEventListener('click', () => {
+        const pinned = togglePinActiveSession();
+        updatePinButtonUI();
+        refreshSessionDropdown();
+        toastr.info(
+            pinned
+                ? 'Session pinned — stays open across character & chat switches.'
+                : 'Session unpinned.',
+            EXT_DISPLAY,
+            { timeOut: 2500 }
+        );
+    });
+
+    document.querySelectorAll('#scp-sess-tabs .scp-sess-filter-btn').forEach(btn => {
+        btn.addEventListener('click', e => {
+            e.stopPropagation();
+            _sessFilter = btn.dataset.sessFilter || 'current';
+            refreshSessionDropdown();
+        });
+    });
+
+    const sessSearchInp = document.getElementById('scp-sess-search');
+    if (sessSearchInp) {
+        sessSearchInp.addEventListener('click', e => e.stopPropagation());
+        sessSearchInp.addEventListener('input', () => {
+            _sessSearchQuery = sessSearchInp.value;
+            refreshSessionDropdown();
+        });
+    }
 
     // Session dropdown
     document.getElementById('scp-sess-trigger')?.addEventListener('click', e => {
@@ -228,7 +333,10 @@ function attachWindowListeners() {
         const panel = document.getElementById('scp-sess-panel'); const trigger = document.getElementById('scp-sess-trigger');
         const isOpen = panel.classList.contains('open');
         panel.classList.toggle('open', !isOpen); trigger.classList.toggle('open', !isOpen);
-        if (!isOpen) refreshSessionDropdown();
+        if (!isOpen) {
+            refreshSessionDropdown();
+            setTimeout(() => document.getElementById('scp-sess-search')?.focus(), 40);
+        }
     });
     document.addEventListener('click', e => {
         const dd = document.getElementById('scp-sess-dropdown');
@@ -400,6 +508,7 @@ function attachWindowListeners() {
             updateMsgCount(getCurrentSession());
         });
         inputEl.addEventListener('keydown', e => { 
+            if (isAutocompleteOpen()) return;
             if (e.key === 'Enter' && !e.shiftKey) { 
                 const isMobile = window.innerWidth <= 900 || ('ontouchstart' in window);
                 if (!isMobile) {
@@ -490,6 +599,7 @@ function attachWindowListeners() {
             getSettings().contextDepth = val; 
             saveSettings();
             syncOverlayUI('contextDepth', val);
+            renderContextPills();
             updateMsgCount(getActiveSession(false));
         });
     }
@@ -501,6 +611,7 @@ function attachWindowListeners() {
             getSettings().reasoningEffort = val;
             saveSettings();
             syncOverlayUI('reasoningEffort', val);
+            renderContextPills();
             const stSel = document.getElementById('scp-reasoning-effort');
             if (stSel) stSel.value = val;
         });
@@ -532,6 +643,7 @@ async function init() {
     
     restoreWindowState(document.getElementById(WIN_ID), document.getElementById(ICON_ID)); 
     attachWindowListeners(); 
+    setupComposerListeners();
     setupSettingsHandlers(); 
     updateSettingsUI(); 
     setupSettingsPanelListeners(); 
@@ -557,10 +669,12 @@ async function init() {
     }
     
     updateIconVisibility(document.getElementById(ICON_ID));
+    syncDockedLayout();
     bringWindowToFront();
     
     await onChatChanged();
     refreshSessionDropdown();
+    renderContextPills();
     
     const es = ctx.eventSource || window.eventSource;
     const et = ctx.event_types || window.event_types || {};
@@ -570,6 +684,7 @@ async function init() {
             await onChatChanged();
             refreshSessionDropdown();
             renderSession(getActiveSession(false));
+            renderContextPills();
         });
         es.on(et.APP_READY || 'app_ready', () => {
             updateProfilesList();

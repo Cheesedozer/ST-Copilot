@@ -1,6 +1,6 @@
 import { getSettings, saveSettings } from '../session.js';
 import { state } from '../state.js';
-import { THEME_CSS_MAP, THEME_PRESETS, ICON_STORAGE_KEY, WIN_ID, EXT_DISPLAY } from '../constants.js';
+import { THEME_CSS_MAP, THEME_PRESETS, ICON_STORAGE_KEY, WIN_ID, EXT_DISPLAY, I } from '../constants.js';
 import { scrollToBottom, saveScrollPosition, restoreScrollPosition } from './ui-chat.js';
 
 const SCP_TOP_Z_INDEX = 2147483000;
@@ -121,6 +121,7 @@ export function makeDraggable(handle, target) {
     };
 
     handle.addEventListener('pointerdown', e => {
+        if (target.classList.contains('scp-window--docked')) return;
         if (e.target.closest('.scp-hbtn,.scp-tbtn,select,input,button,.scp-opacity-wrap,.scp-rh,.scp-sess-dropdown,.scp-sess-wrap')) return;
         
         isWobbly = getSettings().wobbleWindow !== false && !getSettings().performanceMode;
@@ -181,6 +182,16 @@ export function makeResizable(target) {
         let active = false, sw, sh, sl, st, sx, sy, _rafId = null, _s = {};
 
         const flush = () => {
+            if (target.classList.contains('scp-window--docked')) {
+                if (_s.w !== undefined) {
+                    const clamped = Math.max(340, Math.min(720, Math.round(_s.w)));
+                    target.style.width = `${clamped}px`;
+                    document.documentElement.style.setProperty('--scp-dock-w', `${clamped}px`);
+                    syncDockedLayout();
+                }
+                _rafId = null;
+                return;
+            }
             if (_s.w !== undefined) target.style.width = `${_s.w}px`;
             if (_s.h !== undefined) target.style.height = `${_s.h}px`;
             if (_s.l !== undefined) { target.style.left = `${_s.l}px`; target.style.right = 'auto'; }
@@ -189,6 +200,7 @@ export function makeResizable(target) {
         };
 
         h.addEventListener('pointerdown', e => {
+            if (target.classList.contains('scp-window--docked') && dir !== 'w') return;
             e.preventDefault(); e.stopPropagation();
             active = true; _s = {};
             const r = target.getBoundingClientRect();
@@ -201,10 +213,14 @@ export function makeResizable(target) {
             if (!active) return;
             const dx = e.clientX - sx, dy = e.clientY - sy;
             _s = {};
-            if (dir.includes('e')) _s.w = Math.max(MIN_W, sw + dx);
-            if (dir.includes('s')) _s.h = Math.max(MIN_H, sh + dy);
-            if (dir.includes('w')) { const nw = Math.max(MIN_W, sw - dx); _s.w = nw; _s.l = sl + (sw - nw); }
-            if (dir.includes('n')) { const nh = Math.max(MIN_H, sh - dy); _s.h = nh; _s.t = st + (sh - nh); }
+            if (target.classList.contains('scp-window--docked')) {
+                _s.w = Math.max(340, Math.min(720, sw - dx));
+            } else {
+                if (dir.includes('e')) _s.w = Math.max(MIN_W, sw + dx);
+                if (dir.includes('s')) _s.h = Math.max(MIN_H, sh + dy);
+                if (dir.includes('w')) { const nw = Math.max(MIN_W, sw - dx); _s.w = nw; _s.l = sl + (sw - nw); }
+                if (dir.includes('n')) { const nh = Math.max(MIN_H, sh - dy); _s.h = nh; _s.t = st + (sh - nh); }
+            }
             if (!_rafId) _rafId = requestAnimationFrame(flush);
         });
 
@@ -213,7 +229,14 @@ export function makeResizable(target) {
             active = false;
             if (_rafId) { cancelAnimationFrame(_rafId); _rafId = null; flush(); }
             target.classList.remove('scp-resizing');
-            saveWindowState(target);
+            if (target.classList.contains('scp-window--docked')) {
+                const w = Math.max(340, Math.min(720, Math.round(target.getBoundingClientRect().width)));
+                getSettings().dockedWidth = w;
+                saveSettings();
+                syncDockedLayout();
+            } else {
+                saveWindowState(target);
+            }
         });
 
         h.addEventListener('pointercancel', () => {
@@ -568,6 +591,94 @@ export function restoreWindowState(windowEl, iconEl) {
     windowEl.style.opacity = ((s.opacity || 95) / 100).toString();
     applyCustomTheme(s.customTheme || THEME_PRESETS.default);
     applyWindowBackground();
+    applyWindowMode(s.windowMode || 'floating', { persist: false });
+}
+
+export function syncDockedLayout() {
+    const windowEl = document.getElementById(WIN_ID);
+    const root = document.documentElement;
+    if (!windowEl || !root) return;
+    const isDocked = windowEl.classList.contains('scp-window--docked');
+    const isVisible = windowEl.style.display !== 'none';
+    const isMovingUI = document.body?.classList?.contains('movingUI');
+    const wideEnough = window.innerWidth >= 1200;
+
+    if (isDocked && isVisible) {
+        const w = Math.max(340, Math.min(720, parseInt(getSettings().dockedWidth || 420, 10) || 420));
+        root.style.setProperty('--scp-dock-w', `${w}px`);
+        if (wideEnough && !isMovingUI) {
+            root.style.setProperty('--scp-dock-offset', `${w}px`);
+            root.classList.add('scp-docked-push');
+        } else {
+            root.classList.remove('scp-docked-push');
+            root.style.removeProperty('--scp-dock-offset');
+        }
+    } else {
+        root.classList.remove('scp-docked-push');
+        root.style.removeProperty('--scp-dock-offset');
+    }
+}
+
+export function applyWindowMode(mode = 'floating', { persist = true } = {}) {
+    const windowEl = document.getElementById(WIN_ID);
+    const s = getSettings();
+    const normMode = mode === 'docked' ? 'docked' : 'floating';
+    if (persist) {
+        s.windowMode = normMode;
+        saveSettings();
+    }
+
+    const dockBtn = document.getElementById('scp-dock-mode-btn');
+    if (dockBtn) {
+        dockBtn.innerHTML = normMode === 'docked' ? I.floatWin : I.dockRight;
+        dockBtn.title = normMode === 'docked' ? 'Switch to Floating Window mode' : 'Dock to Right Sidebar';
+        dockBtn.classList.toggle('active', normMode === 'docked');
+    }
+
+    if (!windowEl) return;
+
+    if (normMode === 'docked') {
+        const w = Math.max(340, Math.min(720, parseInt(s.dockedWidth || 420, 10) || 420));
+        windowEl.classList.add('scp-window--docked');
+        windowEl.style.left = 'auto';
+        windowEl.style.right = '0';
+        windowEl.style.top = 'var(--topBarBlockSize, 0px)';
+        windowEl.style.height = 'calc(100dvh - var(--topBarBlockSize, 0px))';
+        windowEl.style.width = `${Math.min(w, window.innerWidth)}px`;
+        windowEl.style.transform = '';
+    } else {
+        windowEl.classList.remove('scp-window--docked');
+        // Restore floating dimensions from localStorage or defaults
+        let w = s.windowW || 440, h = s.windowH || 600, x = null, y = null;
+        try {
+            const saved = localStorage.getItem(WIN_POS_STORAGE_KEY);
+            if (saved) {
+                const p = JSON.parse(saved);
+                if (p.w) w = p.w;
+                if (p.h) h = p.h;
+                if (p.x != null) x = p.x;
+                if (p.y != null) y = p.y;
+            }
+        } catch (_) {}
+        windowEl.style.width = `${Math.min(w, Math.max(320, window.innerWidth - 20))}px`;
+        windowEl.style.height = `${Math.min(h, Math.max(300, window.innerHeight - 20))}px`;
+        if (x != null && y != null) {
+            windowEl.style.left = `${Math.max(0, Math.min(x, Math.max(0, window.innerWidth - w)))}px`;
+            windowEl.style.top = `${Math.max(0, Math.min(y, Math.max(0, window.innerHeight - 100)))}px`;
+            windowEl.style.right = 'auto';
+        } else {
+            windowEl.style.left = `${Math.max(12, window.innerWidth - w - 24)}px`;
+            windowEl.style.top = '64px';
+            windowEl.style.right = 'auto';
+        }
+    }
+    syncDockedLayout();
+}
+
+export function toggleWindowMode() {
+    const next = (getSettings().windowMode || 'floating') === 'docked' ? 'floating' : 'docked';
+    applyWindowMode(next, { persist: true });
+    return next;
 }
 
 export function updateIconVisibility(iconEl) {
@@ -663,6 +774,7 @@ export function minimize() {
     state.copilotActive = false;
     saveSettings(); 
     updateIconVisibility(iconEl);
+    syncDockedLayout();
 }
 
 export function restoreFromMinimize() { 
@@ -674,6 +786,7 @@ export function restoreFromMinimize() {
     state.copilotActive = true;
     saveSettings(); 
     updateIconVisibility(iconEl);
+    syncDockedLayout();
     restoreScrollPosition(); 
     bringWindowToFront();
 }
@@ -690,6 +803,7 @@ export function hideWindow() {
     state.copilotActive = false;
     saveSettings(); 
     updateIconVisibility(iconEl);
+    syncDockedLayout();
 }
 
 export function showWindow() {
@@ -703,6 +817,7 @@ export function showWindow() {
     state.copilotActive = true;
     saveSettings(); 
     updateIconVisibility(iconEl);
+    syncDockedLayout();
     restoreScrollPosition();
     bringWindowToFront();
 }

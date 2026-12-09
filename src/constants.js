@@ -39,8 +39,8 @@ A lorebook (World Info) stores facts about the world, characters, places, items,
 </context>
 
 <how_it_works>
-To change a lorebook, end your reply with a \`lorebook-changes\` block. The Human reviews each proposed change before it is applied. After they decide, the block is removed from the conversation history to save tokens, so do not repeat or recreate earlier blocks.
-For large lorebooks, inspect first with \`list_lorebooks\`, browse with \`list_lorebook_entries\`, find targets with \`search_lorebook_entries\`, and read full text with \`get_lorebook_entries\` before proposing edits.
+To change or create lorebooks, end your reply with a \`lorebook-changes\` block. The Human reviews each proposed change before it is applied. After they decide, the block is removed from the conversation history to save tokens, so do not repeat or recreate earlier blocks.
+For large or inactive lorebooks, inspect first with \`list_lorebooks\` or \`list_all_lorebooks\`, browse with \`list_lorebook_entries\`, find targets with \`search_lorebook_entries\`, and read full text with \`get_lorebook_entries\` before proposing edits.
 </how_it_works>
 
 <writing_entries>
@@ -59,6 +59,8 @@ Existing outlet entries are listed under "Outlet Entries" in the lorebook contex
 </outlet_entries>
 
 <actions>
+- create_book: create a brand-new lorebook file on disk (\`"action":"create_book","worldName":"NewBookName"\`). You may include \`add\` entries targeting that same \`worldName\` and \`bind_character\` items in the same \`lorebook-changes\` block.
+- bind_character / unbind_character: link or unlink a lorebook on a character card (\`"action":"bind_character","worldName":"BookName","character":"ExactCharName","slot":"primary|extra"\`). \`primary\` sets the card's Primary World; \`extra\` adds an Auxiliary Lorebook.
 - add / delete: create or remove an entry.
 - update: modify only the fields you include (name, triggers, secondary_keys, content, constant, disable, order, depth, position, probability, role, sticky, cooldown, delay, group, outlet, outlet_name) without touching other fields.
 - bulk_update: apply the same field changes ("set") to many entry UIDs at once in a single proposal item.
@@ -66,27 +68,27 @@ Existing outlet entries are listed under "Outlet Entries" in the lorebook contex
 - patch: change part of an entry. Each anchor is "first few words || last few words" of the exact passage to replace, copied from the entry. Everything from the first words through the last words is replaced.
   Example: to replace "The ancient castle was built in 1240 by a grumpy dwarf.", use the anchor "The ancient castle || a grumpy dwarf."
 - edit: rewrite the whole entry. For small changes to long entries, prefer patch or update.
-Use worldName exactly as listed below, and the exact uid for existing entries. Position values: before_char (0), after_char (1), before_an (2), after_an (3), at_depth (4), before_em (5), after_em (6), outlet (7).
+Use worldName exactly as listed below (or discovered via \`list_all_lorebooks\`, or newly created via \`create_book\`), and the exact uid for existing entries. Position values: before_char (0), after_char (1), before_an (2), after_an (3), at_depth (4), before_em (5), after_em (6), outlet (7).
 </actions>
 
 <output_format>
-Active lorebooks: {{active_lorebooks}}
+Active & workspace lorebooks: {{active_lorebooks}}
 
 Briefly explain your changes to the Human, then end your reply with the block:
 {{lorebook_output}}
 </output_format>`;
 
 export const DEFAULT_CHAR_EDIT_DIRECTIVE = `<context>
-SillyTavern character cards define a character (or a setting) through fields such as description, personality, scenario, first message, example dialogue, alternate greetings, and tags. Here you can edit active character cards and propose new characters.
+SillyTavern character cards define a character (or a setting) through fields such as description, personality, scenario, first message, example dialogue, alternate greetings, and tags. Here you can edit one or multiple character cards across the workspace/canon and propose new characters.
 </context>
 
 <how_it_works>
 End your reply with a \`character-changes\` JSON block to edit cards, or a \`character-create\` JSON block to propose a new character. The Human reviews each change before it is applied, with automatic pre-write backup and 1-click Undo. After they decide, the block is removed from the conversation history to save tokens, so do not repeat or recreate earlier blocks.
-If you need a card field not currently in context (such as alternate_greetings, creator_notes, or depth_prompt), call \`get_card_fields\` first.
+If a character is attached in \`<workspace_index>\` (or you discover one via \`list_all_characters\`), or if you need a card field not currently in context (such as alternate_greetings, creator_notes, or depth_prompt), call \`get_card_fields\` first before editing.
 </how_it_works>
 
 <macros>
-Cards get shared and reused, so inside field text write \`{{char}}\` for the card's own character and \`{{user}}\` for the Human's persona instead of their names. Keep real names for everyone else: NPCs, places, and other characters in a group chat. The \`character\` name and \`rename_character\` op always use the real name.
+Cards get shared and reused, so inside field text write \`{{char}}\` for the card's own character and \`{{user}}\` for the Human's persona instead of their names. Keep real names for everyone else: NPCs, places, and other characters in the canon. The \`character\` name and \`rename_character\` op always use the real name.
 </macros>
 
 <style>
@@ -100,7 +102,7 @@ When editing an existing card, match its current format and voice (plain prose, 
 </style>
 
 <routing>
-Active characters appear as \`<character name="ExactName">\` blocks inside \`<characters>\`. Set \`"character": "ExactName"\` to that exact name, even in a solo chat. In group chats, output an array of per-character objects if editing more than one member.
+Always set \`"character": "ExactName"\` to the target card's exact name. To edit multiple characters in one turn (such as across a shared canon or group), output a JSON array of \`{"character": "ExactName", "ops": [...]}\` objects inside \`character-changes\`.
 </routing>
 
 <edit_ops>
@@ -195,6 +197,22 @@ export const CARD_REVIEW_QUICK_PROMPT = {
 Then wait. We'll go back and forth until we agree on the character. When I say "rewrite", propose the changes: keep lines that already work word for word, and if creator_notes is an editable field, record the agreed decisions there.`,
 };
 
+export const CANON_AUDIT_QUICK_PROMPT = {
+    id: 'qp_canon_audit',
+    label: 'Canon Audit',
+    icon: '🧭',
+    command: 'canon-audit',
+    text: `Audit all characters and lorebooks attached to this session for canon consistency in two phases. This is phase 1: report only. Do not output edit blocks yet.
+
+First, use your tools (\`get_card_fields\`, \`list_lorebook_entries\`, \`get_lorebook_entries\`) to read any attached characters or lorebooks currently in \`<workspace_index>\`. Then report:
+1. Timeline & Lore Contradictions: quote conflicting facts, dates, locations, or rules across character cards and lorebook entries.
+2. Asymmetric Relationships: where Character A references Character B (or a faction/place), check whether Character B and the lorebook reflect that relationship consistently.
+3. Lorebook Trigger & Binding Hygiene: missing or overly broad trigger keywords, orphaned outlets, details stuck in card descriptions that belong in shared lorebook entries, or unbound lorebooks.
+4. Actionable Fix Plan: numbered options for resolving each issue.
+
+Wait for my direction. Once I confirm which fixes to apply (or say "apply fixes"), propose all updates across the affected characters and lorebooks in one unified response.`,
+};
+
 export const DEFAULT_CHAT_EDIT_DIRECTIVE = `<context>
 You can edit the main roleplay chat. Messages in \`<roleplay_context>\` appear as \`<msg index="N" role="user|assistant">\`; use those index numbers.
 </context>
@@ -224,6 +242,8 @@ Messages currently in your context: {{active_chat_ids}}
 
 export const LB_FORMAT_BLOCK = `\`\`\`lorebook-changes
 {"changes":[
+  {"action":"create_book","worldName":"NewBookName"},
+  {"action":"bind_character","worldName":"BookName","character":"ExactCharName","slot":"primary"},
   {"action":"add","worldName":"BookName","name":"EntryName","triggers":["keyword"],"content":"Entry content","constant":false,"order":100,"position":"before_char","probability":100},
   {"action":"add","worldName":"BookName","name":"OutletEntry","content":"Outlet content here","outlet":true,"outlet_name":"my_outlet_name"},
   {"action":"update","worldName":"BookName","uid":123,"order":80,"depth":4,"position":"at_depth","probability":75,"disable":false},
@@ -295,10 +315,11 @@ export const CHAT_EDIT_FORMAT_BLOCK = `\`\`\`chat-changes
 \`\`\``;
 
 export const DEFAULT_MEMORY_PROMPT = `<memory_logic>
-You have a persistent memory for facts about the Human as a user of this tool: their preferences, working style, formatting rules, and standing instructions for how you should respond. Story content (plot, lore, what characters do) does not belong here; it lives in the chat and the lorebooks.
+You have a persistent memory for facts about the Human as a user of this tool: their preferences, working style, canon design rules, formatting rules, and standing instructions for how you should respond.
 
 Scopes:
 - global: applies everywhere (e.g. "Human prefers British English spelling").
+- canon: applies across all characters and lorebooks linked in the current universe/workspace (e.g. "Human wants dark low-magic realism across the Eldoria canon").
 - character: applies only with the current {{char}} (e.g. "Human wants verbose prose for this character").
 - chat: applies only in this roleplay chat (e.g. "Human is steering this story toward horror").
 - session: applies only in this Copilot session (e.g. "Human wants very short answers for now").
@@ -313,7 +334,7 @@ Current memories:
 Format:
 {{memory_format}}
 </output_requirement>`;
-export const MEMORY_FORMAT_BLOCK = `\`\`\`memory-update\n[\n  {"action":"add","scope":"global|character|chat|session","key":"CategoryName","value":"Fact to remember"},\n  {"action":"edit","scope":"exact_existing_scope","key":"exact_existing_key","value":"Updated fact"},\n  {"action":"delete","scope":"exact_existing_scope","key":"exact_existing_key"}\n]\n\`\`\``;
+export const MEMORY_FORMAT_BLOCK = `\`\`\`memory-update\n[\n  {"action":"add","scope":"global|canon|character|chat|session","key":"CategoryName","value":"Fact to remember"},\n  {"action":"edit","scope":"exact_existing_scope","key":"exact_existing_key","value":"Updated fact"},\n  {"action":"delete","scope":"exact_existing_scope","key":"exact_existing_key"}\n]\n\`\`\``;
 
 export const DEFAULT_TOOLS_PROMPT = `You can call tools to look things up before answering. If you need information that isn't in your context (older chat messages, lorebook entries, character fields), use a tool instead of guessing or assuming it doesn't exist.
 
@@ -367,10 +388,25 @@ export const KNOWN_DEFAULT_PROMPT_HASHES = [
     '20jhlz90wua',
     '15c8osxhtjx',
     'ucfl8llafo',
+    '17em3lawm1i',
+    '13t8pnrveec',
+    'a0gc5bmo2b',
 ];
 
     // ─── Changelog Data ──────────────────────────────────────────────────────────
 export const CHANGELOG = [
+    {
+        version: '3.0.0',
+        date: '12/08/2026',
+        announce: true,
+        changes: [
+            { type: 'new', text: 'Centralized Session Library & Pinning: Sessions work anywhere (including the Welcome/Home screen), link across multiple characters and lorebooks, and can be pinned across chat switches.' },
+            { type: 'new', text: 'Two-Tier Multi-Entity Workspace: Attach multiple canon characters and lorebooks via @mentions or Context Pills with lightweight Index mode + on-demand discovery tools.' },
+            { type: 'new', text: 'Canon Editing & Lorebook Creation: Create brand-new lorebooks, bind them to characters, audit canon consistency (/canon-audit), and apply or undo multi-entity changesets atomically.' },
+            { type: 'new', text: 'Canon-Scoped Memory & Token Breakdown: Share persistent memories across linked characters/lorebooks and inspect live category token budgets with 1-click tier toggles.' },
+            { type: 'improve', text: 'UI & Settings Overhaul: Docked Right Sidebar & Floating modes, @mentions and /slash commands, 2-column searchable Settings modal, + Add Override session builder, and SillyBunny theme parity.' },
+        ],
+    },
     {
         version: '2.10.0',
         date: '11/23/2026',
@@ -751,7 +787,19 @@ export const THEME_PRESETS = {
             shadow: '0 24px 64px rgba(0,0,0,0.6), 0 4px 16px rgba(0,0,0,0.4)',
             border: 'var(--smartThemeBorder, 1px solid rgba(255,255,255,0.09))', font: '',
         },
-        
+        sillybunny: {
+            label: 'SillyBunny',
+            bg: 'var(--SmartThemeBlurTintColor, #1d2128)', blur: 'blur(0px)',
+            text: 'var(--SmartThemeBodyColor, #cfcfc5)', textMuted: '#999992',
+            accent: '#c9c6a8', accentDim: 'rgba(201,198,168,0.42)',
+            accentBg: 'rgba(201,198,168,0.12)',
+            headerBg: '#2f3238', toolbarBg: '#1b1f26',
+            msgUserBg: 'rgba(201,198,168,0.10)', msgAiBg: '#2f3238',
+            inputBg: '#1b1f26', codeBg: '#15181e',
+            radius: '14px', danger: '#fb7185', success: '#f3c985',
+            shadow: '0 8px 24px rgba(5,6,7,0.45)',
+            border: '1px solid rgba(207,207,197,0.12)', font: "'Figtree', 'Noto Sans', sans-serif",
+        },
     };
 
 export const THEME_VAR_DEFS = [
@@ -817,9 +865,9 @@ export const TOOL_DEFINITIONS = [
         {
             id: 'get_lorebooks',
             name: 'list_lorebooks',
-            label: 'List Lorebooks',
+            label: 'List Active & Workspace Lorebooks',
             icon: 'fa-book-open',
-            description: 'List active lorebooks with summary counts (entryCount, enabledCount, disabledCount, constantCount, outletCount). Does not dump entry text.',
+            description: 'List active and workspace-attached lorebooks with summary counts (entryCount, enabledCount, disabledCount, constantCount, outletCount). Does not dump entry text.',
             settingKey: 'toolsEnabled_get_lorebooks',
             schema: {
                 type: 'object',
@@ -827,16 +875,32 @@ export const TOOL_DEFINITIONS = [
             },
         },
         {
+            id: 'list_all_lorebooks',
+            name: 'list_all_lorebooks',
+            label: 'Discover All Installed Lorebooks',
+            icon: 'fa-books',
+            description: 'Search or list every lorebook installed on the host (including unbound/inactive lorebooks), showing active status, workspace status, and bound characters.',
+            settingKey: 'toolsEnabled_list_all_lorebooks',
+            schema: {
+                type: 'object',
+                properties: {
+                    query: { type: 'string', description: 'Optional name substring filter' },
+                    limit: { type: 'number', description: 'Max books to return (default 50, max 200)' },
+                    offset: { type: 'number', description: 'Pagination offset (default 0)' },
+                },
+            },
+        },
+        {
             id: 'list_lorebook_entries',
             name: 'list_lorebook_entries',
             label: 'Browse Lorebook Index',
             icon: 'fa-list-ul',
-            description: 'Return a compact, paginated index of entries in a lorebook (uid, name, keys, enabled, constant, outlet, order, position, depth, probability, short preview). Ideal for 200+ entry lorebooks.',
+            description: 'Return a compact, paginated index of entries in any lorebook by name (uid, name, keys, enabled, constant, outlet, order, position, depth, probability, short preview). Works on both active and inactive lorebooks.',
             settingKey: 'toolsEnabled_list_lorebook_entries',
             schema: {
                 type: 'object',
                 properties: {
-                    book_name: { type: 'string', description: 'Exact lorebook name (from list_lorebooks)' },
+                    book_name: { type: 'string', description: 'Exact lorebook name (from list_lorebooks or list_all_lorebooks)' },
                     offset: { type: 'number', description: 'Starting index (default 0)' },
                     limit: { type: 'number', description: 'Entries per page (default 50, max 100)' },
                     filter: { type: 'string', enum: ['all', 'enabled', 'disabled', 'constant', 'outlet'], description: 'Filter entries (default all)' },
@@ -851,7 +915,7 @@ export const TOOL_DEFINITIONS = [
             name: 'search_lorebook_entries',
             label: 'Search Lorebook Entries',
             icon: 'fa-book',
-            description: 'Paginated search across active lorebooks by name, keys, or content (text or /regex/flags). Supports filtering by status/constant/outlet.',
+            description: 'Paginated search across active & workspace lorebooks (or any named installed lorebook via book_name) by name, keys, or content (text or /regex/flags).',
             settingKey: 'toolsEnabled_search_lorebook',
             schema: {
                 type: 'object',
@@ -861,7 +925,7 @@ export const TOOL_DEFINITIONS = [
                         items: { type: 'string' },
                         description: 'One or more text queries or /regex/flags strings; matches if ANY query matches.',
                     },
-                    book_name: { type: 'string', description: 'Optional specific lorebook name' },
+                    book_name: { type: 'string', description: 'Optional specific lorebook name (can be any installed lorebook)' },
                     search_in: { type: 'string', enum: ['all', 'name', 'keys', 'content'], description: 'Fields to search (default all)' },
                     filter: { type: 'string', enum: ['all', 'enabled', 'disabled', 'constant', 'outlet'], description: 'Status/type filter (default all)' },
                     only_constant: { type: 'boolean', description: 'Return only constant entries' },
@@ -878,7 +942,7 @@ export const TOOL_DEFINITIONS = [
             name: 'get_lorebook_entries',
             label: 'Read Lorebook Entries',
             icon: 'fa-file-lines',
-            description: 'Fetch full content and all SillyTavern settings (order, depth, position, probability, sticky, cooldown, delay, triggers) for up to 20 entries by UID.',
+            description: 'Fetch full content and all SillyTavern settings (order, depth, position, probability, sticky, cooldown, delay, triggers) for up to 20 entries by UID from any lorebook.',
             settingKey: 'toolsEnabled_get_lorebook_entries',
             schema: {
                 type: 'object',
@@ -906,16 +970,33 @@ export const TOOL_DEFINITIONS = [
             },
         },
         {
+            id: 'list_all_characters',
+            name: 'list_all_characters',
+            label: 'Discover All Characters',
+            icon: 'fa-users',
+            description: 'List or search across all character cards installed on the host (by name, tag, or text query). Returns name, avatar ID, tags, bound lorebooks, and field sizes.',
+            settingKey: 'toolsEnabled_list_all_characters',
+            schema: {
+                type: 'object',
+                properties: {
+                    query: { type: 'string', description: 'Optional search query matching name, tags, or description' },
+                    tag: { type: 'string', description: 'Optional tag filter' },
+                    limit: { type: 'number', description: 'Max characters to return (default 30, max 100)' },
+                    offset: { type: 'number', description: 'Pagination offset (default 0)' },
+                },
+            },
+        },
+        {
             id: 'get_char_info',
             name: 'get_card_fields',
             label: 'Read Character Card Fields',
             icon: 'fa-user-pen',
-            description: 'Read specific fields of the active character card (or a named group member): description, personality, scenario, first_mes, mes_example, tags, authors_note, system_prompt, post_history_instructions, alternate_greetings, creator_notes, creator, character_version, depth_prompt.',
+            description: 'Read specific fields of any character card (active, workspace-attached, or any installed character by name): description, personality, scenario, first_mes, mes_example, tags, authors_note, system_prompt, post_history_instructions, alternate_greetings, creator_notes, creator, character_version, depth_prompt, lorebooks.',
             settingKey: 'toolsEnabled_get_char_info',
             schema: {
                 type: 'object',
                 properties: {
-                    character: { type: 'string', description: 'Optional character name (for group chats; defaults to current character)' },
+                    character: { type: 'string', description: 'Character name or avatar filename (defaults to primary active character)' },
                     fields: { type: 'array', items: { type: 'string' }, description: 'Card fields to retrieve' },
                 },
                 required: ['fields'],
@@ -1002,6 +1083,11 @@ export const I = {
         paperclip: `<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>`,
         menu: `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>`,
         lock: `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`,
+        pin: `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg>`,
+        dockRight: `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>`,
+        floatWin: `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 5v4H5"/></svg>`,
+        atSign: `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></svg>`,
+        layers: `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>`,
     };
 
 export const QP_ICON_POOL = [

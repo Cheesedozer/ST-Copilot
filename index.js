@@ -42,8 +42,8 @@ A lorebook (World Info) stores facts about the world, characters, places, items,
 </context>
 
 <how_it_works>
-To change a lorebook, end your reply with a \`lorebook-changes\` block. The Human reviews each proposed change before it is applied. After they decide, the block is removed from the conversation history to save tokens, so do not repeat or recreate earlier blocks.
-For large lorebooks, inspect first with \`list_lorebooks\`, browse with \`list_lorebook_entries\`, find targets with \`search_lorebook_entries\`, and read full text with \`get_lorebook_entries\` before proposing edits.
+To change or create lorebooks, end your reply with a \`lorebook-changes\` block. The Human reviews each proposed change before it is applied. After they decide, the block is removed from the conversation history to save tokens, so do not repeat or recreate earlier blocks.
+For large or inactive lorebooks, inspect first with \`list_lorebooks\` or \`list_all_lorebooks\`, browse with \`list_lorebook_entries\`, find targets with \`search_lorebook_entries\`, and read full text with \`get_lorebook_entries\` before proposing edits.
 </how_it_works>
 
 <writing_entries>
@@ -62,6 +62,8 @@ Existing outlet entries are listed under "Outlet Entries" in the lorebook contex
 </outlet_entries>
 
 <actions>
+- create_book: create a brand-new lorebook file on disk (\`"action":"create_book","worldName":"NewBookName"\`). You may include \`add\` entries targeting that same \`worldName\` and \`bind_character\` items in the same \`lorebook-changes\` block.
+- bind_character / unbind_character: link or unlink a lorebook on a character card (\`"action":"bind_character","worldName":"BookName","character":"ExactCharName","slot":"primary|extra"\`). \`primary\` sets the card's Primary World; \`extra\` adds an Auxiliary Lorebook.
 - add / delete: create or remove an entry.
 - update: modify only the fields you include (name, triggers, secondary_keys, content, constant, disable, order, depth, position, probability, role, sticky, cooldown, delay, group, outlet, outlet_name) without touching other fields.
 - bulk_update: apply the same field changes ("set") to many entry UIDs at once in a single proposal item.
@@ -69,27 +71,27 @@ Existing outlet entries are listed under "Outlet Entries" in the lorebook contex
 - patch: change part of an entry. Each anchor is "first few words || last few words" of the exact passage to replace, copied from the entry. Everything from the first words through the last words is replaced.
   Example: to replace "The ancient castle was built in 1240 by a grumpy dwarf.", use the anchor "The ancient castle || a grumpy dwarf."
 - edit: rewrite the whole entry. For small changes to long entries, prefer patch or update.
-Use worldName exactly as listed below, and the exact uid for existing entries. Position values: before_char (0), after_char (1), before_an (2), after_an (3), at_depth (4), before_em (5), after_em (6), outlet (7).
+Use worldName exactly as listed below (or discovered via \`list_all_lorebooks\`, or newly created via \`create_book\`), and the exact uid for existing entries. Position values: before_char (0), after_char (1), before_an (2), after_an (3), at_depth (4), before_em (5), after_em (6), outlet (7).
 </actions>
 
 <output_format>
-Active lorebooks: {{active_lorebooks}}
+Active & workspace lorebooks: {{active_lorebooks}}
 
 Briefly explain your changes to the Human, then end your reply with the block:
 {{lorebook_output}}
 </output_format>`;
 
   const DEFAULT_CHAR_EDIT_DIRECTIVE = `<context>
-SillyTavern character cards define a character (or a setting) through fields such as description, personality, scenario, first message, example dialogue, alternate greetings, and tags. Here you can edit active character cards and propose new characters.
+SillyTavern character cards define a character (or a setting) through fields such as description, personality, scenario, first message, example dialogue, alternate greetings, and tags. Here you can edit one or multiple character cards across the workspace/canon and propose new characters.
 </context>
 
 <how_it_works>
 End your reply with a \`character-changes\` JSON block to edit cards, or a \`character-create\` JSON block to propose a new character. The Human reviews each change before it is applied, with automatic pre-write backup and 1-click Undo. After they decide, the block is removed from the conversation history to save tokens, so do not repeat or recreate earlier blocks.
-If you need a card field not currently in context (such as alternate_greetings, creator_notes, or depth_prompt), call \`get_card_fields\` first.
+If a character is attached in \`<workspace_index>\` (or you discover one via \`list_all_characters\`), or if you need a card field not currently in context (such as alternate_greetings, creator_notes, or depth_prompt), call \`get_card_fields\` first before editing.
 </how_it_works>
 
 <macros>
-Cards get shared and reused, so inside field text write \`{{char}}\` for the card's own character and \`{{user}}\` for the Human's persona instead of their names. Keep real names for everyone else: NPCs, places, and other characters in a group chat. The \`character\` name and \`rename_character\` op always use the real name.
+Cards get shared and reused, so inside field text write \`{{char}}\` for the card's own character and \`{{user}}\` for the Human's persona instead of their names. Keep real names for everyone else: NPCs, places, and other characters in the canon. The \`character\` name and \`rename_character\` op always use the real name.
 </macros>
 
 <style>
@@ -103,7 +105,7 @@ When editing an existing card, match its current format and voice (plain prose, 
 </style>
 
 <routing>
-Active characters appear as \`<character name="ExactName">\` blocks inside \`<characters>\`. Set \`"character": "ExactName"\` to that exact name, even in a solo chat. In group chats, output an array of per-character objects if editing more than one member.
+Always set \`"character": "ExactName"\` to the target card's exact name. To edit multiple characters in one turn (such as across a shared canon or group), output a JSON array of \`{"character": "ExactName", "ops": [...]}\` objects inside \`character-changes\`.
 </routing>
 
 <edit_ops>
@@ -198,6 +200,22 @@ Identify the card type first and adapt the guide to it.
 Then wait. We'll go back and forth until we agree on the character. When I say "rewrite", propose the changes: keep lines that already work word for word, and if creator_notes is an editable field, record the agreed decisions there.`,
   };
 
+  const CANON_AUDIT_QUICK_PROMPT = {
+      id: 'qp_canon_audit',
+      label: 'Canon Audit',
+      icon: '🧭',
+      command: 'canon-audit',
+      text: `Audit all characters and lorebooks attached to this session for canon consistency in two phases. This is phase 1: report only. Do not output edit blocks yet.
+
+First, use your tools (\`get_card_fields\`, \`list_lorebook_entries\`, \`get_lorebook_entries\`) to read any attached characters or lorebooks currently in \`<workspace_index>\`. Then report:
+1. Timeline & Lore Contradictions: quote conflicting facts, dates, locations, or rules across character cards and lorebook entries.
+2. Asymmetric Relationships: where Character A references Character B (or a faction/place), check whether Character B and the lorebook reflect that relationship consistently.
+3. Lorebook Trigger & Binding Hygiene: missing or overly broad trigger keywords, orphaned outlets, details stuck in card descriptions that belong in shared lorebook entries, or unbound lorebooks.
+4. Actionable Fix Plan: numbered options for resolving each issue.
+
+Wait for my direction. Once I confirm which fixes to apply (or say "apply fixes"), propose all updates across the affected characters and lorebooks in one unified response.`,
+  };
+
   const DEFAULT_CHAT_EDIT_DIRECTIVE = `<context>
 You can edit the main roleplay chat. Messages in \`<roleplay_context>\` appear as \`<msg index="N" role="user|assistant">\`; use those index numbers.
 </context>
@@ -227,6 +245,8 @@ Messages currently in your context: {{active_chat_ids}}
 
   const LB_FORMAT_BLOCK = `\`\`\`lorebook-changes
 {"changes":[
+  {"action":"create_book","worldName":"NewBookName"},
+  {"action":"bind_character","worldName":"BookName","character":"ExactCharName","slot":"primary"},
   {"action":"add","worldName":"BookName","name":"EntryName","triggers":["keyword"],"content":"Entry content","constant":false,"order":100,"position":"before_char","probability":100},
   {"action":"add","worldName":"BookName","name":"OutletEntry","content":"Outlet content here","outlet":true,"outlet_name":"my_outlet_name"},
   {"action":"update","worldName":"BookName","uid":123,"order":80,"depth":4,"position":"at_depth","probability":75,"disable":false},
@@ -298,10 +318,11 @@ Triggers field:
 \`\`\``;
 
   const DEFAULT_MEMORY_PROMPT = `<memory_logic>
-You have a persistent memory for facts about the Human as a user of this tool: their preferences, working style, formatting rules, and standing instructions for how you should respond. Story content (plot, lore, what characters do) does not belong here; it lives in the chat and the lorebooks.
+You have a persistent memory for facts about the Human as a user of this tool: their preferences, working style, canon design rules, formatting rules, and standing instructions for how you should respond.
 
 Scopes:
 - global: applies everywhere (e.g. "Human prefers British English spelling").
+- canon: applies across all characters and lorebooks linked in the current universe/workspace (e.g. "Human wants dark low-magic realism across the Eldoria canon").
 - character: applies only with the current {{char}} (e.g. "Human wants verbose prose for this character").
 - chat: applies only in this roleplay chat (e.g. "Human is steering this story toward horror").
 - session: applies only in this Copilot session (e.g. "Human wants very short answers for now").
@@ -316,7 +337,7 @@ Current memories:
 Format:
 {{memory_format}}
 </output_requirement>`;
-  const MEMORY_FORMAT_BLOCK = `\`\`\`memory-update\n[\n  {"action":"add","scope":"global|character|chat|session","key":"CategoryName","value":"Fact to remember"},\n  {"action":"edit","scope":"exact_existing_scope","key":"exact_existing_key","value":"Updated fact"},\n  {"action":"delete","scope":"exact_existing_scope","key":"exact_existing_key"}\n]\n\`\`\``;
+  const MEMORY_FORMAT_BLOCK = `\`\`\`memory-update\n[\n  {"action":"add","scope":"global|canon|character|chat|session","key":"CategoryName","value":"Fact to remember"},\n  {"action":"edit","scope":"exact_existing_scope","key":"exact_existing_key","value":"Updated fact"},\n  {"action":"delete","scope":"exact_existing_scope","key":"exact_existing_key"}\n]\n\`\`\``;
 
   const DEFAULT_TOOLS_PROMPT = `You can call tools to look things up before answering. If you need information that isn't in your context (older chat messages, lorebook entries, character fields), use a tool instead of guessing or assuming it doesn't exist.
 
@@ -370,10 +391,25 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       '20jhlz90wua',
       '15c8osxhtjx',
       'ucfl8llafo',
+      '17em3lawm1i',
+      '13t8pnrveec',
+      'a0gc5bmo2b',
   ];
 
       // ─── Changelog Data ──────────────────────────────────────────────────────────
   const CHANGELOG = [
+      {
+          version: '3.0.0',
+          date: '12/08/2026',
+          announce: true,
+          changes: [
+              { type: 'new', text: 'Centralized Session Library & Pinning: Sessions work anywhere (including the Welcome/Home screen), link across multiple characters and lorebooks, and can be pinned across chat switches.' },
+              { type: 'new', text: 'Two-Tier Multi-Entity Workspace: Attach multiple canon characters and lorebooks via @mentions or Context Pills with lightweight Index mode + on-demand discovery tools.' },
+              { type: 'new', text: 'Canon Editing & Lorebook Creation: Create brand-new lorebooks, bind them to characters, audit canon consistency (/canon-audit), and apply or undo multi-entity changesets atomically.' },
+              { type: 'new', text: 'Canon-Scoped Memory & Token Breakdown: Share persistent memories across linked characters/lorebooks and inspect live category token budgets with 1-click tier toggles.' },
+              { type: 'improve', text: 'UI & Settings Overhaul: Docked Right Sidebar & Floating modes, @mentions and /slash commands, 2-column searchable Settings modal, + Add Override session builder, and SillyBunny theme parity.' },
+          ],
+      },
       {
           version: '2.10.0',
           date: '11/23/2026',
@@ -754,7 +790,19 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
               shadow: '0 24px 64px rgba(0,0,0,0.6), 0 4px 16px rgba(0,0,0,0.4)',
               border: 'var(--smartThemeBorder, 1px solid rgba(255,255,255,0.09))', font: '',
           },
-          
+          sillybunny: {
+              label: 'SillyBunny',
+              bg: 'var(--SmartThemeBlurTintColor, #1d2128)', blur: 'blur(0px)',
+              text: 'var(--SmartThemeBodyColor, #cfcfc5)', textMuted: '#999992',
+              accent: '#c9c6a8', accentDim: 'rgba(201,198,168,0.42)',
+              accentBg: 'rgba(201,198,168,0.12)',
+              headerBg: '#2f3238', toolbarBg: '#1b1f26',
+              msgUserBg: 'rgba(201,198,168,0.10)', msgAiBg: '#2f3238',
+              inputBg: '#1b1f26', codeBg: '#15181e',
+              radius: '14px', danger: '#fb7185', success: '#f3c985',
+              shadow: '0 8px 24px rgba(5,6,7,0.45)',
+              border: '1px solid rgba(207,207,197,0.12)', font: "'Figtree', 'Noto Sans', sans-serif",
+          },
       };
 
   const THEME_VAR_DEFS = [
@@ -820,9 +868,9 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           {
               id: 'get_lorebooks',
               name: 'list_lorebooks',
-              label: 'List Lorebooks',
+              label: 'List Active & Workspace Lorebooks',
               icon: 'fa-book-open',
-              description: 'List active lorebooks with summary counts (entryCount, enabledCount, disabledCount, constantCount, outletCount). Does not dump entry text.',
+              description: 'List active and workspace-attached lorebooks with summary counts (entryCount, enabledCount, disabledCount, constantCount, outletCount). Does not dump entry text.',
               settingKey: 'toolsEnabled_get_lorebooks',
               schema: {
                   type: 'object',
@@ -830,16 +878,32 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
               },
           },
           {
+              id: 'list_all_lorebooks',
+              name: 'list_all_lorebooks',
+              label: 'Discover All Installed Lorebooks',
+              icon: 'fa-books',
+              description: 'Search or list every lorebook installed on the host (including unbound/inactive lorebooks), showing active status, workspace status, and bound characters.',
+              settingKey: 'toolsEnabled_list_all_lorebooks',
+              schema: {
+                  type: 'object',
+                  properties: {
+                      query: { type: 'string', description: 'Optional name substring filter' },
+                      limit: { type: 'number', description: 'Max books to return (default 50, max 200)' },
+                      offset: { type: 'number', description: 'Pagination offset (default 0)' },
+                  },
+              },
+          },
+          {
               id: 'list_lorebook_entries',
               name: 'list_lorebook_entries',
               label: 'Browse Lorebook Index',
               icon: 'fa-list-ul',
-              description: 'Return a compact, paginated index of entries in a lorebook (uid, name, keys, enabled, constant, outlet, order, position, depth, probability, short preview). Ideal for 200+ entry lorebooks.',
+              description: 'Return a compact, paginated index of entries in any lorebook by name (uid, name, keys, enabled, constant, outlet, order, position, depth, probability, short preview). Works on both active and inactive lorebooks.',
               settingKey: 'toolsEnabled_list_lorebook_entries',
               schema: {
                   type: 'object',
                   properties: {
-                      book_name: { type: 'string', description: 'Exact lorebook name (from list_lorebooks)' },
+                      book_name: { type: 'string', description: 'Exact lorebook name (from list_lorebooks or list_all_lorebooks)' },
                       offset: { type: 'number', description: 'Starting index (default 0)' },
                       limit: { type: 'number', description: 'Entries per page (default 50, max 100)' },
                       filter: { type: 'string', enum: ['all', 'enabled', 'disabled', 'constant', 'outlet'], description: 'Filter entries (default all)' },
@@ -854,7 +918,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
               name: 'search_lorebook_entries',
               label: 'Search Lorebook Entries',
               icon: 'fa-book',
-              description: 'Paginated search across active lorebooks by name, keys, or content (text or /regex/flags). Supports filtering by status/constant/outlet.',
+              description: 'Paginated search across active & workspace lorebooks (or any named installed lorebook via book_name) by name, keys, or content (text or /regex/flags).',
               settingKey: 'toolsEnabled_search_lorebook',
               schema: {
                   type: 'object',
@@ -864,7 +928,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
                           items: { type: 'string' },
                           description: 'One or more text queries or /regex/flags strings; matches if ANY query matches.',
                       },
-                      book_name: { type: 'string', description: 'Optional specific lorebook name' },
+                      book_name: { type: 'string', description: 'Optional specific lorebook name (can be any installed lorebook)' },
                       search_in: { type: 'string', enum: ['all', 'name', 'keys', 'content'], description: 'Fields to search (default all)' },
                       filter: { type: 'string', enum: ['all', 'enabled', 'disabled', 'constant', 'outlet'], description: 'Status/type filter (default all)' },
                       only_constant: { type: 'boolean', description: 'Return only constant entries' },
@@ -881,7 +945,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
               name: 'get_lorebook_entries',
               label: 'Read Lorebook Entries',
               icon: 'fa-file-lines',
-              description: 'Fetch full content and all SillyTavern settings (order, depth, position, probability, sticky, cooldown, delay, triggers) for up to 20 entries by UID.',
+              description: 'Fetch full content and all SillyTavern settings (order, depth, position, probability, sticky, cooldown, delay, triggers) for up to 20 entries by UID from any lorebook.',
               settingKey: 'toolsEnabled_get_lorebook_entries',
               schema: {
                   type: 'object',
@@ -909,16 +973,33 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
               },
           },
           {
+              id: 'list_all_characters',
+              name: 'list_all_characters',
+              label: 'Discover All Characters',
+              icon: 'fa-users',
+              description: 'List or search across all character cards installed on the host (by name, tag, or text query). Returns name, avatar ID, tags, bound lorebooks, and field sizes.',
+              settingKey: 'toolsEnabled_list_all_characters',
+              schema: {
+                  type: 'object',
+                  properties: {
+                      query: { type: 'string', description: 'Optional search query matching name, tags, or description' },
+                      tag: { type: 'string', description: 'Optional tag filter' },
+                      limit: { type: 'number', description: 'Max characters to return (default 30, max 100)' },
+                      offset: { type: 'number', description: 'Pagination offset (default 0)' },
+                  },
+              },
+          },
+          {
               id: 'get_char_info',
               name: 'get_card_fields',
               label: 'Read Character Card Fields',
               icon: 'fa-user-pen',
-              description: 'Read specific fields of the active character card (or a named group member): description, personality, scenario, first_mes, mes_example, tags, authors_note, system_prompt, post_history_instructions, alternate_greetings, creator_notes, creator, character_version, depth_prompt.',
+              description: 'Read specific fields of any character card (active, workspace-attached, or any installed character by name): description, personality, scenario, first_mes, mes_example, tags, authors_note, system_prompt, post_history_instructions, alternate_greetings, creator_notes, creator, character_version, depth_prompt, lorebooks.',
               settingKey: 'toolsEnabled_get_char_info',
               schema: {
                   type: 'object',
                   properties: {
-                      character: { type: 'string', description: 'Optional character name (for group chats; defaults to current character)' },
+                      character: { type: 'string', description: 'Character name or avatar filename (defaults to primary active character)' },
                       fields: { type: 'array', items: { type: 'string' }, description: 'Card fields to retrieve' },
                   },
                   required: ['fields'],
@@ -1005,6 +1086,11 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           paperclip: `<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>`,
           menu: `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>`,
           lock: `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`,
+          pin: `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/></svg>`,
+          dockRight: `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>`,
+          floatWin: `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 5v4H5"/></svg>`,
+          atSign: `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></svg>`,
+          layers: `<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>`,
       };
 
   const QP_ICON_POOL = [
@@ -1478,6 +1564,917 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
   }
 
+  // Centralized v5 Session Registry & Lazy Per-Session Storage Engine.
+  // Decouples Copilot sessions from single-chat metadata so sessions work on the
+  // Welcome/Home screen, link many-to-many across characters/lorebooks/chats/personas,
+  // support Session Pinning across chat switches, and lazily migrate legacy v4 buckets.
+
+
+  const INDEX_FILE_ID = 'copilot_index_v5.json';
+
+  function _genId(prefix) {
+      return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  }
+
+  function _newSessionFileId(sessionId) {
+      const clean = String(sessionId || _genId('sess')).replace(/[^a-zA-Z0-9_-]/g, '_');
+      return `copilot_v5_${clean}.json`;
+  }
+
+  function normalizeLinks(links = {}) {
+      const uniq = arr => Array.isArray(arr) ? [...new Set(arr.map(x => String(x || '').trim()).filter(Boolean))] : [];
+      return {
+          characters: uniq(links?.characters),
+          lorebooks: uniq(links?.lorebooks),
+          chats: uniq(links?.chats),
+          personas: uniq(links?.personas),
+      };
+  }
+
+  function isSessionMeaningful(sess) {
+      if (!sess || typeof sess !== 'object') return false;
+      return Boolean(
+          sess._explicit
+          || sess.isPinned
+          || sess.isTemporary
+          || (Array.isArray(sess.messages) && sess.messages.length > 0)
+          || (sess.overrides && Object.keys(sess.overrides).length > 0)
+          || !!sess.preset
+          || (Array.isArray(sess.pickedChatIndices) && sess.pickedChatIndices.length > 0)
+          || (Array.isArray(sess.workspace?.items) && sess.workspace.items.some(it => !it.autoLinked))
+      );
+  }
+
+  // ─── Low-level File I/O (/api/files/*) ───────────────────────────────────────
+
+  async function saveUserJsonFile(fileId, payload, useKeepalive = false) {
+      const ctx = SillyTavern.getContext();
+      try {
+          const jsonStr = JSON.stringify(payload);
+          const b64 = btoa(unescape(encodeURIComponent(jsonStr)));
+          const headers = typeof ctx.getRequestHeaders === 'function' ? ctx.getRequestHeaders() : {};
+          const res = await fetch('/api/files/upload', {
+              method: 'POST',
+              headers: { ...headers, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ name: fileId, data: b64 }),
+              keepalive: useKeepalive,
+          });
+          return res.ok;
+      } catch (e) {
+          _dbgAdd('STORAGE_WRITE_FAILED', { file_id: fileId, error: e.message });
+          console.error(`[${EXT_DISPLAY}] saveUserJsonFile error:`, e);
+          return false;
+      }
+  }
+
+  async function deleteUserJsonFile(fileId) {
+      if (!fileId) return false;
+      const ctx = SillyTavern.getContext();
+      try {
+          const cleanName = String(fileId).replace(/^\/?user\/files\//, '');
+          const headers = typeof ctx.getRequestHeaders === 'function' ? ctx.getRequestHeaders() : {};
+          const res = await fetch('/api/files/delete', {
+              method: 'POST',
+              headers: { ...headers, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ path: `user/files/${cleanName}` }),
+          });
+          return res.ok || res.status === 404;
+      } catch (e) {
+          _dbgAdd('STORAGE_DELETE_FAILED', { file_id: fileId, error: e.message });
+          return false;
+      }
+  }
+
+  function _decodeBase64Utf8(b64) {
+      return decodeURIComponent(escape(atob(b64)));
+  }
+
+  function tryParseJsonPayload(text) {
+      try { return JSON.parse(text); } catch (_) {}
+      try { return JSON.parse(_decodeBase64Utf8(text)); } catch (_) {}
+      try { return JSON.parse(_repairJSON(text)); } catch (_) {}
+      try { return JSON.parse(_repairJSON(_decodeBase64Utf8(text))); } catch (_) {}
+      return undefined;
+  }
+
+  async function loadUserJsonFile(fileId) {
+      try {
+          const cleanName = String(fileId).replace(/^\/?user\/files\//, '');
+          const res = await fetch(`/user/files/${cleanName}`);
+          if (res.status === 404) return null;
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+          const text = await res.text();
+          const trimmed = text.trim();
+          if (!trimmed) return null;
+          if (trimmed.startsWith('<') || trimmed.startsWith('<!DOCTYPE')) {
+              _dbgAdd('STORAGE_LOAD_HTML_REDIRECT', { file_id: fileId });
+              return null;
+          }
+          const parsed = tryParseJsonPayload(trimmed);
+          if (parsed === undefined) throw new Error('Unrecoverable payload after base64/repair fallback');
+          return parsed;
+      } catch (e) {
+          _dbgAdd('STORAGE_LOAD_ERROR', { file_id: fileId, error: e.message });
+          console.error(`[${EXT_DISPLAY}] loadUserJsonFile error:`, e);
+          return false;
+      }
+  }
+
+  // ─── Centralized v5 Store State ──────────────────────────────────────────────
+
+  let _indexLoaded = false;
+  let _indexPersistedOnDisk = false;
+  let _index = {
+      _version: 5,
+      updatedAt: 0,
+      lastActiveSessionId: null,
+      sessions: [], // Array of lightweight index metadata entries
+  };
+
+  // Map<sessionId, FullSessionObject>
+  const _loadedSessions = new Map();
+
+  // Active view bucket { activeSessionId, sessions: FullSessionObject[] }
+  let _activeViewBucket = { activeSessionId: null, sessions: [] };
+  let _boundChatId = null;
+  let _boundCharId = null;
+  let _boundChatMeta = null;
+  let _initGeneration = 0;
+
+  // Debounced write queue: Map<fileId, { timer, payload }>
+  const _saveQueue = new Map();
+  const _pendingMetaSaves = new Set();
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('beforeunload', () => {
+          for (const [fileId, item] of _saveQueue.entries()) {
+              clearTimeout(item.timer);
+              saveUserJsonFile(fileId, item.payload, true);
+          }
+      });
+  }
+
+  function _scheduleWrite(fileId, payload, force = false) {
+      const existing = _saveQueue.get(fileId);
+      if (existing) {
+          clearTimeout(existing.timer);
+          _saveQueue.delete(fileId);
+      }
+      if (force) {
+          return saveUserJsonFile(fileId, payload);
+      }
+      const timer = setTimeout(() => {
+          _saveQueue.delete(fileId);
+          saveUserJsonFile(fileId, payload);
+      }, 900);
+      _saveQueue.set(fileId, { timer, payload });
+      return Promise.resolve(true);
+  }
+
+  async function flushAllPendingSaves() {
+      const writes = [];
+      for (const [fileId, item] of _saveQueue.entries()) {
+          clearTimeout(item.timer);
+          _saveQueue.delete(fileId);
+          writes.push(saveUserJsonFile(fileId, item.payload));
+      }
+      if (_pendingMetaSaves.size) {
+          writes.push(...Array.from(_pendingMetaSaves));
+      }
+      await Promise.all(writes);
+  }
+
+  function _persistChatMetadata(ctx) {
+      if (typeof ctx?.saveMetadata !== 'function') return Promise.resolve();
+      try {
+          const p = Promise.resolve(ctx.saveMetadata()).catch(e => {
+              _dbgAdd('METADATA_SAVE_FAILED', { error: e?.message || String(e) });
+          });
+          _pendingMetaSaves.add(p);
+          p.finally(() => _pendingMetaSaves.delete(p));
+          return p;
+      } catch (_) {
+          return Promise.resolve();
+      }
+  }
+
+  // ─── Context Helpers ─────────────────────────────────────────────────────────
+
+  function resolveCurrentContextIds() {
+      const ctx = SillyTavern.getContext();
+      let charId = null;
+      const charAvatars = [];
+
+      if (ctx.groupId) {
+          charId = `group:${ctx.groupId}`;
+          const group = (ctx.groups || []).find(g => String(g.id) === String(ctx.groupId));
+          if (Array.isArray(group?.members)) {
+              for (const m of group.members) {
+                  const av = typeof m === 'string' ? m : (m?.avatar || m?.id);
+                  if (av) charAvatars.push(String(av));
+              }
+          }
+      } else {
+          const chIdx = (ctx.characterId !== undefined && ctx.characterId !== null && String(ctx.characterId) !== '')
+              ? ctx.characterId
+              : (typeof window !== 'undefined' && window.this_chid !== undefined && window.this_chid !== null ? window.this_chid : null);
+          const chars = ctx.characters || (typeof window !== 'undefined' ? window.characters : null);
+          const ch = chIdx !== null ? chars?.[chIdx] : null;
+          if (ch?.avatar) {
+              charId = String(ch.avatar);
+              charAvatars.push(charId);
+          } else if (chIdx !== null) {
+              charId = String(chIdx);
+          }
+      }
+
+      let chatId = null;
+      try {
+          const raw = typeof ctx.getCurrentChatId === 'function' ? ctx.getCurrentChatId() : ctx.chatId;
+          if (raw) chatId = String(raw);
+      } catch (_) {}
+
+      return { charId, charAvatars, chatId, chatMeta: ctx.chatMetadata || null };
+  }
+
+  function _toIndexRecord(sess, existingFileId = null) {
+      const fileId = sess.fileId || existingFileId || _newSessionFileId(sess.id);
+      sess.fileId = fileId;
+      sess.links = normalizeLinks(sess.links);
+      sess.updatedAt = sess.updatedAt || Date.now();
+      return {
+          id: sess.id,
+          fileId,
+          name: sess.name || 'Session',
+          created: sess.created || Date.now(),
+          updatedAt: sess.updatedAt,
+          messageCount: Array.isArray(sess.messages) ? sess.messages.length : 0,
+          isTemporary: !!sess.isTemporary,
+          isPinned: !!sess.isPinned,
+          links: normalizeLinks(sess.links),
+      };
+  }
+
+  function _normalizeFullSession(raw, fallbackLinks = {}) {
+      const id = raw?.id || _genId('sess');
+      const mergedLinks = normalizeLinks({
+          characters: [...(raw?.links?.characters || []), ...(fallbackLinks.characters || [])],
+          lorebooks: [...(raw?.links?.lorebooks || []), ...(fallbackLinks.lorebooks || [])],
+          chats: [...(raw?.links?.chats || []), ...(fallbackLinks.chats || [])],
+          personas: [...(raw?.links?.personas || []), ...(fallbackLinks.personas || [])],
+      });
+      return {
+          ...raw,
+          id,
+          fileId: raw?.fileId || _newSessionFileId(id),
+          name: raw?.name || 'Session 1',
+          created: raw?.created || Date.now(),
+          updatedAt: raw?.updatedAt || raw?.created || Date.now(),
+          messages: Array.isArray(raw?.messages) ? raw.messages : [],
+          isTemporary: !!raw?.isTemporary,
+          isPinned: !!raw?.isPinned,
+          links: mergedLinks,
+          workspace: raw?.workspace && typeof raw.workspace === 'object'
+              ? { items: Array.isArray(raw.workspace.items) ? raw.workspace.items : [] }
+              : { items: [] },
+      };
+  }
+
+  async function _ensureIndexLoaded() {
+      if (_indexLoaded) return true;
+      const loaded = await loadUserJsonFile(INDEX_FILE_ID);
+      if (_indexLoaded) return true; // Another concurrent call finished first and modified state
+      _indexLoaded = true;
+      if (loaded && typeof loaded === 'object' && Array.isArray(loaded.sessions)) {
+          _indexPersistedOnDisk = true;
+          _index = {
+              _version: 5,
+              updatedAt: loaded.updatedAt || Date.now(),
+              lastActiveSessionId: loaded.lastActiveSessionId || null,
+              sessions: loaded.sessions.map(rec => ({
+                  ...rec,
+                  links: normalizeLinks(rec.links),
+                  isPinned: !!rec.isPinned,
+                  isTemporary: !!rec.isTemporary,
+                  messageCount: Number(rec.messageCount) || 0,
+              })),
+          };
+      } else {
+          _indexPersistedOnDisk = false;
+          _index = { _version: 5, updatedAt: 0, lastActiveSessionId: null, sessions: [] };
+      }
+      return true;
+  }
+
+  async function _persistIndex(force = false) {
+      // Lazy allocation: if there are zero meaningful sessions and no index existed on disk,
+      // never upload an empty index file. If an index DID exist on disk and the last session
+      // was deleted, delete the index file so disk stays clean.
+      if (_index.sessions.length === 0) {
+          const queued = _saveQueue.get(INDEX_FILE_ID);
+          if (queued) { clearTimeout(queued.timer); _saveQueue.delete(INDEX_FILE_ID); }
+          if (_indexPersistedOnDisk) {
+              _indexPersistedOnDisk = false;
+              await deleteUserJsonFile(INDEX_FILE_ID);
+          }
+          return true;
+      }
+      _index.updatedAt = Date.now();
+      _indexPersistedOnDisk = true;
+      const snapshot = JSON.parse(JSON.stringify(_index));
+      return _scheduleWrite(INDEX_FILE_ID, snapshot, force);
+  }
+
+  async function persistSession(sess, force = false) {
+      if (!sess) return false;
+      if (!isSessionMeaningful(sess)) return false;
+
+      sess.updatedAt = Date.now();
+      const rec = _toIndexRecord(sess);
+      const idx = _index.sessions.findIndex(s => s.id === sess.id);
+      if (idx >= 0) _index.sessions[idx] = rec;
+      else _index.sessions.push(rec);
+
+      if (_activeViewBucket.activeSessionId === sess.id) {
+          _index.lastActiveSessionId = sess.id;
+      }
+      _loadedSessions.set(sess.id, sess);
+
+      const sessPayload = {
+          _version: 5,
+          updatedAt: sess.updatedAt,
+          session: JSON.parse(JSON.stringify(sess)),
+      };
+
+      const [okSess] = await Promise.all([
+          _scheduleWrite(rec.fileId, sessPayload, force),
+          _persistIndex(force),
+      ]);
+      return okSess;
+  }
+
+  async function _loadFullSessionById(sessionId) {
+      if (_loadedSessions.has(sessionId)) return _loadedSessions.get(sessionId);
+      const rec = _index.sessions.find(s => s.id === sessionId);
+      if (!rec?.fileId) return null;
+      const payload = await loadUserJsonFile(rec.fileId);
+      if (!payload || payload === false) return payload; // null = missing, false = corrupted
+      const rawSess = payload.session || payload;
+      const full = _normalizeFullSession({ ...rawSess, id: rec.id, fileId: rec.fileId, isPinned: rec.isPinned ?? rawSess.isPinned }, rec.links);
+      _loadedSessions.set(full.id, full);
+      return full;
+  }
+
+  // ─── Legacy v4 & extensionSettings Migration ─────────────────────────────────
+
+  async function _migrateLegacyForCurrentContext(ctx, { charId, charAvatars, chatId, chatMeta }, getSettingsFn, saveSettingsFn, isSuperseded) {
+      let importedSessions = [];
+      const meta = chatMeta?.st_copilot;
+
+      // 1. Migrate v4 or pre-v4 chatMetadata bucket file (non-destructively).
+      if (chatId && meta && meta.file_id && !meta.migratedToV5) {
+          // Only migrate if this chat matches meta.chat_id (or legacy format without chat_id),
+          // or if branched chat carries non-empty sessions.
+          const legacyPayload = await loadUserJsonFile(meta.file_id);
+          if (isSuperseded()) return null;
+
+          if (legacyPayload && legacyPayload !== false && Array.isArray(legacyPayload.bucket?.sessions)) {
+              const isBranch = meta.format === 'v4' && meta.chat_id && meta.chat_id !== chatId;
+              for (const oldSess of legacyPayload.bucket.sessions) {
+                  if (!isSessionMeaningful(oldSess)) continue;
+                  // If this chat was branched from another chat, clone session IDs so the branch gets independent copies;
+                  // otherwise preserve session ID if not already in _index.
+                  const alreadyExists = _index.sessions.some(s => s.id === oldSess.id);
+                  const nextId = (isBranch || alreadyExists) ? _genId('sess') : oldSess.id;
+                  const full = _normalizeFullSession(
+                      { ...oldSess, id: nextId, fileId: _newSessionFileId(nextId), _explicit: true },
+                      {
+                          characters: charAvatars.length ? charAvatars : (charId && charId !== 'global' ? [charId] : []),
+                          chats: [chatId],
+                      },
+                  );
+                  importedSessions.push(full);
+              }
+              if (importedSessions.length > 0) {
+                  for (const s of importedSessions) {
+                      await persistSession(s, true);
+                      if (isSuperseded()) return null;
+                  }
+                  chatMeta.st_copilot = { ...meta, migratedToV5: true };
+                  await _persistChatMetadata(ctx);
+                  _dbgAdd('STORAGE_MIGRATED_V4_TO_V5', { chatId, count: importedSessions.length });
+              } else if (isBranch) {
+                  delete chatMeta.st_copilot;
+                  await _persistChatMetadata(ctx);
+              }
+          }
+      }
+
+      // 2. Migrate ancient extensionSettings.sessions[charId] if present.
+      if (typeof getSettingsFn === 'function') {
+          const s = getSettingsFn();
+          const key = charId || 'global';
+          if (s?.sessions?.[key]) {
+              const legacyBuckets = [];
+              if (chatId && s.sessions[key][chatId]?.sessions?.length) {
+                  legacyBuckets.push({ subKey: chatId, list: s.sessions[key][chatId].sessions });
+              }
+              if (s.sessions[key].unified?.sessions?.length) {
+                  legacyBuckets.push({ subKey: 'unified', list: s.sessions[key].unified.sessions });
+              }
+              for (const b of legacyBuckets) {
+                  for (const oldSess of b.list) {
+                      if (!isSessionMeaningful(oldSess)) continue;
+                      const nextId = _genId('sess');
+                      const full = _normalizeFullSession(
+                          { ...oldSess, id: nextId, fileId: _newSessionFileId(nextId), _explicit: true },
+                          {
+                              characters: charAvatars.length ? charAvatars : (charId && charId !== 'global' ? [charId] : []),
+                              chats: chatId ? [chatId] : [],
+                          },
+                      );
+                      await persistSession(full, true);
+                      importedSessions.push(full);
+                  }
+                  delete s.sessions[key][b.subKey];
+              }
+              if (legacyBuckets.length && typeof saveSettingsFn === 'function') {
+                  saveSettingsFn();
+              }
+          }
+      }
+
+      return importedSessions;
+  }
+
+  // ─── Context Matching & Bucket Synchronization ──────────────────────────────
+
+  function _recordMatchesContext(rec, { charId, charAvatars, chatId }) {
+      const links = rec.links || {};
+      if (chatId && Array.isArray(links.chats) && links.chats.includes(chatId)) {
+          return true;
+      }
+      // If no chat is open (Welcome / Home screen), match unbound sessions (no chat & no character links).
+      if (!chatId && !charId) {
+          return (!links.chats?.length) && (!links.characters?.length);
+      }
+      // Note: sessions linked strictly to a DIFFERENT chat of the same character remain
+      // accessible in the centralized "Character" / "All" session filters without polluting
+      // a brand-new blank RP chat's default bucket unless they have no chat link (character-wide session).
+      if (Array.isArray(links.characters) && links.characters.length > 0 && (!links.chats || links.chats.length === 0)) {
+          if (charId && links.characters.includes(charId)) return true;
+          if (charAvatars.some(av => links.characters.includes(av))) return true;
+      }
+      return false;
+  }
+
+  function isContextCurrent() {
+      const { chatId, charId } = resolveCurrentContextIds();
+      return chatId === _boundChatId && charId === _boundCharId;
+  }
+
+  async function syncContextBucket({ forceReset = false, getSettingsFn = null, saveSettingsFn = null } = {}) {
+      const gen = ++_initGeneration;
+      const ctx = SillyTavern.getContext();
+      const ctxIds = resolveCurrentContextIds();
+      const { charId, chatId, chatMeta } = ctxIds;
+      const superseded = () => gen !== _initGeneration || (chatMeta && SillyTavern.getContext().chatMetadata !== chatMeta);
+
+      // Same-context re-entrant CHAT_CHANGED check (keeps unsaved in-memory edits intact).
+      if (!forceReset && _indexLoaded && chatId === _boundChatId && charId === _boundCharId && chatMeta === _boundChatMeta) {
+          _dbgAdd('STORAGE_SAME_CONTEXT_SKIP', { chatId, charId });
+          return;
+      }
+
+      // Check if the currently active session is PINNED before flushing/switching.
+      const currentActive = _activeViewBucket.sessions.find(s => s.id === _activeViewBucket.activeSessionId) || null;
+      const keepPinnedSession = !forceReset && currentActive && currentActive.isPinned;
+
+      await flushAllPendingSaves();
+      if (superseded()) return;
+
+      await _ensureIndexLoaded();
+      if (superseded()) return;
+
+      if (forceReset) {
+          // Delete all sessions linked to this current context (or currently in _activeViewBucket).
+          const idsToRemove = new Set(_activeViewBucket.sessions.map(s => s.id));
+          for (const rec of _index.sessions) {
+              if (_recordMatchesContext(rec, ctxIds)) idsToRemove.add(rec.id);
+          }
+          for (const id of idsToRemove) {
+              const rec = _index.sessions.find(s => s.id === id);
+              if (rec?.fileId) {
+                  const q = _saveQueue.get(rec.fileId);
+                  if (q) { clearTimeout(q.timer); _saveQueue.delete(rec.fileId); }
+                  await deleteUserJsonFile(rec.fileId);
+              }
+              _loadedSessions.delete(id);
+          }
+          _index.sessions = _index.sessions.filter(s => !idsToRemove.has(s.id));
+          if (idsToRemove.has(_index.lastActiveSessionId)) _index.lastActiveSessionId = null;
+          await _persistIndex(true);
+
+          if (chatMeta?.st_copilot) {
+              if (chatMeta.st_copilot.file_id) await deleteUserJsonFile(chatMeta.st_copilot.file_id);
+              delete chatMeta.st_copilot;
+              await _persistChatMetadata(ctx);
+          }
+
+          _boundChatId = chatId;
+          _boundCharId = charId;
+          _boundChatMeta = chatMeta;
+          _activeViewBucket = { activeSessionId: null, sessions: [] };
+          _dbgAdd('SESSION_FORCE_RESET_V5', { charId, chatId, removed: idsToRemove.size });
+          return;
+      }
+
+      // Perform lazy non-destructive v4 -> v5 migration if this chat still carries v4 metadata.
+      await _migrateLegacyForCurrentContext(ctx, ctxIds, getSettingsFn, saveSettingsFn, superseded);
+      if (superseded()) return;
+
+      // Gather matching index entries for the current context.
+      const matchingRecords = _index.sessions
+          .filter(rec => _recordMatchesContext(rec, ctxIds))
+          .sort((a, b) => (a.created || 0) - (b.created || 0));
+
+      const loadedList = [];
+      for (const rec of matchingRecords) {
+          const full = await _loadFullSessionById(rec.id);
+          if (superseded()) return;
+          if (full && full !== false) {
+              loadedList.push(full);
+          } else if (full === false && typeof toastr !== 'undefined') {
+              _dbgAdd('STORAGE_V5_CORRUPT_SESSION', { id: rec.id, fileId: rec.fileId });
+              toastr.error(`Copilot session "${rec.name}" could not be parsed; its file was left on disk for recovery.`, EXT_DISPLAY);
+          }
+      }
+
+      // If a session was pinned across the chat switch, keep it in the active view and keep it active!
+      if (keepPinnedSession) {
+          if (!loadedList.some(s => s.id === currentActive.id)) {
+              loadedList.unshift(currentActive);
+          }
+          _boundChatId = chatId;
+          _boundCharId = charId;
+          _boundChatMeta = chatMeta;
+          _activeViewBucket = {
+              activeSessionId: currentActive.id,
+              sessions: loadedList,
+          };
+          _dbgAdd('STORAGE_PINNED_SESSION_KEPT', { sessionId: currentActive.id, chatId, charId });
+          return;
+      }
+
+      // Clean up any temporary session that was left behind in the previous view bucket.
+      if (currentActive && currentActive.isTemporary) {
+          await deleteSessionById(currentActive.id);
+          if (superseded()) return;
+      }
+
+      let nextActiveId = null;
+      if (loadedList.length > 0) {
+          const preferred = loadedList.find(s => s.id === _index.lastActiveSessionId);
+          nextActiveId = preferred ? preferred.id : loadedList[loadedList.length - 1].id;
+      }
+
+      _boundChatId = chatId;
+      _boundCharId = charId;
+      _boundChatMeta = chatMeta;
+      _activeViewBucket = {
+          activeSessionId: nextActiveId,
+          sessions: loadedList,
+      };
+      _dbgAdd('STORAGE_V5_CONTEXT_READY', { charId, chatId, count: loadedList.length, activeSessionId: nextActiveId });
+  }
+
+  // ─── Public Bucket & Centralized Session Operations ──────────────────────────
+
+  function getActiveViewBucket() {
+      return _activeViewBucket;
+  }
+
+  function getSessionIndex() {
+      return _index;
+  }
+
+  function autoLinkSessionToCurrentContext(sess) {
+      if (!sess) return;
+      const { charId, charAvatars, chatId } = resolveCurrentContextIds();
+      const chars = charAvatars.length ? charAvatars : (charId && charId !== 'global' ? [charId] : []);
+      sess.links = normalizeLinks({
+          characters: [...(sess.links?.characters || []), ...chars],
+          lorebooks: sess.links?.lorebooks || [],
+          chats: [...(sess.links?.chats || []), ...(chatId ? [chatId] : [])],
+          personas: sess.links?.personas || [],
+      });
+  }
+
+  function createCentralSession(name, isTemporary = false, explicit = true) {
+      const id = _genId('sess');
+      const sess = _normalizeFullSession({
+          id,
+          fileId: _newSessionFileId(id),
+          name: name || `Session ${_activeViewBucket.sessions.length + 1}`,
+          created: Date.now(),
+          updatedAt: Date.now(),
+          messages: [],
+          isTemporary: !!isTemporary,
+          isPinned: false,
+      });
+      if (explicit) sess._explicit = true;
+      autoLinkSessionToCurrentContext(sess);
+
+      if (explicit) {
+          const prev = _activeViewBucket.sessions.find(s => s.id === _activeViewBucket.activeSessionId);
+          if (prev && prev.isTemporary) {
+              deleteSessionById(prev.id);
+          }
+      }
+
+      _activeViewBucket.sessions.push(sess);
+      _activeViewBucket.activeSessionId = sess.id;
+      _loadedSessions.set(sess.id, sess);
+
+      if (explicit) {
+          persistSession(sess, false);
+      }
+      return sess;
+  }
+
+  function commitActiveSessionChanges(force = false) {
+      const active = _activeViewBucket.sessions.find(s => s.id === _activeViewBucket.activeSessionId);
+      const promises = [];
+      if (active && isSessionMeaningful(active)) {
+          // Ensure lazy draft gets linked to current context on its very first meaningful write if still unlinked.
+          if (!active.links?.chats?.length && !active.links?.characters?.length) {
+              autoLinkSessionToCurrentContext(active);
+          }
+          promises.push(persistSession(active, force));
+      }
+      // Also persist any other modified meaningful sessions in the view bucket.
+      for (const s of _activeViewBucket.sessions) {
+          if (s.id !== active?.id && isSessionMeaningful(s)) {
+              promises.push(persistSession(s, force));
+          }
+      }
+      if (!promises.length) return Promise.resolve(false);
+      return Promise.all(promises).then(arr => arr.every(Boolean));
+  }
+
+  async function loadAndActivateSession(sessionId) {
+      await _ensureIndexLoaded();
+      let target = _activeViewBucket.sessions.find(s => s.id === sessionId) || await _loadFullSessionById(sessionId);
+      if (!target || target === false) return null;
+
+      const prev = _activeViewBucket.sessions.find(s => s.id === _activeViewBucket.activeSessionId);
+      if (prev && prev.isTemporary && prev.id !== sessionId) {
+          await deleteSessionById(prev.id);
+      }
+
+      if (!_activeViewBucket.sessions.some(s => s.id === target.id)) {
+          _activeViewBucket.sessions.push(target);
+      }
+      _activeViewBucket.activeSessionId = target.id;
+      _index.lastActiveSessionId = target.id;
+      if (isSessionMeaningful(target)) {
+          await _persistIndex(false);
+      }
+      _dbgAdd('SESSION_ACTIVATED_V5', { id: target.id, isPinned: target.isPinned });
+      return target;
+  }
+
+  function deleteSessionSync(sessionId) {
+      if (!sessionId) return { nextSession: null, cleanupPromise: Promise.resolve() };
+      const rec = _index.sessions.find(s => s.id === sessionId);
+      const inBucket = _activeViewBucket.sessions.find(s => s.id === sessionId);
+      const fileId = rec?.fileId || inBucket?.fileId || null;
+
+      _activeViewBucket.sessions = _activeViewBucket.sessions.filter(s => s.id !== sessionId);
+      _index.sessions = _index.sessions.filter(s => s.id !== sessionId);
+      _loadedSessions.delete(sessionId);
+
+      if (_activeViewBucket.activeSessionId === sessionId) {
+          _activeViewBucket.activeSessionId = _activeViewBucket.sessions.length
+              ? _activeViewBucket.sessions[_activeViewBucket.sessions.length - 1].id
+              : null;
+      }
+      if (_index.lastActiveSessionId === sessionId) {
+          _index.lastActiveSessionId = _activeViewBucket.activeSessionId;
+      }
+
+      const cleanupPromise = (async () => {
+          if (fileId) {
+              const queued = _saveQueue.get(fileId);
+              if (queued) { clearTimeout(queued.timer); _saveQueue.delete(fileId); }
+              await deleteUserJsonFile(fileId);
+          }
+          await _persistIndex(true);
+      })();
+      _dbgAdd('SESSION_DELETED_V5', { id: sessionId });
+      const nextSession = _activeViewBucket.sessions.find(s => s.id === _activeViewBucket.activeSessionId) || null;
+      return { nextSession, cleanupPromise };
+  }
+
+  async function deleteSessionById(sessionId) {
+      const { nextSession, cleanupPromise } = deleteSessionSync(sessionId);
+      await cleanupPromise;
+      return nextSession;
+  }
+
+  function renameSessionById(sessionId, newName) {
+      const trimmed = String(newName || '').trim();
+      if (!trimmed) return false;
+      const full = _loadedSessions.get(sessionId) || _activeViewBucket.sessions.find(s => s.id === sessionId);
+      const rec = _index.sessions.find(s => s.id === sessionId);
+      if (full) {
+          full.name = trimmed;
+          full._explicit = true;
+          persistSession(full, false);
+          return true;
+      }
+      if (rec) {
+          rec.name = trimmed;
+          rec.updatedAt = Date.now();
+          _persistIndex(false);
+          return true;
+      }
+      return false;
+  }
+
+  function setSessionPinned(sessionId, pinned) {
+      const full = _loadedSessions.get(sessionId) || _activeViewBucket.sessions.find(s => s.id === sessionId);
+      const rec = _index.sessions.find(s => s.id === sessionId);
+      const nextVal = !!pinned;
+      if (full) {
+          full.isPinned = nextVal;
+          if (nextVal) full._explicit = true;
+          persistSession(full, false);
+      } else if (rec) {
+          rec.isPinned = nextVal;
+          rec.updatedAt = Date.now();
+          _persistIndex(false);
+      }
+      return nextVal;
+  }
+
+  function isActiveSessionPinned() {
+      const active = _activeViewBucket.sessions.find(s => s.id === _activeViewBucket.activeSessionId);
+      return !!(active && active.isPinned);
+  }
+
+  function linkEntityToSession(session, type, id) {
+      if (!session || !id) return false;
+      const cleanId = String(id).trim();
+      if (!cleanId) return false;
+      session.links = normalizeLinks(session.links);
+      const map = {
+          character: 'characters',
+          characters: 'characters',
+          lorebook: 'lorebooks',
+          lorebooks: 'lorebooks',
+          chat: 'chats',
+          chats: 'chats',
+          persona: 'personas',
+          personas: 'personas',
+      };
+      const key = map[type];
+      if (!key) return false;
+      if (!session.links[key].includes(cleanId)) {
+          session.links[key].push(cleanId);
+          if (isSessionMeaningful(session)) persistSession(session, false);
+          return true;
+      }
+      return false;
+  }
+
+  function unlinkEntityFromSession(session, type, id) {
+      if (!session || !id || !session.links) return false;
+      const cleanId = String(id).trim();
+      const map = {
+          character: 'characters', characters: 'characters',
+          lorebook: 'lorebooks', lorebooks: 'lorebooks',
+          chat: 'chats', chats: 'chats',
+          persona: 'personas', personas: 'personas',
+      };
+      const key = map[type];
+      if (!key || !Array.isArray(session.links[key])) return false;
+      const before = session.links[key].length;
+      session.links[key] = session.links[key].filter(x => x !== cleanId);
+      if (session.links[key].length !== before) {
+          if (isSessionMeaningful(session)) persistSession(session, false);
+          return true;
+      }
+      return false;
+  }
+
+  function listCentralSessions({ filter = 'all', query = '', charId = null, lorebook = null } = {}) {
+      const ctxIds = resolveCurrentContextIds();
+      const effCharId = charId ?? ctxIds.charId;
+      const effAvatars = charId ? [charId] : ctxIds.charAvatars;
+      const lq = String(query || '').trim().toLowerCase();
+
+      // Include both persisted index records and any unsaved explicit/active view sessions.
+      const mergedMap = new Map();
+      for (const rec of _index.sessions) {
+          mergedMap.set(rec.id, { ...rec, links: normalizeLinks(rec.links) });
+      }
+      for (const s of _activeViewBucket.sessions) {
+          if (isSessionMeaningful(s) || s.id === _activeViewBucket.activeSessionId) {
+              mergedMap.set(s.id, {
+                  id: s.id,
+                  fileId: s.fileId || null,
+                  name: s.name || 'Session',
+                  created: s.created || Date.now(),
+                  updatedAt: s.updatedAt || s.created || Date.now(),
+                  messageCount: Array.isArray(s.messages) ? s.messages.length : 0,
+                  isTemporary: !!s.isTemporary,
+                  isPinned: !!s.isPinned,
+                  links: normalizeLinks(s.links),
+              });
+          }
+      }
+
+      let list = Array.from(mergedMap.values());
+
+      if (filter === 'pinned') {
+          list = list.filter(rec => rec.isPinned);
+      } else if (filter === 'current') {
+          list = list.filter(rec => {
+              if (rec.id === _activeViewBucket.activeSessionId) return true;
+              if (rec.isPinned) return true;
+              if (ctxIds.chatId && rec.links.chats.includes(ctxIds.chatId)) return true;
+              if (effCharId && rec.links.characters.includes(effCharId)) return true;
+              if (effAvatars.some(av => rec.links.characters.includes(av))) return true;
+              if (!ctxIds.chatId && !effCharId && !rec.links.chats.length && !rec.links.characters.length) return true;
+              return false;
+          });
+      } else if (filter === 'character' && effCharId) {
+          list = list.filter(rec =>
+              rec.links.characters.includes(effCharId)
+              || effAvatars.some(av => rec.links.characters.includes(av))
+          );
+      } else if (filter === 'lorebook' && lorebook) {
+          list = list.filter(rec => rec.links.lorebooks.includes(lorebook));
+      }
+
+      if (lq) {
+          list = list.filter(rec => {
+              const hay = [
+                  rec.name,
+                  ...rec.links.characters,
+                  ...rec.links.lorebooks,
+                  ...rec.links.chats,
+              ].join(' ').toLowerCase();
+              return hay.includes(lq);
+          });
+      }
+
+      return list.sort((a, b) => {
+          if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+          return (b.updatedAt || b.created || 0) - (a.updatedAt || a.created || 0);
+      });
+  }
+
+  async function clearAllCentralSessions() {
+      await _ensureIndexLoaded();
+      for (const [fileId, item] of _saveQueue.entries()) {
+          clearTimeout(item.timer);
+          _saveQueue.delete(fileId);
+      }
+      const deletions = _index.sessions
+          .filter(rec => rec.fileId)
+          .map(rec => deleteUserJsonFile(rec.fileId));
+      await Promise.all(deletions);
+
+      _index.sessions = [];
+      _index.lastActiveSessionId = null;
+      _loadedSessions.clear();
+      _activeViewBucket = { activeSessionId: null, sessions: [] };
+      await _persistIndex(true);
+
+      const ctx = SillyTavern.getContext();
+      if (ctx?.chatMetadata?.st_copilot) {
+          delete ctx.chatMetadata.st_copilot;
+          await _persistChatMetadata(ctx);
+      }
+  }
+
+  function resetSessionStoreForTests() {
+      for (const [, item] of _saveQueue.entries()) clearTimeout(item.timer);
+      _saveQueue.clear();
+      _indexLoaded = false;
+      _indexPersistedOnDisk = false;
+      _index = { _version: 5, updatedAt: 0, lastActiveSessionId: null, sessions: [] };
+      _loadedSessions.clear();
+      _activeViewBucket = { activeSessionId: null, sessions: [] };
+      _boundChatId = null;
+      _boundCharId = null;
+      _boundChatMeta = null;
+      _initGeneration = 0;
+  }
+
   // Coalesces frequent UI updates (e.g. one per streamed chunk) into at most one run per
   // `minInterval` ms, always with the latest scheduled function. Re-rendering a whole message
   // and forcing layout on every chunk makes long streamed replies cost O(n²) and freezes the page.
@@ -1634,6 +2631,9 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           enabled: true,
           performanceMode: false,
           windowVisible: false,
+          windowMode: 'floating',
+          dockWidth: 420,
+          sessionDropdownFilter: 'current',
           minimized: false,
           windowX: null, windowY: null,
           iconX: null, iconY: null,
@@ -1680,12 +2680,13 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           ghostModeHotkeyEnabled: true,
           quickPromptsVisible: false,
           quickPrompts: [
-              { id: 'qp_d1', label: 'Analyze', icon: '🔍', text: 'Analyze the current scene and character motivations in detail.' },
-              { id: 'qp_d2', label: 'Ideas', icon: '💡', text: 'Give me 3 creative plot twist ideas for the current scene.' },
-              { id: 'qp_d3', label: 'Summary', icon: '📋', text: 'Summarize everything that has happened in the roleplay so far.' },
-              { id: 'qp_d4', label: 'Feelings', icon: '💭', text: 'What is {{char}} likely feeling right now and why?' },
-              { id: 'qp_d5', label: 'Next?', icon: '🎯', text: 'What are the most interesting directions the story could go next?' },
-              { ...CARD_REVIEW_QUICK_PROMPT },
+              { id: 'qp_d1', label: 'Analyze', icon: '🔍', command: 'analyze', text: 'Analyze the current scene and character motivations in detail.' },
+              { id: 'qp_d2', label: 'Ideas', icon: '💡', command: 'ideas', text: 'Give me 3 creative plot twist ideas for the current scene.' },
+              { id: 'qp_d3', label: 'Summary', icon: '📋', command: 'summary', text: 'Summarize everything that has happened in the roleplay so far.' },
+              { id: 'qp_d4', label: 'Feelings', icon: '💭', command: 'feelings', text: 'What is {{char}} likely feeling right now and why?' },
+              { id: 'qp_d5', label: 'Next?', icon: '🎯', command: 'next', text: 'What are the most interesting directions the story could go next?' },
+              { ...CARD_REVIEW_QUICK_PROMPT, command: 'card-review' },
+              { ...CANON_AUDIT_QUICK_PROMPT },
           ],
           quickPromptSets: {},
           activeQuickPromptSet: '',
@@ -1725,10 +2726,12 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           toolsEnabled_search_chat: true,
           toolsEnabled_search_lorebook: true,
           toolsEnabled_get_lorebooks: true,
+          toolsEnabled_list_all_lorebooks: true,
           toolsEnabled_list_lorebook_entries: true,
           toolsEnabled_get_lorebook_entries: true,
           toolsEnabled_ask_user: true,
           toolsEnabled_get_char_info: true,
+          toolsEnabled_list_all_characters: true,
           toolsEnabled_get_chat_stats: true,
           toolsEnabled_get_recent_messages: true,
           toolsEnabled_list_personas: true,
@@ -1744,6 +2747,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       if (Array.isArray(s.altGreetingIndices)) s.altGreetingIndices = {};
       _fillCharEditFields(s);
       _migrateCardReviewQuickPrompt(s);
+      _migrateCanonAuditQuickPrompt(s);
       _migrateDefaultPrompts(s);
       _migrateNumericBindingKeys(s);
       return s;
@@ -1777,7 +2781,16 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       s.cardReviewQPAdded = true;
       if (!Array.isArray(s.quickPrompts)) return;
       if (!s.quickPrompts.some(q => q && q.id === CARD_REVIEW_QUICK_PROMPT.id)) {
-          s.quickPrompts.push({ ...CARD_REVIEW_QUICK_PROMPT });
+          s.quickPrompts.push({ ...CARD_REVIEW_QUICK_PROMPT, command: 'card-review' });
+      }
+  }
+
+  function _migrateCanonAuditQuickPrompt(s) {
+      if (s.canonAuditQPAdded) return;
+      s.canonAuditQPAdded = true;
+      if (!Array.isArray(s.quickPrompts)) return;
+      if (!s.quickPrompts.some(q => q && q.id === CANON_AUDIT_QUICK_PROMPT.id)) {
+          s.quickPrompts.push({ ...CANON_AUDIT_QUICK_PROMPT });
       }
   }
 
@@ -1905,6 +2918,13 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       }
   }
 
+  function _currentChatId(ctx) {
+      try {
+          const id = typeof ctx.getCurrentChatId === 'function' ? ctx.getCurrentChatId() : ctx.chatId;
+          return id ? String(id) : null;
+      } catch (_) { return null; }
+  }
+
   function getBindingKey() {
       const ctx = SillyTavern.getContext();
       let charId = 'global';
@@ -1973,359 +2993,42 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       catch(_) { return false; }
   }
 
-  // ─── Storage Subsystem ─────────────────────────────
-
-  let _inMemoryBucket = { activeSessionId: null, sessions: [] };
-  let _currentSessionFileId = null;
-  let _bucketChatMeta = null;
-  const _saveQueue = new Map();
-  const _pendingMetaSaves = new Set();
+  // ─── Storage Subsystem (v5 Centralized Registry) ─────────────────────────────
 
   async function saveSessionFile(file_id, payload, useKeepalive = false) {
-      const ctx = SillyTavern.getContext();
-      try {
-          const jsonStr = JSON.stringify(payload);
-          const b64 = btoa(unescape(encodeURIComponent(jsonStr)));
-          const res = await fetch('/api/files/upload', {
-              method: 'POST',
-              headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-              body: JSON.stringify({ name: file_id, data: b64 }),
-              keepalive: useKeepalive
-          });
-          return res.ok;
-      } catch (e) {
-          _dbgAdd('STORAGE_WRITE_FAILED', { file_id, error: e.message });
-          console.error(`[${EXT_DISPLAY}] saveSessionFile error:`, e);
-          return false;
-      }
+      return saveUserJsonFile(file_id, payload, useKeepalive);
   }
 
   async function deleteSessionFile(file_id) {
-      if (!file_id) return false;
-      const ctx = SillyTavern.getContext();
-      try {
-          const cleanName = String(file_id).replace(/^\/?user\/files\//, '');
-          const res = await fetch('/api/files/delete', {
-              method: 'POST',
-              headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-              body: JSON.stringify({ path: `user/files/${cleanName}` }),
-          });
-          return res.ok || res.status === 404;
-      } catch (e) {
-          _dbgAdd('STORAGE_DELETE_FAILED', { file_id, error: e.message });
-          return false;
-      }
-  }
-
-  window.addEventListener('beforeunload', () => {
-      for (const [fileId, item] of _saveQueue.entries()) {
-          clearTimeout(item.timer);
-          saveSessionFile(fileId, item.payload, true);
-      }
-  });
-
-  function _decodeBase64Utf8(b64) {
-      return decodeURIComponent(escape(atob(b64)));
-  }
-
-  function _tryParseSessionPayload(text) {
-      try { return JSON.parse(text); } catch (_) {}
-      try { return JSON.parse(_decodeBase64Utf8(text)); } catch (_) {}
-      try { return JSON.parse(_repairJSON(text)); } catch (_) {}
-      try { return JSON.parse(_repairJSON(_decodeBase64Utf8(text))); } catch (_) {}
-      return undefined;
+      return deleteUserJsonFile(file_id);
   }
 
   async function loadSessionFile(file_id) {
-      try {
-          const res = await fetch(`/user/files/${file_id}`);
-          if (res.status === 404) return null;
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-
-          const text = await res.text();
-          const trimmed = text.trim();
-          if (!trimmed) return null;
-
-          if (trimmed.startsWith('<') || trimmed.startsWith('<!DOCTYPE')) {
-              _dbgAdd('STORAGE_LOAD_HTML_REDIRECT', { file_id });
-              return null;
-          }
-
-          const parsed = _tryParseSessionPayload(trimmed);
-          if (parsed === undefined) throw new Error('Unrecoverable payload after base64/repair fallback');
-          return parsed;
-      } catch (e) {
-          _dbgAdd('STORAGE_LOAD_ERROR', { file_id, error: e.message });
-          console.error(`[${EXT_DISPLAY}] loadSessionFile error:`, e);
-          return false; 
-      }
-  }
-
-  function _newSessionFileId() {
-      return `copilot_sess_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.json`;
-  }
-
-  // The ST chat id the in-memory bucket belongs to (null when no chat is open).
-  let _bucketChatId = null;
-  // Incremented on every initChatBucket call; an older call that is still awaiting
-  // network I/O sees a newer generation and gives up instead of overwriting state.
-  let _initGeneration = 0;
-
-  function _currentChatId(ctx) {
-      try {
-          const id = typeof ctx.getCurrentChatId === 'function' ? ctx.getCurrentChatId() : ctx.chatId;
-          return id ? String(id) : null;
-      } catch (_) { return null; }
+      return loadUserJsonFile(file_id);
   }
 
   function isBucketForCurrentChat() {
-      const id = _currentChatId(SillyTavern.getContext());
-      return !!id && id === _bucketChatId;
-  }
-
-  function _isBucketMeaningful(bucket) {
-      if (!bucket || !Array.isArray(bucket.sessions) || !bucket.sessions.length) return false;
-      return bucket.sessions.some(s =>
-          s._explicit
-          || (Array.isArray(s.messages) && s.messages.length > 0)
-          || (s.overrides && Object.keys(s.overrides).length > 0)
-          || !!s.preset
-          || (Array.isArray(s.pickedChatIndices) && s.pickedChatIndices.length > 0)
-          || s.isTemporary
-      );
-  }
-
-  async function _flushPendingSaves() {
-      const writes = [];
-      for (const [fileId, item] of _saveQueue.entries()) {
-          clearTimeout(item.timer);
-          _saveQueue.delete(fileId);
-          writes.push(saveSessionFile(fileId, item.payload));
-      }
-      if (_pendingMetaSaves.size) {
-          writes.push(...Array.from(_pendingMetaSaves));
-      }
-      await Promise.all(writes);
-  }
-
-  function _persistChatMetadata(ctx) {
-      if (typeof ctx.saveMetadata !== 'function') return Promise.resolve();
-      try {
-          const p = Promise.resolve(ctx.saveMetadata()).catch(e => {
-              _dbgAdd('METADATA_SAVE_FAILED', { error: e?.message || String(e) });
-          });
-          _pendingMetaSaves.add(p);
-          p.finally(() => _pendingMetaSaves.delete(p));
-          return p;
-      } catch (_) {
-          return Promise.resolve();
-      }
+      return isContextCurrent();
   }
 
   async function initChatBucket({ forceReset = false } = {}) {
-      const gen = ++_initGeneration;
-      const ctx = SillyTavern.getContext();
-      // Capture the chat's metadata object now. ST replaces this object when another chat
-      // loads, so writing to a later ctx.chatMetadata could tag the wrong chat.
-      const chatMeta = ctx.chatMetadata;
-      const chatId = _currentChatId(ctx);
-      const { charId } = getBindingKey();
-      const superseded = () => gen !== _initGeneration || SillyTavern.getContext().chatMetadata !== chatMeta;
-
-      if (!chatId || !chatMeta) {
-          // No chat open (e.g. the welcome screen). Nothing to attach sessions to.
-          await _flushPendingSaves();
-          if (gen !== _initGeneration) return;
-          _currentSessionFileId = null;
-          _bucketChatId = null;
-          _bucketChatMeta = null;
-          _inMemoryBucket = { activeSessionId: null, sessions: [] };
-          _dbgAdd('STORAGE_NO_CHAT', { charId });
-          return;
-      }
-
-      if (forceReset) {
-          const prevMeta = chatMeta.st_copilot || null;
-          if (prevMeta?.file_id) {
-              const queued = _saveQueue.get(prevMeta.file_id);
-              if (queued) { clearTimeout(queued.timer); _saveQueue.delete(prevMeta.file_id); }
-              await deleteSessionFile(prevMeta.file_id);
-          }
-          delete chatMeta.st_copilot;
-          await _persistChatMetadata(ctx);
-          _currentSessionFileId = null;
-          _bucketChatId = chatId;
-          _bucketChatMeta = chatMeta;
-          _inMemoryBucket = { activeSessionId: null, sessions: [] };
-          _dbgAdd('SESSION_FORCE_RESET', { charId, chatId, prevFileId: prevMeta?.file_id || null, newFileId: null });
-          return;
-      }
-
-      const meta = chatMeta.st_copilot;
-
-      // CHAT_CHANGED is also emitted for the same chat (e.g. after chat edits). The in-memory
-      // bucket is newer than the file, so reloading it would drop unsaved changes.
-      if (chatId === _bucketChatId && chatMeta === _bucketChatMeta && (
-          (meta?.format === 'v4' && meta.file_id === _currentSessionFileId)
-          || (!meta && _currentSessionFileId === null)
-      )) {
-          _dbgAdd('STORAGE_SAME_CHAT_SKIP', { chatId });
-          return;
-      }
-
-      // Finish writing the previous chat's sessions before reading anything back.
-      await _flushPendingSaves();
-      if (superseded()) return;
-
-      let targetFileId = null;
-      let payload = null;
-      let migratedFromLegacyFile = null;
-
-      if (meta && meta.file_id && meta.format === 'v4') {
-          if (meta.chat_id === chatId) {
-              targetFileId = meta.file_id;
-              payload = await loadSessionFile(targetFileId);
-              if (superseded()) return;
-          } else {
-              // The chat was branched or renamed and carried our metadata along: copy non-empty
-              // sessions into a new file so the two chats don't share one. If empty, stay lazy.
-              _dbgAdd('STORAGE_CHAT_BRANCH_DETECTED', { oldChatId: meta.chat_id, newChatId: chatId });
-              payload = await loadSessionFile(meta.file_id);
-              if (superseded()) return;
-              if (payload && payload !== false && _isBucketMeaningful(payload.bucket)) {
-                  targetFileId = _newSessionFileId();
-                  await saveSessionFile(targetFileId, payload);
-                  if (superseded()) return;
-                  chatMeta.st_copilot = { format: 'v4', file_id: targetFileId, chat_id: chatId };
-                  await _persistChatMetadata(ctx);
-                  if (superseded()) return;
-              } else {
-                  // Branched from an empty Copilot bucket: unlink lazily instead of creating junk.
-                  delete chatMeta.st_copilot;
-                  await _persistChatMetadata(ctx);
-                  if (superseded()) return;
-                  payload = null;
-                  targetFileId = null;
-              }
-          }
-      } else {
-          // Check legacy storage only when migrating; do NOT allocate a new file if nothing exists.
-          if (meta && meta.file_id && meta.format !== 'v4') {
-              payload = await loadSessionFile(meta.file_id);
-              if (superseded()) return;
-              if (payload && payload !== false) migratedFromLegacyFile = meta.file_id;
-          }
-
-          if (!payload) {
-              const s = getSettings();
-              if (s.sessions && s.sessions[charId]) {
-                  if (s.sessions[charId][chatId] && s.sessions[charId][chatId].sessions?.length > 0) {
-                      payload = { bucket: { ...s.sessions[charId][chatId] } };
-                      delete s.sessions[charId][chatId]; saveSettings();
-                  } else if (s.sessions[charId]['unified'] && s.sessions[charId]['unified'].sessions?.length > 0) {
-                      payload = { bucket: { ...s.sessions[charId]['unified'] } };
-                      delete s.sessions[charId]['unified']; saveSettings();
-                  }
-              }
-          }
-
-          if (payload && payload !== false && _isBucketMeaningful(payload.bucket)) {
-              targetFileId = _newSessionFileId();
-              _dbgAdd('STORAGE_MIGRATION_V4_INIT', { targetFileId, migratedFromLegacyFile });
-              _currentSessionFileId = targetFileId;
-              _bucketChatId = chatId;
-              _bucketChatMeta = chatMeta;
-              _inMemoryBucket = payload.bucket;
-              if (!Array.isArray(_inMemoryBucket.sessions)) _inMemoryBucket.sessions = [];
-              chatMeta.st_copilot = { format: 'v4', file_id: targetFileId, chat_id: chatId };
-              const ok = await commitBucketChanges(true);
-              await _persistChatMetadata(ctx);
-              if (ok && migratedFromLegacyFile) {
-                  await deleteSessionFile(migratedFromLegacyFile);
-              }
-              return;
-          }
-      }
-
-      if (payload === false) {
-          _dbgAdd('STORAGE_LOAD_CORRUPTED_RECOVERY', { brokenFileId: targetFileId, charId, chatId });
-          const recoveryFileId = _newSessionFileId();
-          chatMeta.st_copilot = { format: 'v4', file_id: recoveryFileId, chat_id: chatId, recoveredFrom: targetFileId };
-          await _persistChatMetadata(ctx);
-          if (superseded()) return;
-
-          _inMemoryBucket = { activeSessionId: null, sessions: [] };
-          _currentSessionFileId = recoveryFileId;
-          _bucketChatId = chatId;
-          _bucketChatMeta = chatMeta;
-          await commitBucketChanges(true);
-
-          toastr.error('Copilot session file was corrupted and could not be recovered. Started a fresh session storage for this chat; the broken file was kept on disk for manual recovery.', EXT_DISPLAY, { timeOut: 15000 });
-          return;
-      }
-
-      _currentSessionFileId = targetFileId;
-      _bucketChatId = chatId;
-      _bucketChatMeta = chatMeta;
-      if (payload && payload.bucket) {
-          _inMemoryBucket = payload.bucket;
-          if (!Array.isArray(_inMemoryBucket.sessions)) _inMemoryBucket.sessions = [];
-          _dbgAdd('STORAGE_BUCKET_LOADED', { charId, chatId, fileId: targetFileId, sessionCount: _inMemoryBucket.sessions.length });
-      } else {
-          _inMemoryBucket = { activeSessionId: null, sessions: [] };
-          _dbgAdd('STORAGE_BUCKET_LAZY_EMPTY', { charId, chatId, fileId: targetFileId });
-      }
+      return syncContextBucket({
+          forceReset,
+          getSettingsFn: getSettings,
+          saveSettingsFn: saveSettings,
+      });
   }
 
   async function commitBucketChanges(force = false) {
-      let fileName = _currentSessionFileId;
-      if (!fileName) {
-          // Lazy allocation: never create a server file or touch chatMetadata until the bucket
-          // actually has meaningful user content (messages, explicit session, overrides, preset).
-          if (!_bucketChatId || !_bucketChatMeta || !_isBucketMeaningful(_inMemoryBucket)) return false;
-          fileName = _newSessionFileId();
-          _currentSessionFileId = fileName;
-          _bucketChatMeta.st_copilot = { format: 'v4', file_id: fileName, chat_id: _bucketChatId };
-          _persistChatMetadata(SillyTavern.getContext());
-      }
-
-      const snapshot = JSON.parse(JSON.stringify(_inMemoryBucket));
-      
-      const payloadToSave = {
-          _version: 4,
-          chat_id_reference: _bucketChatId,
-          updated_at: Date.now(),
-          bucket: snapshot
-      };
-
-      if (force) {
-          const existing = _saveQueue.get(fileName);
-          if (existing) clearTimeout(existing.timer);
-          _saveQueue.delete(fileName);
-          
-          const success = await saveSessionFile(fileName, payloadToSave);
-          if (!success) _dbgAdd('STORAGE_WRITE_FAILED', { fileName });
-          return success;
-      } else {
-          const existing = _saveQueue.get(fileName);
-          if (existing) clearTimeout(existing.timer);
-
-          const timer = setTimeout(() => {
-              _saveQueue.delete(fileName);
-              saveSessionFile(fileName, payloadToSave);
-          }, 1000);
-
-          _saveQueue.set(fileName, { timer, payload: payloadToSave });
-          return true;
-      }
+      return commitActiveSessionChanges(force);
   }
 
   function saveSessionsToMetadata() {
-      commitBucketChanges();
+      commitActiveSessionChanges(false);
   }
 
   function getChatBucket() {
-      return _inMemoryBucket;
+      return getActiveViewBucket();
   }
 
   // ─── Session Helpers ─────────────────────────────────────────────────────────
@@ -2333,24 +3036,9 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
   function genId(prefix) { return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`; }
 
   function createSession(name, isTemporary = false, recordStats = true) {
-      const bucket = getChatBucket();
-      const id = genId('sess');
-      const sess = { id, name: name || `Session ${bucket.sessions.length + 1}`, created: Date.now(), messages: [], isTemporary };
-      if (recordStats) sess._explicit = true;
-      
+      const sess = createCentralSession(name, isTemporary, !!recordStats);
       if (recordStats) {
-          const prev = bucket.sessions.find(s => s.id === bucket.activeSessionId);
-          if (prev && prev.isTemporary) {
-              bucket.sessions = bucket.sessions.filter(s => s.id !== prev.id);
-          }
-      }
-
-      bucket.sessions.push(sess);
-      bucket.activeSessionId = id;
-      
-      if (recordStats) {
-          Promise.resolve().then(function () { return featureStats; }).then(m => m.recordStat(m.SM.sess));
-          saveSessionsToMetadata();
+          Promise.resolve().then(function () { return featureStats; }).then(m => m.recordStat(m.SM.sess)).catch(() => {});
       }
       _dbgAdd('SESSION_CREATED', { id: sess.id, name: sess.name, isTemporary, explicit: !!recordStats });
       return sess;
@@ -2368,10 +3056,15 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
   function setActiveSession(sessionId) {
       const bucket = getChatBucket();
-      if (!bucket.sessions.find(s => s.id === sessionId)) return;
+      const found = bucket.sessions.find(s => s.id === sessionId);
+      if (!found) {
+          // Load asynchronously from central v5 registry if not in the active view bucket yet.
+          loadAndActivateSession(sessionId);
+          return;
+      }
       const prev = bucket.sessions.find(s => s.id === bucket.activeSessionId);
       if (prev && prev.isTemporary && prev.id !== sessionId) {
-          bucket.sessions = bucket.sessions.filter(s => s.id !== prev.id);
+          deleteSessionSync(prev.id);
       }
       bucket.activeSessionId = sessionId;
       saveSessionsToMetadata();
@@ -2380,27 +3073,9 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
   function deleteCurrentSession() {
       const bucket = getChatBucket();
-      if (!bucket.sessions.length) return getActiveSession(false);
-      const deletedId = bucket.activeSessionId;
-      bucket.sessions = bucket.sessions.filter(s => s.id !== bucket.activeSessionId);
-      bucket.activeSessionId = bucket.sessions.length ? bucket.sessions[bucket.sessions.length - 1].id : null;
-      _dbgAdd('SESSION_DELETED', { id: deletedId });
-
-      if (!bucket.sessions.length && _currentSessionFileId) {
-          const oldFileId = _currentSessionFileId;
-          const queued = _saveQueue.get(oldFileId);
-          if (queued) { clearTimeout(queued.timer); _saveQueue.delete(oldFileId); }
-          _currentSessionFileId = null;
-          if (_bucketChatMeta?.st_copilot) {
-              delete _bucketChatMeta.st_copilot;
-              _persistChatMetadata(SillyTavern.getContext());
-          }
-          deleteSessionFile(oldFileId);
-          return null;
-      }
-
-      saveSessionsToMetadata();
-      return getActiveSession(false);
+      if (!bucket.sessions.length || !bucket.activeSessionId) return getActiveSession(false);
+      const { nextSession } = deleteSessionSync(bucket.activeSessionId);
+      return nextSession;
   }
 
   function getCurrentSession() {
@@ -2503,11 +3178,10 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
   function exportCurrentSession() {
       try {
           const sess = getCurrentSession();
-          const { charId, chatId } = getBindingKey();
           const ctx = SillyTavern.getContext();
-          const charName = ctx.characters?.[ctx.characterId]?.name || 'unknown';
+          const charName = ctx.characters?.[ctx.characterId]?.name || 'workspace';
           const exportData = {
-              version: 1,
+              version: 2,
               exported: new Date().toISOString(),
               charName,
               session: JSON.parse(JSON.stringify(sess)),
@@ -2540,16 +3214,20 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
               const ok = await showCustomDialog({
                   type: 'confirm',
                   title: 'Import Session',
-                  message: `Import session "${data.session.name || 'unnamed'}"${data.charName ? ` (from ${data.charName})` : ''}? It will be added to the current chat metadata.`,
+                  message: `Import session "${data.session.name || 'unnamed'}"${data.charName ? ` (from ${data.charName})` : ''}? It will be added to your centralized session library.`,
               });
               if (!ok) return;
-              const bucket = getChatBucket();
-              const imported = { ...data.session, id: genId('sess'), name: `${data.session.name || 'Imported'} (imported)` };
-              imported.isTemporary = false;
-              bucket.sessions.push(imported);
-              bucket.activeSessionId = imported.id;
-              saveSessionsToMetadata();
-              toastr.success(`Session "${escHtml(imported.name)}" imported.`, EXT_DISPLAY);
+              const created = createCentralSession(`${data.session.name || 'Imported'} (imported)`, false, true);
+              created.messages = Array.isArray(data.session.messages) ? data.session.messages : [];
+              if (data.session.overrides) created.overrides = data.session.overrides;
+              if (data.session.workspace) created.workspace = data.session.workspace;
+              if (Array.isArray(data.session.starredIds)) created.starredIds = [...data.session.starredIds];
+              if (data.session.links) {
+                  for (const ch of (data.session.links.characters || [])) linkEntityToSession(created, 'character', ch);
+                  for (const lb of (data.session.links.lorebooks || [])) linkEntityToSession(created, 'lorebook', lb);
+              }
+              await commitActiveSessionChanges(true);
+              toastr.success(`Session "${escHtml(created.name)}" imported.`, EXT_DISPLAY);
               if (onSuccessCallback) onSuccessCallback();
           } catch (e) {
               toastr.error(`Import failed: ${e.message}`, EXT_DISPLAY);
@@ -2610,8 +3288,10 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
   function getStarredMessages() {
       const s = getSettings();
       const key = getSessionFavKey();
-      if (!s.starredMessages[key]) s.starredMessages[key] = [];
-      return s.starredMessages[key];
+      const legacy = Array.isArray(s.starredMessages?.[key]) ? s.starredMessages[key] : [];
+      const sess = getActiveSession(false);
+      const sessStars = Array.isArray(sess?.starredIds) ? sess.starredIds : [];
+      return [...new Set([...legacy, ...sessStars])];
   }
 
   function isMessageStarred(msgId) {
@@ -2621,27 +3301,58 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
   function toggleStarMessage(msgId) {
       const s = getSettings();
       const key = getSessionFavKey();
-      if (!s.starredMessages[key]) s.starredMessages[key] = [];
-      const arr = s.starredMessages[key];
-      const idx = arr.indexOf(msgId);
-      if (idx >= 0) arr.splice(idx, 1);
-      else arr.push(msgId);
-      saveSettings();
-      return idx < 0; // true = now starred
+      const sess = getActiveSession(false);
+      const currentlyStarred = isMessageStarred(msgId);
+
+      if (currentlyStarred) {
+          if (Array.isArray(s.starredMessages?.[key])) {
+              s.starredMessages[key] = s.starredMessages[key].filter(id => id !== msgId);
+              saveSettings();
+          }
+          if (sess && Array.isArray(sess.starredIds)) {
+              sess.starredIds = sess.starredIds.filter(id => id !== msgId);
+              saveSessionsToMetadata();
+          }
+          return false;
+      }
+
+      if (sess) {
+          if (!Array.isArray(sess.starredIds)) sess.starredIds = [];
+          if (!sess.starredIds.includes(msgId)) sess.starredIds.push(msgId);
+          sess._explicit = true;
+          saveSessionsToMetadata();
+      } else {
+          if (!s.starredMessages[key]) s.starredMessages[key] = [];
+          s.starredMessages[key].push(msgId);
+          saveSettings();
+      }
+      return true;
+  }
+
+  function togglePinActiveSession() {
+      const sess = getCurrentSession();
+      if (!sess) return false;
+      const next = !sess.isPinned;
+      setSessionPinned(sess.id, next);
+      return next;
   }
 
   var session = /*#__PURE__*/Object.freeze({
     __proto__: null,
+    INDEX_FILE_ID: INDEX_FILE_ID,
     _migrateNumericBindingKeys: _migrateNumericBindingKeys,
     addMessage: addMessage,
+    clearAllCentralSessions: clearAllCentralSessions,
     clearAllSessionOverrides: clearAllSessionOverrides,
     commitBucketChanges: commitBucketChanges,
     createSession: createSession,
     deleteCurrentSession: deleteCurrentSession,
     deleteMsg: deleteMsg,
+    deleteSessionById: deleteSessionById,
     deleteSessionFile: deleteSessionFile,
     expandMacros: expandMacros,
     exportCurrentSession: exportCurrentSession,
+    flushAllPendingSaves: flushAllPendingSaves,
     genId: genId,
     getActiveSession: getActiveSession,
     getBindingKey: getBindingKey,
@@ -2649,6 +3360,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
     getCurrentSession: getCurrentSession,
     getEffectiveSettings: getEffectiveSettings,
     getSessionFavKey: getSessionFavKey,
+    getSessionIndex: getSessionIndex,
     getSessionOverrides: getSessionOverrides,
     getSettings: getSettings,
     getStarredMessages: getStarredMessages,
@@ -2656,18 +3368,27 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
     importSession: importSession,
     initChatBucket: initChatBucket,
     insertMessageAfter: insertMessageAfter,
+    isActiveSessionPinned: isActiveSessionPinned,
     isBucketForCurrentChat: isBucketForCurrentChat,
     isMessageStarred: isMessageStarred,
+    linkEntityToSession: linkEntityToSession,
+    listCentralSessions: listCentralSessions,
+    loadAndActivateSession: loadAndActivateSession,
     loadSessionFile: loadSessionFile,
+    renameSessionById: renameSessionById,
+    resetSessionStoreForTests: resetSessionStoreForTests,
     saveSessionFile: saveSessionFile,
     saveSessionsToMetadata: saveSessionsToMetadata,
     saveSettings: saveSettings,
     setActiveSession: setActiveSession,
     setSessionOverride: setSessionOverride,
+    setSessionPinned: setSessionPinned,
     showSessionDialog: showSessionDialog,
+    togglePinActiveSession: togglePinActiveSession,
     toggleStarMessage: toggleStarMessage,
     truncateAfter: truncateAfter,
     truncateFrom: truncateFrom,
+    unlinkEntityFromSession: unlinkEntityFromSession,
     updateMessage: updateMessage
   });
 
@@ -2856,8 +3577,251 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       const ctx = getSTContext();
       try {
           if (typeof ctx.reloadEditor === 'function') ctx.reloadEditor(name);
+          else if (typeof ctx.reloadWorldInfoEditor === 'function') ctx.reloadWorldInfoEditor(name, true);
           else if (typeof _stWorldInfo?.reloadEditor === 'function') _stWorldInfo.reloadEditor(name);
       } catch (_) {}
+  }
+
+  function resolveCharacterEntity(charOrAvatar) {
+      if (!charOrAvatar) return getActiveCharacter();
+      const chars = getAllCharacters();
+      if (typeof charOrAvatar === 'object' && charOrAvatar.avatar) {
+          return chars.find(c => c === charOrAvatar || c?.avatar === charOrAvatar.avatar) || charOrAvatar;
+      }
+      const q = String(charOrAvatar).trim();
+      if (!q) return getActiveCharacter();
+      const qLow = q.toLowerCase();
+      const qNoExt = qLow.replace(/\.[^/.]+$/, '');
+      return chars.find(c => c?.avatar === q)
+          || chars.find(c => String(c?.avatar || '').toLowerCase() === qLow)
+          || chars.find(c => String(c?.avatar || '').toLowerCase().replace(/\.[^/.]+$/, '') === qNoExt)
+          || chars.find(c => String(c?.name || '').trim().toLowerCase() === qLow)
+          || null;
+  }
+
+  function getCharaFilenameForAvatar(avatar, charIdx = null) {
+      if (!avatar) return '';
+      if (typeof _stUtils?.getCharaFilename === 'function') {
+          try {
+              const fn = _stUtils.getCharaFilename(charIdx, { manualAvatarKey: avatar });
+              if (fn) return fn;
+          } catch (_) {}
+      }
+      return String(avatar).replace(/\.[^/.]+$/, '');
+  }
+
+  function _getWorldInfoSettingsContainer() {
+      const ctx = getSTContext();
+      if (_stWorldInfo?.world_info && typeof _stWorldInfo.world_info === 'object') return _stWorldInfo.world_info;
+      if (typeof window !== 'undefined' && window.world_info && typeof window.world_info === 'object') return window.world_info;
+      if (ctx.world_info && typeof ctx.world_info === 'object') return ctx.world_info;
+      ctx.world_info = { charLore: [] };
+      return ctx.world_info;
+  }
+
+  function _addBookToHostLists(bookName) {
+      const ctx = getSTContext();
+      const lists = [
+          ctx.world_names,
+          _stWorldInfo?.world_names,
+          typeof window !== 'undefined' ? window.world_names : null,
+      ];
+      for (const arr of lists) {
+          if (Array.isArray(arr) && !arr.includes(bookName)) {
+              arr.push(bookName);
+          }
+      }
+  }
+
+  function _removeBookFromHostLists(bookName) {
+      const ctx = getSTContext();
+      const lists = [
+          ctx.world_names,
+          _stWorldInfo?.world_names,
+          typeof window !== 'undefined' ? window.world_names : null,
+      ];
+      for (const arr of lists) {
+          if (Array.isArray(arr)) {
+              const idx = arr.indexOf(bookName);
+              if (idx !== -1) arr.splice(idx, 1);
+          }
+      }
+  }
+
+  async function createWorldInfoBook(name, initialData = { entries: {} }) {
+      const bookName = String(name || '').trim();
+      if (!bookName) throw new Error('Lorebook name cannot be empty');
+
+      const ctx = getSTContext();
+      const existing = getWorldNames();
+      const alreadyExisted = existing.some(n => String(n).toLowerCase() === bookName.toLowerCase());
+      const resolvedName = alreadyExisted
+          ? existing.find(n => String(n).toLowerCase() === bookName.toLowerCase())
+          : bookName;
+
+      if (!alreadyExisted) {
+          let createdViaHost = false;
+          if (typeof ctx.createNewWorldInfo === 'function') {
+              await ctx.createNewWorldInfo(resolvedName, { interactive: false });
+              createdViaHost = true;
+          } else if (typeof _stWorldInfo?.createNewWorldInfo === 'function') {
+              await _stWorldInfo.createNewWorldInfo(resolvedName, { interactive: false });
+              createdViaHost = true;
+          } else if (typeof window !== 'undefined' && typeof window.createNewWorldInfo === 'function') {
+              await window.createNewWorldInfo(resolvedName, { interactive: false });
+              createdViaHost = true;
+          }
+
+          const payload = {
+              entries: (initialData && typeof initialData.entries === 'object') ? { ...initialData.entries } : {},
+              extensions: (initialData && typeof initialData.extensions === 'object') ? { ...initialData.extensions } : {},
+          };
+
+          if (!createdViaHost || Object.keys(payload.entries).length > 0) {
+              await saveWorldInfoBook$1(resolvedName, payload, true);
+          }
+          _addBookToHostLists(resolvedName);
+          if (typeof ctx.updateWorldInfoList === 'function') {
+              try { await ctx.updateWorldInfoList(); } catch (_) {}
+          }
+      } else if (initialData && initialData.entries && Object.keys(initialData.entries).length > 0) {
+          await saveWorldInfoBook$1(resolvedName, initialData, true);
+      }
+
+      return { ok: true, name: resolvedName, created: !alreadyExisted, alreadyExisted };
+  }
+
+  async function deleteWorldInfoBook(name) {
+      const bookName = String(name || '').trim();
+      if (!bookName) return false;
+      const ctx = getSTContext();
+      try {
+          if (typeof ctx.deleteWorldInfo === 'function') {
+              await ctx.deleteWorldInfo(bookName);
+          } else {
+              const res = await fetch('/api/worldinfo/delete', {
+                  method: 'POST',
+                  headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ name: bookName }),
+              });
+              if (!res.ok && res.status !== 404) return false;
+          }
+          _removeBookFromHostLists(bookName);
+          if (typeof ctx.updateWorldInfoList === 'function') {
+              try { await ctx.updateWorldInfoList(); } catch (_) {}
+          }
+          return true;
+      } catch (_) {
+          return false;
+      }
+  }
+
+  function getCharacterLorebookBindings(charOrAvatar) {
+      const char = resolveCharacterEntity(charOrAvatar);
+      if (!char || !char.avatar) return null;
+      const charaFileName = getCharaFilenameForAvatar(char.avatar);
+      const primary = String(char.data?.extensions?.world ?? char.world ?? '').trim();
+      const wiSettings = _getWorldInfoSettingsContainer();
+      const charLore = Array.isArray(wiSettings.charLore) ? wiSettings.charLore : [];
+      const rec = charLore.find(e => e && (e.name === charaFileName || e.name === char.avatar));
+      const extraBooks = Array.isArray(rec?.extraBooks) ? [...rec.extraBooks] : [];
+      return { char, avatar: char.avatar, charaFileName, primary, extraBooks };
+  }
+
+  function _persistExtraBooksForChar(char, nextExtraBooks) {
+      const ctx = getSTContext();
+      const charaFileName = getCharaFilenameForAvatar(char.avatar);
+      const wiSettings = _getWorldInfoSettingsContainer();
+      if (!Array.isArray(wiSettings.charLore)) wiSettings.charLore = [];
+      const cleanNext = [...new Set((nextExtraBooks || []).map(b => String(b || '').trim()).filter(Boolean))];
+
+      // Remove any existing records under either stem or full avatar name, then re-insert cleanly if non-empty
+      wiSettings.charLore = wiSettings.charLore.filter(e => e && e.name !== charaFileName && e.name !== char.avatar);
+      if (cleanNext.length > 0) {
+          wiSettings.charLore.push({ name: charaFileName, extraBooks: cleanNext });
+      }
+
+      if (typeof _stWorldInfo?.saveWorldInfoSettings === 'function') _stWorldInfo.saveWorldInfoSettings();
+      else if (typeof window !== 'undefined' && typeof window.saveWorldInfoSettings === 'function') window.saveWorldInfoSettings();
+      ctx.saveSettingsDebounced?.();
+      if (typeof _stWorldInfo?.printWorldInfoCharacters === 'function') _stWorldInfo.printWorldInfoCharacters();
+      else if (typeof window !== 'undefined' && typeof window.printWorldInfoCharacters === 'function') window.printWorldInfoCharacters();
+  }
+
+  async function _persistPrimaryBookForChar(char, nextPrimary) {
+      const worldVal = String(nextPrimary || '').trim();
+      const existingExt = (char.data?.extensions && typeof char.data.extensions === 'object')
+          ? { ...char.data.extensions }
+          : {};
+      existingExt.world = worldVal;
+
+      const mergePayload = {
+          avatar: char.avatar,
+          world: worldVal,
+          data: {
+              extensions: existingExt,
+          },
+      };
+      const res = await fetch('/api/characters/merge-attributes', {
+          method: 'POST',
+          headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify(mergePayload),
+      });
+      if (!res.ok) {
+          const errText = await res.text().catch(() => res.statusText);
+          throw new Error(`Failed to update character primary lorebook: HTTP ${res.status}: ${errText}`);
+      }
+      if (!char.data) char.data = {};
+      char.data.extensions = existingExt;
+      char.world = worldVal;
+      await refreshCharacter(char.avatar);
+  }
+
+  async function bindLorebookToCharacter(charOrAvatar, bookName, { slot = 'primary', action = 'bind' } = {}) {
+      const cleanBook = String(bookName || '').trim();
+      if (!cleanBook) throw new Error('Lorebook name is required for character binding');
+      const bindings = getCharacterLorebookBindings(charOrAvatar);
+      if (!bindings) throw new Error(`Target character "${charOrAvatar || '(active)'}" not found`);
+
+      const { char, primary: prevPrimary, extraBooks: prevExtraBooks } = bindings;
+      const normSlot = String(slot || 'primary').toLowerCase() === 'extra' ? 'extra' : 'primary';
+      const normAct = String(action || 'bind').toLowerCase() === 'unbind' ? 'unbind' : 'bind';
+
+      if (normSlot === 'primary') {
+          const nextPrimary = normAct === 'unbind'
+              ? (prevPrimary === cleanBook ? '' : prevPrimary)
+              : cleanBook;
+          await _persistPrimaryBookForChar(char, nextPrimary);
+      } else {
+          const nextExtra = normAct === 'unbind'
+              ? prevExtraBooks.filter(b => b !== cleanBook)
+              : (prevExtraBooks.includes(cleanBook) ? prevExtraBooks : [...prevExtraBooks, cleanBook]);
+          _persistExtraBooksForChar(char, nextExtra);
+      }
+
+      return {
+          ok: true,
+          avatar: char.avatar,
+          charName: char.name || char.avatar,
+          bookName: cleanBook,
+          slot: normSlot,
+          action: normAct,
+          prevPrimary,
+          prevExtraBooks,
+      };
+  }
+
+  async function restoreCharacterLorebookBindings(charOrAvatar, { prevPrimary, prevExtraBooks } = {}) {
+      const bindings = getCharacterLorebookBindings(charOrAvatar);
+      if (!bindings) return false;
+      const { char } = bindings;
+      if (prevPrimary !== undefined) {
+          await _persistPrimaryBookForChar(char, prevPrimary);
+      }
+      if (Array.isArray(prevExtraBooks)) {
+          _persistExtraBooksForChar(char, prevExtraBooks);
+      }
+      return true;
   }
 
   async function uploadUserFile(fileName, content, { isBase64 = false, keepalive = false } = {}) {
@@ -2894,11 +3858,16 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
   var stBridge = /*#__PURE__*/Object.freeze({
     __proto__: null,
+    bindLorebookToCharacter: bindLorebookToCharacter,
+    createWorldInfoBook: createWorldInfoBook,
     createWorldInfoEntry: createWorldInfoEntry,
     deleteUserFile: deleteUserFile,
+    deleteWorldInfoBook: deleteWorldInfoBook,
     getActiveCharacter: getActiveCharacter,
     getActivePersonaId: getActivePersonaId,
     getAllCharacters: getAllCharacters,
+    getCharaFilenameForAvatar: getCharaFilenameForAvatar,
+    getCharacterLorebookBindings: getCharacterLorebookBindings,
     getCurrentChatId: getCurrentChatId,
     getHostPersonasModule: getHostPersonasModule,
     getHostUtilsModule: getHostUtilsModule,
@@ -2912,6 +3881,8 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
     readUserFile: readUserFile,
     refreshCharacter: refreshCharacter,
     reloadWorldInfoEditor: reloadWorldInfoEditor,
+    resolveCharacterEntity: resolveCharacterEntity,
+    restoreCharacterLorebookBindings: restoreCharacterLorebookBindings,
     saveWorldInfoBook: saveWorldInfoBook$1,
     uploadUserFile: uploadUserFile
   });
@@ -2926,12 +3897,72 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
   const BACKUP_FILE_NAME = 'copilot_backups.json';
   const MAX_PER_RESOURCE = 10;
+  const MAX_CHANGESETS = 25;
 
   let _store = {}; // { [resourceKey]: Array<{ id, ts, label, snapshot }> }
+  let _changesets = []; // Array<{ id, ts, label, steps: Array<object>, undone?: boolean }>
+  let _loadedFromDisk = false;
   let _persistTimer = null;
+
+  const _undoStepHandlers = new Map();
+
+  // Built-in structural handlers via st-bridge
+  _undoStepHandlers.set('lorebook_created', async (step) => {
+      if (!step?.bookName) return false;
+      return await deleteWorldInfoBook(step.bookName);
+  });
+
+  _undoStepHandlers.set('lorebook_binding', async (step) => {
+      if (!step?.avatar) return false;
+      return await restoreCharacterLorebookBindings(step.avatar, {
+          prevPrimary: step.prevPrimary,
+          prevExtraBooks: step.prevExtraBooks,
+      });
+  });
+
+  function registerUndoStepHandler(kind, handlerFn) {
+      if (kind && typeof handlerFn === 'function') {
+          _undoStepHandlers.set(kind, handlerFn);
+      }
+  }
 
   function _clone(val) {
       return JSON.parse(JSON.stringify(val));
+  }
+
+  async function loadPersistedBackups() {
+      if (_loadedFromDisk) return _store;
+      _loadedFromDisk = true;
+      try {
+          const text = await readUserFile(BACKUP_FILE_NAME);
+          if (!text || !text.trim() || text.trim().startsWith('<')) return _store;
+          const parsed = JSON.parse(text);
+          if (parsed && typeof parsed === 'object') {
+              if (parsed.resources && typeof parsed.resources === 'object') {
+                  for (const [k, list] of Object.entries(parsed.resources)) {
+                      if (!Array.isArray(list)) continue;
+                      const existing = _store[k] || [];
+                      const seen = new Set(existing.map(b => b.id));
+                      const merged = [...existing, ...list.filter(b => b && b.id && !seen.has(b.id))]
+                          .sort((a, b) => (b.ts || 0) - (a.ts || 0))
+                          .slice(0, MAX_PER_RESOURCE);
+                      _store[k] = merged;
+                  }
+              }
+              if (Array.isArray(parsed.changesets)) {
+                  const seenCs = new Set(_changesets.map(c => c.id));
+                  _changesets = [
+                      ..._changesets,
+                      ...parsed.changesets.filter(c => c && c.id && !seenCs.has(c.id)),
+                  ]
+                      .sort((a, b) => (b.ts || 0) - (a.ts || 0))
+                      .slice(0, MAX_CHANGESETS);
+              }
+          }
+      } catch (_) {
+          // Non-fatal: in-memory backups still work even if disk read fails.
+      }
+      return _store;
   }
 
   function _schedulePersist() {
@@ -2939,7 +3970,12 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       _persistTimer = setTimeout(async () => {
           _persistTimer = null;
           try {
-              await uploadUserFile(BACKUP_FILE_NAME, { _version: 1, updatedAt: Date.now(), resources: _store });
+              await uploadUserFile(BACKUP_FILE_NAME, {
+                  _version: 2,
+                  updatedAt: Date.now(),
+                  resources: _store,
+                  changesets: _changesets,
+              });
           } catch (_) {}
       }, 600);
   }
@@ -2979,6 +4015,88 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       const list = _store[resourceKey];
       if (!Array.isArray(list)) return [];
       return list.map(b => ({ id: b.id, ts: b.ts, label: b.label }));
+  }
+
+  /**
+   * Record a multi-entity transactional changeset so a single click can undo
+   * character edits across multiple cards, lorebook edits, newly created books,
+   * character-lorebook bindings, and persona edits together.
+   *
+   * @param {string} label
+   * @param {Array<object>} steps Ordered list of applied steps (undone in reverse order)
+   * @returns {string} changesetId
+   */
+  function createChangeset(label, steps = []) {
+      const validSteps = Array.isArray(steps) ? steps.filter(s => s && typeof s === 'object' && s.kind) : [];
+      if (!validSteps.length) return '';
+      const id = `cs_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      _changesets.unshift({
+          id,
+          ts: Date.now(),
+          label: String(label || 'Multi-entity changeset'),
+          steps: _clone(validSteps),
+          undone: false,
+      });
+      if (_changesets.length > MAX_CHANGESETS) {
+          _changesets.length = MAX_CHANGESETS;
+      }
+      _schedulePersist();
+      return id;
+  }
+
+  /**
+   * Atomically undo every step in a changeset in reverse chronological order.
+   * @param {string} changesetId
+   * @returns {Promise<{ ok: boolean, undoneSteps: number, failedSteps: Array<object> }>}
+   */
+  async function undoChangeset(changesetId) {
+      await loadPersistedBackups();
+      const cs = _changesets.find(c => c.id === changesetId);
+      if (!cs || !Array.isArray(cs.steps) || !cs.steps.length) {
+          return { ok: false, undoneSteps: 0, failedSteps: [{ error: 'Changeset not found' }] };
+      }
+
+      const createdBooksInSet = new Set(
+          cs.steps
+              .filter(s => s.kind === 'lorebook_created' && s.bookName)
+              .map(s => s.bookName)
+      );
+
+      let undoneSteps = 0;
+      const failedSteps = [];
+
+      for (let i = cs.steps.length - 1; i >= 0; i--) {
+          const step = cs.steps[i];
+          // Skip restoring an empty snapshot onto a book that was created in this same changeset
+          // and is about to be deleted by its `lorebook_created` step.
+          if (step.kind === 'lorebook_edit' && step.bookName && createdBooksInSet.has(step.bookName)) {
+              undoneSteps++;
+              continue;
+          }
+          const handler = _undoStepHandlers.get(step.kind);
+          if (!handler) {
+              failedSteps.push({ step, error: `No undo handler registered for "${step.kind}"` });
+              continue;
+          }
+          try {
+              const ok = await handler(step);
+              if (ok) undoneSteps++;
+              else failedSteps.push({ step, error: `Undo returned false for "${step.kind}"` });
+          } catch (err) {
+              failedSteps.push({ step, error: err?.message || String(err) });
+          }
+      }
+
+      if (failedSteps.length === 0) {
+          cs.undone = true;
+          _schedulePersist();
+      }
+
+      return {
+          ok: failedSteps.length === 0,
+          undoneSteps,
+          failedSteps,
+      };
   }
 
   const wiCache = {};
@@ -3315,6 +4433,14 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       lastActiveEntries = [];
       const selectedBooks = settings.lorebookSelectedBooks || [];
       const excludedBooks = new Set(settings.lorebookExcludedBooks || []);
+      try {
+          const activeSess = getActiveSession(false);
+          for (const it of (activeSess?.workspace?.items || [])) {
+              if (it?.type === 'lorebook' && it.mode === 'muted' && it.id) {
+                  excludedBooks.add(it.id);
+              }
+          }
+      } catch (_) {}
       const overrides = settings.lorebookEntryOverrides || {};
       const loadedBooks = {};
       const _activeNamesSet = new Set(getActiveLorebookNames());
@@ -3444,14 +4570,20 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
   function buildLBAIInstructions(settings) {
       if (!settings.lorebookAIManageEnabled) return '';
       const excludedBooks = new Set(settings.lorebookExcludedBooks || []);
-      // Include ALL active non-excluded lorebooks (even when 0 entries triggered in this turn)
-      // plus any books from lastActiveEntries so Copilot always knows exact book names.
+      const wsItems = Array.isArray(getActiveSession(false)?.workspace?.items) ? getActiveSession(false).workspace.items : [];
+      const wsBooks = wsItems
+          .filter(it => it && it.type === 'lorebook' && it.mode !== 'muted' && it.id && !excludedBooks.has(it.id))
+          .map(it => getDisplayName(it.id));
+
+      // Include ALL active non-excluded lorebooks (even when 0 entries triggered in this turn),
+      // workspace-attached lorebooks, plus any books from lastActiveEntries so Copilot always knows exact book names.
       const activeSet = new Set([
           ...getActiveLorebookNames().filter(b => !excludedBooks.has(b)).map(b => getDisplayName(b)),
+          ...wsBooks,
           ...lastActiveEntries.filter(e => !excludedBooks.has(e.bookName)).map(e => e.displayName || e.bookName),
       ]);
       const activeBooks = [...activeSet];
-      const activeBooksStr = activeBooks.length > 0 ? activeBooks.map(b => `"${b}"`).join(', ') : 'None';
+      const activeBooksStr = activeBooks.length > 0 ? activeBooks.map(b => `"${b}"`).join(', ') : 'None (you may still discover books with list_all_lorebooks or create a new one with create_book)';
       
       let rawPrompt = settings.lorebookManagePrompt || DEFAULT_LB_MANAGE_PROMPT;
       
@@ -3478,9 +4610,25 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
   function _sanitizeLBChanges(changes) {
       if (!Array.isArray(changes)) return null;
       const valid = [];
-      for (const c of changes) {
-          if (!c || typeof c !== 'object') continue;
-          if (!['add', 'edit', 'update', 'bulk_update', 'patch', 'prepend', 'append', 'delete'].includes(c.action)) continue;
+      for (const raw of changes) {
+          if (!raw || typeof raw !== 'object') continue;
+          const c = { ...raw };
+          if (!['create_book', 'bind_character', 'unbind_character', 'add', 'edit', 'update', 'bulk_update', 'patch', 'prepend', 'append', 'delete'].includes(c.action)) continue;
+
+          if (c.action === 'create_book') {
+              c.worldName = String(c.worldName || c.name || c.book || '').trim();
+              if (!c.worldName) continue;
+              valid.push(c);
+              continue;
+          }
+          if (c.action === 'bind_character' || c.action === 'unbind_character') {
+              c.worldName = String(c.worldName || c.book || c.lorebook || '').trim();
+              c.character = String(c.character || c.char || c.avatar || '').trim();
+              c.slot = String(c.slot || 'primary').toLowerCase() === 'extra' ? 'extra' : 'primary';
+              if (!c.worldName || !c.character) continue;
+              valid.push(c);
+              continue;
+          }
           if (c.action === 'bulk_update') {
               if (!c.worldName || !Array.isArray(c.uids) || !c.uids.length || !c.set || typeof c.set !== 'object') continue;
               valid.push(c);
@@ -3895,16 +5043,61 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
    */
   async function applyLBChangesEngine(changes, { createMissingBook = true } = {}) {
       if (!Array.isArray(changes) || !changes.length) {
-          return { applied: [], failed: [], backupsByBook: {} };
+          return { applied: [], failed: [], backupsByBook: {}, createdBooks: [], bindingChanges: [], undoSteps: [] };
       }
 
-      // Group changes by resolved book name (preserving input order per book).
-      const grouped = new Map();
+      const createBookOps = [];
+      const entryOps = [];
+      const bindOps = [];
       const failed = [];
-      const activeBooks = getActiveLorebookNames();
+      const applied = [];
+      const backupsByBook = {};
+      const createdBooks = [];
+      const bindingChanges = [];
+      const undoSteps = [];
 
       for (const rawChange of changes) {
           const change = { ...rawChange };
+          if (change.action === 'create_book') {
+              createBookOps.push(change);
+          } else if (change.action === 'bind_character' || change.action === 'unbind_character') {
+              bindOps.push(change);
+          } else {
+              entryOps.push(change);
+          }
+      }
+
+      // 1) Create new lorebook files FIRST so subsequent `add` and `bind_character` ops can target them
+      for (const change of createBookOps) {
+          const bookName = String(change.worldName || change.name || '').trim();
+          if (!bookName) {
+              failed.push({ change, bookName: '', error: 'Missing worldName for create_book' });
+              continue;
+          }
+          try {
+              const res = await createWorldInfoBook(bookName, { entries: {}, extensions: {} });
+              delete wiCache[res.name];
+              if (res.created) {
+                  createdBooks.push(res.name);
+                  undoSteps.push({ kind: 'lorebook_created', bookName: res.name });
+              }
+              applied.push({
+                  change: { ...change, worldName: res.name },
+                  bookName: res.name,
+                  summary: res.created
+                      ? `CREATE_BOOK "${res.name}"`
+                      : `CREATE_BOOK "${res.name}" (already existed)`,
+              });
+          } catch (err) {
+              failed.push({ change, bookName, error: err?.message || String(err) });
+          }
+      }
+
+      // 2) Group entry operations by resolved book name (preserving input order per book)
+      const grouped = new Map();
+      const activeBooks = getActiveLorebookNames();
+
+      for (const change of entryOps) {
           let bookName = change.worldName || '';
           if (bookName === getDisplayName(EMBEDDED_BOOK_KEY)) bookName = EMBEDDED_BOOK_KEY;
           if (!bookName && activeBooks.length === 1) bookName = activeBooks[0];
@@ -3920,16 +5113,18 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           grouped.get(bookName).push(change);
       }
 
-      const applied = [];
-      const backupsByBook = {};
-
       for (const [bookName, bookChanges] of grouped.entries()) {
           await withBookLock(bookName, async () => {
-              // Ensure missing target book exists if any non-delete op targets it.
               delete wiCache[bookName];
               let data = await fetchWorldInfoBook(bookName);
+              let autoCreatedHere = false;
               if (!data && createMissingBook && bookChanges.some(c => c.action !== 'delete')) {
-                  await bindNewLorebookToCharacter(bookName);
+                  const createRes = await createWorldInfoBook(bookName, { entries: {}, extensions: {} });
+                  if (createRes.created) {
+                      autoCreatedHere = true;
+                      createdBooks.push(createRes.name);
+                      undoSteps.push({ kind: 'lorebook_created', bookName: createRes.name });
+                  }
                   delete wiCache[bookName];
                   data = await fetchWorldInfoBook(bookName);
                   if (!data) data = { entries: {}, extensions: {} };
@@ -4056,6 +5251,9 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
                   try {
                       await saveWorldInfoBook(bookName, data);
                       backupsByBook[bookName] = backupId;
+                      if (!autoCreatedHere && !createdBooks.includes(bookName)) {
+                          undoSteps.push({ kind: 'lorebook_edit', bookName, backupId });
+                      }
                       applied.push(...bookApplied);
                   } catch (e) {
                       for (const item of bookApplied) {
@@ -4066,7 +5264,34 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           });
       }
 
-      return { applied, failed, backupsByBook };
+      // 3) Character-Lorebook bindings LAST (so newly created books exist and card binds cleanly)
+      for (const change of bindOps) {
+          const bookName = String(change.worldName || change.book || '').trim();
+          const character = String(change.character || change.char || change.avatar || '').trim();
+          const slot = String(change.slot || 'primary').toLowerCase() === 'extra' ? 'extra' : 'primary';
+          const bindAction = change.action === 'unbind_character' ? 'unbind' : 'bind';
+          try {
+              const res = await bindLorebookToCharacter(character, bookName, { slot, action: bindAction });
+              bindingChanges.push(res);
+              undoSteps.push({
+                  kind: 'lorebook_binding',
+                  avatar: res.avatar,
+                  bookName: res.bookName,
+                  slot: res.slot,
+                  prevPrimary: res.prevPrimary,
+                  prevExtraBooks: res.prevExtraBooks,
+              });
+              applied.push({
+                  change,
+                  bookName: res.bookName,
+                  summary: `${bindAction.toUpperCase()} "${res.bookName}" (${res.slot}) ${bindAction === 'bind' ? 'to' : 'from'} ${res.charName}`,
+              });
+          } catch (err) {
+              failed.push({ change, bookName, error: err?.message || String(err) });
+          }
+      }
+
+      return { applied, failed, backupsByBook, createdBooks, bindingChanges, undoSteps };
   }
 
   async function undoLorebookEdit(bookName, backupId) {
@@ -4083,6 +5308,17 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           }
       });
   }
+
+  registerUndoStepHandler('lorebook_edit', async (step) => {
+      if (!step?.bookName || !step?.backupId) return false;
+      return await undoLorebookEdit(step.bookName, step.backupId);
+  });
+
+  registerUndoStepHandler('lorebook_created', async (step) => {
+      if (!step?.bookName) return false;
+      delete wiCache[step.bookName];
+      return await deleteWorldInfoBook(step.bookName);
+  });
 
   var featureLorebookEngine = /*#__PURE__*/Object.freeze({
     __proto__: null,
@@ -4123,17 +5359,17 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       if (!char) return [];
       const ctx = SillyTavern.getContext();
       const avatar = char.avatar;
-      if (!avatar) return [];
-      
       const tagMap = ctx.tagMap || {};
-      const tagIds = tagMap[avatar];
-      if (!Array.isArray(tagIds)) return [];
-      
-      const allTags = ctx.tags || [];
-      return tagIds.map(id => {
-          const found = allTags.find(t => t.id === id);
-          return found ? found.name : null;
-      }).filter(Boolean);
+      const tagIds = avatar ? tagMap[avatar] : null;
+      if (Array.isArray(tagIds)) {
+          const allTags = ctx.tags || [];
+          return tagIds.map(id => {
+              const found = allTags.find(t => t.id === id);
+              return found ? found.name : null;
+          }).filter(Boolean);
+      }
+      const cardTags = Array.isArray(char.data?.tags) ? char.data.tags : (Array.isArray(char.tags) ? char.tags : []);
+      return cardTags.map(t => String(t || '').trim()).filter(Boolean);
   }
 
   function getCharInfo() {
@@ -4304,2066 +5540,6 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       }
   }
 
-  function computeLCS(a, b) {
-      const m = a.length, n = b.length;
-      if (m === 0 || n === 0) return [];
-      const dp = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
-      for (let i = 1; i <= m; i++)
-          for (let j = 1; j <= n; j++)
-              dp[i][j] = a[i-1] === b[j-1] ? dp[i-1][j-1] + 1 : Math.max(dp[i-1][j], dp[i][j-1]);
-      const result =[];
-      let i = m, j = n;
-      while (i > 0 && j > 0) {
-          if (a[i-1] === b[j-1]) { result.unshift([i-1, j-1]); i--; j--; }
-          else if (dp[i-1][j] > dp[i][j-1]) i--;
-          else j--;
-      }
-      return result;
-  }
-
-  function computeLineDiff(original, modified) {
-      const a = original ? original.replace(/\r\n/g, '\n').split('\n') : [];
-      const b = modified ? modified.replace(/\r\n/g, '\n').split('\n') : [];
-      const lcs = computeLCS(a, b);
-      const result =[];
-      let ai = 0, bi = 0, li = 0;
-      while (ai < a.length || bi < b.length) {
-          if (li < lcs.length) {
-              while (ai < lcs[li][0]) result.push({ type: 'removed', text: a[ai++] });
-              while (bi < lcs[li][1]) result.push({ type: 'added', text: b[bi++] });
-              result.push({ type: 'unchanged', text: a[ai++] });
-              bi++; li++;
-          } else {
-              while (ai < a.length) result.push({ type: 'removed', text: a[ai++] });
-              while (bi < b.length) result.push({ type: 'added', text: b[bi++] });
-          }
-      }
-      return result;
-  }
-
-  function highlightInlineDiff(oldLine, newLine) {
-      const tokenize = s => s.match(/[\w]+|[^\w\s]+|\s+/g) || [];
-      const a = tokenize(oldLine);
-      const b = tokenize(newLine);
-      const lcs = computeLCS(a, b);
-      let ai = 0, bi = 0, li = 0;
-      let oldHtml = '', newHtml = '';
-      
-      const wrapSegment = (text, type) => {
-          if (!text) return '';
-          return `<span class="scp-diff-word-${type}">${escHtml(text)}</span>`;
-      };
-
-      while (ai < a.length || bi < b.length) {
-          if (li < lcs.length) {
-              let r = '', ad = '';
-              while (ai < lcs[li][0]) r += a[ai++];
-              while (bi < lcs[li][1]) ad += b[bi++];
-              
-              oldHtml += wrapSegment(r, 'rem');
-              newHtml += wrapSegment(ad, 'add');
-              
-              const match = escHtml(a[ai]);
-              oldHtml += match; newHtml += match;
-              ai++; bi++; li++;
-          } else {
-              let r = '', ad = '';
-              while (ai < a.length) r += a[ai++];
-              while (bi < b.length) ad += b[bi++];
-              
-              oldHtml += wrapSegment(r, 'rem');
-              newHtml += wrapSegment(ad, 'add');
-          }
-      }
-      return { oldHtml, newHtml };
-  }
-
-  function processDiffLinesForInline(diffLines) {
-      const result =[];
-      let i = 0;
-      while (i < diffLines.length) {
-          if (diffLines[i].type === 'removed') {
-              let remStart = i;
-              while (i < diffLines.length && diffLines[i].type === 'removed') i++;
-              let remEnd = i;
-              
-              let addStart = i;
-              while (i < diffLines.length && diffLines[i].type === 'added') i++;
-              let addEnd = i;
-              
-              const remLines = diffLines.slice(remStart, remEnd);
-              const addLines = diffLines.slice(addStart, addEnd);
-              
-              let maxLen = Math.max(remLines.length, addLines.length);
-              for (let j = 0; j < maxLen; j++) {
-                  if (j < remLines.length && j < addLines.length) {
-                      const { oldHtml, newHtml } = highlightInlineDiff(remLines[j].text, addLines[j].text);
-                      result.push({ type: 'removed', html: oldHtml });
-                      result.push({ type: 'added', html: newHtml });
-                  } else if (j < remLines.length) {
-                      result.push({ type: 'removed', html: escHtml(remLines[j].text) });
-                  } else {
-                      result.push({ type: 'added', html: escHtml(addLines[j].text) });
-                  }
-              }
-          } else if (diffLines[i].type === 'added') {
-              result.push({ type: 'added', html: escHtml(diffLines[i].text) });
-              i++;
-          } else {
-              result.push({ type: 'unchanged', html: escHtml(diffLines[i].text) });
-              i++;
-          }
-      }
-      return result;
-  }
-
-  function renderDiffUnified(diffLines) {
-      if (!diffLines.length) return '<div style="padding:20px;color:var(--scp-text-muted);text-align:center">No changes to display</div>';
-      const processed = processDiffLinesForInline(diffLines);
-      return `<div class="scp-diff-unified">${processed.map(l => {
-        const cls = l.type === 'added' ? 'scp-diff-add' : l.type === 'removed' ? 'scp-diff-rem' : 'scp-diff-ctx';
-        const pfx = l.type === 'added' ? '+' : l.type === 'removed' ? '-' : ' ';
-        return `<div class="${cls}"><span class="scp-diff-pfx">${pfx}</span>${l.html}</div>`;
-    }).join('')}</div>`;
-  }
-
-  function renderDiffSplit(original, modified) {
-      const a = original ? original.replace(/\r\n/g, '\n').split('\n') : [];
-      const b = modified ? modified.replace(/\r\n/g, '\n').split('\n') : [];
-      const lcs = computeLCS(a, b);
-      const rows =[];
-      let ai = 0, bi = 0, li = 0;
-      
-      const processMismatch = (startA, endA, startB, endB) => {
-          const remLines = [], addLines =[];
-          let currAi = startA, currBi = startB;
-          while (currAi < endA) remLines.push(a[currAi++]);
-          while (currBi < endB) addLines.push(b[currBi++]);
-          
-          const maxLen = Math.max(remLines.length, addLines.length);
-          for (let j = 0; j < maxLen; j++) {
-              let htmlA = '', htmlB = '', clsA = '', clsB = '';
-              if (j < remLines.length && j < addLines.length) {
-                  const { oldHtml, newHtml } = highlightInlineDiff(remLines[j], addLines[j]);
-                  htmlA = oldHtml; htmlB = newHtml;
-                  clsA = 'scp-diff-rem'; clsB = 'scp-diff-add';
-              } else if (j < remLines.length) {
-                  htmlA = escHtml(remLines[j]); clsA = 'scp-diff-rem';
-              } else if (j < addLines.length) {
-                  htmlB = escHtml(addLines[j]); clsB = 'scp-diff-add';
-              }
-              rows.push(`<tr><td class="${clsA}">${htmlA}</td><td class="${clsB}">${htmlB}</td></tr>`);
-          }
-      };
-
-      while (ai < a.length || bi < b.length) {
-          if (li < lcs.length) {
-              processMismatch(ai, lcs[li][0], bi, lcs[li][1]);
-              ai = lcs[li][0]; bi = lcs[li][1];
-              rows.push(`<tr class="scp-diff-ctx"><td>${escHtml(a[ai++])}</td><td>${escHtml(b[bi++])}</td></tr>`);
-              li++;
-          } else {
-              processMismatch(ai, a.length, bi, b.length);
-              ai = a.length; bi = b.length;
-          }
-      }
-      return `<table class="scp-diff-split-table"><thead><tr><th>Original</th><th>Modified</th></tr></thead><tbody>${rows.join('')}</tbody></table>`;
-  }
-
-  function openTextDiffModal(title, originalText, newText) {
-      _dbgAdd('LB_DIFF_MODAL_TOGGLE', { title });
-
-      const modal = document.getElementById('scp-diff-modal');
-      if (!modal) return;
-      
-      const diffLines = computeLineDiff(originalText, newText);
-      const titleEl = modal.querySelector('.scp-diff-modal-title');
-      if (titleEl) titleEl.textContent = title;
-
-      const body = document.getElementById('scp-diff-body');
-      if (body) body.innerHTML = renderDiffSplit(originalText, newText);
-
-      modal.querySelectorAll('[data-diff-tab]').forEach(tab => {
-          tab.classList.toggle('active', tab.dataset.diffTab === 'split');
-          tab.onclick = () => {
-              modal.querySelectorAll('[data-diff-tab]').forEach(t => t.classList.remove('active'));
-              tab.classList.add('active');
-              if (body) {
-                  body.innerHTML = tab.dataset.diffTab === 'split' 
-                      ? renderDiffSplit(originalText, newText) 
-                      : renderDiffUnified(diffLines);
-              }
-          };
-      });
-      modal.style.display = 'flex';
-      Promise.resolve().then(function () { return uiWindow; }).then(m => m.bringWindowToFront());
-  }
-
-  // Shared grouped Proposal Card UI component.
-  // Used by Lorebook, Character Card, and Persona proposals so large batches (30+ items)
-  // stay fast, filterable, reviewable with diffs, and 1-click undoable.
-
-
-  /**
-   * Render a grouped, filterable, checkbox-selectable Proposal Card with lazy edit drawers,
-   * Diff Modal hooks, partial-failure retention, and 1-click Undo.
-   *
-   * @param {object} opts
-   * @param {string} opts.cardClass       Extra CSS class (e.g. 'scp-lb-proposal-card')
-   * @param {string} opts.msgId           Parent message ID for data-for attribute
-   * @param {string} opts.iconHtml        Header icon HTML
-   * @param {string} opts.title           Card title (e.g. 'Lorebook Changes')
-   * @param {HTMLElement|null} [opts.headerExtraEl] Optional element rendered in header (e.g. book picker)
-   * @param {string|null} [opts.warningText] Optional warning banner text
-   * @param {Array<object>} opts.items    Items to render. Each item:
-   *   {
-   *     id: string,
-   *     action: string,          // e.g. 'add' | 'edit' | 'delete' | 'set' | 'patch' | 'rename' | 'create'
-   *     actionLabel?: string,    // badge text (defaults to action.toUpperCase())
-   *     title: string,           // primary item title
-   *     subtitle?: string,       // optional meta (e.g. UID, keys, target field)
-   *     preview?: string,        // short summary/preview text
-   *     selected?: boolean,      // default true
-   *     hasDiff?: boolean,       // show Diff button
-   *     data?: any,              // domain payload
-   *   }
-   * @param {(item: object) => void} [opts.onDiff]           Open diff modal for an item
-   * @param {(item: object, container: HTMLElement) => void} [opts.renderEditPanel] Lazy edit panel builder
-   * @param {(selectedItems: Array<object>) => Promise<{
-   *   applied: Array<{ item: object, summary: string }>,
-   *   failed: Array<{ item: object, error: string }>,
-   *   backupId?: string | null,
-   *   historyLines?: string[],
-   * }>} opts.onApply
-   * @param {(backupId: string) => Promise<boolean>} [opts.onUndo]
-   * @param {() => void} [opts.onDismiss]
-   * @returns {HTMLElement}
-   */
-  function createGroupedProposalCard(opts) {
-      const {
-          cardClass = '',
-          msgId = '',
-          iconHtml = I.edit,
-          title = 'Proposed Changes',
-          headerExtraEl = null,
-          warningText = null,
-          items: initialItems = [],
-          onDiff = null,
-          renderEditPanel = null,
-          onApply,
-          onUndo = null,
-          onDismiss = null,
-      } = opts;
-
-      let activeItems = initialItems.map((it, idx) => ({
-          ...it,
-          _key: it.id || `item_${idx}`,
-          _selected: it.selected !== false,
-          _error: null,
-      }));
-
-      let activeFilter = 'all';
-      let searchQuery = '';
-      let collapsed = false;
-      let applying = false;
-
-      const card = document.createElement('div');
-      card.className = `scp-prop-card ${cardClass}`.trim();
-      if (msgId) card.dataset.for = msgId;
-
-      // ── Header ──
-      const header = document.createElement('div');
-      header.className = 'scp-prop-header';
-
-      const titleWrap = document.createElement('div');
-      titleWrap.className = 'scp-prop-title-wrap';
-      titleWrap.innerHTML = `<span class="scp-prop-icon">${iconHtml}</span><span class="scp-prop-title">${escHtml(title)}</span>`;
-
-      const summaryBadge = document.createElement('span');
-      summaryBadge.className = 'scp-prop-summary';
-      titleWrap.appendChild(summaryBadge);
-
-      const collapseBtn = document.createElement('button');
-      collapseBtn.className = 'scp-prop-icon-btn';
-      collapseBtn.title = 'Collapse / Expand';
-      collapseBtn.textContent = '▾';
-
-      header.append(titleWrap);
-      if (headerExtraEl) {
-          const extraWrap = document.createElement('div');
-          extraWrap.className = 'scp-prop-header-extra';
-          extraWrap.appendChild(headerExtraEl);
-          header.appendChild(extraWrap);
-      }
-      header.appendChild(collapseBtn);
-      card.appendChild(header);
-
-      const bodyWrap = document.createElement('div');
-      bodyWrap.className = 'scp-prop-body';
-      card.appendChild(bodyWrap);
-
-      if (warningText) {
-          const warn = document.createElement('div');
-          warn.className = 'scp-prop-warning';
-          warn.textContent = warningText;
-          bodyWrap.appendChild(warn);
-      }
-
-      // ── Filter bar (auto-shown for >= 6 items) ──
-      const filterBar = document.createElement('div');
-      filterBar.className = 'scp-prop-filter-bar';
-      bodyWrap.appendChild(filterBar);
-
-      // ── Items container ──
-      const listEl = document.createElement('div');
-      listEl.className = 'scp-prop-list';
-      bodyWrap.appendChild(listEl);
-
-      // ── Footer ──
-      const footer = document.createElement('div');
-      footer.className = 'scp-prop-footer';
-
-      const selControls = document.createElement('div');
-      selControls.className = 'scp-prop-sel-controls';
-      const selAllBtn = document.createElement('button');
-      selAllBtn.className = 'scp-prop-link-btn';
-      selAllBtn.textContent = 'All';
-      const selNoneBtn = document.createElement('button');
-      selNoneBtn.className = 'scp-prop-link-btn';
-      selNoneBtn.textContent = 'None';
-      selControls.append(selAllBtn, selNoneBtn);
-
-      const actionBtns = document.createElement('div');
-      actionBtns.className = 'scp-prop-actions';
-
-      const dismissBtn = document.createElement('button');
-      dismissBtn.className = 'scp-prop-btn scp-prop-btn-ghost';
-      dismissBtn.textContent = 'Dismiss';
-
-      const applyBtn = document.createElement('button');
-      applyBtn.className = 'scp-prop-btn scp-prop-btn-primary';
-
-      actionBtns.append(dismissBtn, applyBtn);
-      footer.append(selControls, actionBtns);
-      bodyWrap.appendChild(footer);
-
-      // ── Result / Undo Banner ──
-      const resultBanner = document.createElement('div');
-      resultBanner.className = 'scp-prop-result';
-      resultBanner.style.display = 'none';
-      card.appendChild(resultBanner);
-
-      const _updateSummary = () => {
-          const counts = {};
-          for (const it of activeItems) {
-              const k = (it.action || 'edit').toLowerCase();
-              counts[k] = (counts[k] || 0) + 1;
-          }
-          const breakdown = Object.entries(counts).map(([k, n]) => `${n} ${k}`).join(', ');
-          summaryBadge.textContent = `${activeItems.length} item${activeItems.length === 1 ? '' : 's'}${breakdown ? ` · ${breakdown}` : ''}`;
-
-          const selectedCount = activeItems.filter(it => it._selected).length;
-          applyBtn.textContent = `Apply Selected (${selectedCount})`;
-          applyBtn.disabled = applying || selectedCount === 0;
-          selControls.style.display = activeItems.length > 1 ? 'flex' : 'none';
-      };
-
-      const _renderFilterBar = () => {
-          if (activeItems.length < 6) {
-              filterBar.style.display = 'none';
-              return;
-          }
-          filterBar.style.display = 'flex';
-          filterBar.innerHTML = '';
-
-          const actions = ['all', ...new Set(activeItems.map(it => (it.action || 'edit').toLowerCase()))];
-          const pillsWrap = document.createElement('div');
-          pillsWrap.className = 'scp-prop-pills';
-          for (const act of actions) {
-              const pill = document.createElement('button');
-              pill.className = `scp-prop-pill${activeFilter === act ? ' active' : ''}`;
-              const cnt = act === 'all' ? activeItems.length : activeItems.filter(i => (i.action || 'edit').toLowerCase() === act).length;
-              pill.textContent = `${act === 'all' ? 'All' : act.toUpperCase()} (${cnt})`;
-              pill.addEventListener('click', () => {
-                  activeFilter = act;
-                  _renderFilterBar();
-                  _renderList();
-              });
-              pillsWrap.appendChild(pill);
-          }
-
-          const searchInp = document.createElement('input');
-          searchInp.type = 'text';
-          searchInp.className = 'scp-prop-search';
-          searchInp.placeholder = 'Filter items…';
-          searchInp.value = searchQuery;
-          searchInp.addEventListener('input', () => {
-              searchQuery = searchInp.value;
-              _renderList();
-          });
-
-          filterBar.append(pillsWrap, searchInp);
-      };
-
-      const _getVisibleItems = () => {
-          const lq = searchQuery.trim().toLowerCase();
-          return activeItems.filter(it => {
-              if (activeFilter !== 'all' && (it.action || 'edit').toLowerCase() !== activeFilter) return false;
-              if (lq) {
-                  const hay = `${it.title || ''} ${it.subtitle || ''} ${it.preview || ''}`.toLowerCase();
-                  if (!hay.includes(lq)) return false;
-              }
-              return true;
-          });
-      };
-
-      const _renderList = () => {
-          listEl.innerHTML = '';
-          const visible = _getVisibleItems();
-          if (!visible.length) {
-              const empty = document.createElement('div');
-              empty.className = 'scp-prop-empty';
-              empty.textContent = activeItems.length ? 'No items match this filter.' : 'All items processed.';
-              listEl.appendChild(empty);
-              _updateSummary();
-              return;
-          }
-
-          const frag = document.createDocumentFragment();
-          for (const it of visible) {
-              const row = document.createElement('div');
-              const actCls = (it.action || 'edit').toLowerCase().replace(/[^a-z0-9_-]/g, '');
-              row.className = `scp-prop-item${it._error ? ' scp-prop-item-error' : ''}`;
-
-              const top = document.createElement('div');
-              top.className = 'scp-prop-item-top';
-
-              const cb = document.createElement('input');
-              cb.type = 'checkbox';
-              cb.className = 'scp-prop-cb';
-              cb.checked = it._selected;
-              cb.addEventListener('change', () => {
-                  it._selected = cb.checked;
-                  _updateSummary();
-              });
-
-              const badge = document.createElement('span');
-              badge.className = `scp-prop-badge scp-prop-badge-${actCls}`;
-              badge.textContent = it.actionLabel || (it.action || 'edit').toUpperCase();
-
-              const info = document.createElement('div');
-              info.className = 'scp-prop-item-info';
-              const tEl = document.createElement('div');
-              tEl.className = 'scp-prop-item-title';
-              tEl.textContent = it.title || '';
-              info.appendChild(tEl);
-              if (it.subtitle) {
-                  const subEl = document.createElement('div');
-                  subEl.className = 'scp-prop-item-sub';
-                  subEl.textContent = it.subtitle;
-                  info.appendChild(subEl);
-              }
-
-              const itemBtns = document.createElement('div');
-              itemBtns.className = 'scp-prop-item-btns';
-
-              if (onDiff && it.hasDiff !== false) {
-                  const diffBtn = document.createElement('button');
-                  diffBtn.className = 'scp-prop-mini-btn';
-                  diffBtn.textContent = 'Diff';
-                  diffBtn.title = 'Compare before & after';
-                  diffBtn.addEventListener('click', e => { e.stopPropagation(); onDiff(it); });
-                  itemBtns.appendChild(diffBtn);
-              }
-
-              let editDrawer = null;
-              if (renderEditPanel) {
-                  const editBtn = document.createElement('button');
-                  editBtn.className = 'scp-prop-mini-btn';
-                  editBtn.textContent = 'Edit';
-                  editBtn.title = 'Modify before applying';
-                  editBtn.addEventListener('click', e => {
-                      e.stopPropagation();
-                      if (!editDrawer) {
-                          editDrawer = document.createElement('div');
-                          editDrawer.className = 'scp-prop-edit-drawer';
-                          renderEditPanel(it, editDrawer);
-                          row.appendChild(editDrawer);
-                          editBtn.classList.add('active');
-                      } else {
-                          const hidden = editDrawer.style.display === 'none';
-                          editDrawer.style.display = hidden ? '' : 'none';
-                          editBtn.classList.toggle('active', hidden);
-                      }
-                  });
-                  itemBtns.appendChild(editBtn);
-              }
-
-              top.append(cb, badge, info, itemBtns);
-              row.appendChild(top);
-
-              if (it.preview) {
-                  const prev = document.createElement('div');
-                  prev.className = 'scp-prop-item-preview';
-                  prev.textContent = it.preview;
-                  row.appendChild(prev);
-              }
-
-              if (it._error) {
-                  const errEl = document.createElement('div');
-                  errEl.className = 'scp-prop-item-err-msg';
-                  errEl.textContent = `⚠ ${it._error}`;
-                  row.appendChild(errEl);
-              }
-
-              frag.appendChild(row);
-          }
-          listEl.appendChild(frag);
-          _updateSummary();
-      };
-
-      collapseBtn.addEventListener('click', () => {
-          collapsed = !collapsed;
-          bodyWrap.style.display = collapsed ? 'none' : '';
-          collapseBtn.textContent = collapsed ? '▸' : '▾';
-      });
-
-      selAllBtn.addEventListener('click', () => {
-          for (const it of _getVisibleItems()) it._selected = true;
-          _renderList();
-      });
-      selNoneBtn.addEventListener('click', () => {
-          for (const it of _getVisibleItems()) it._selected = false;
-          _renderList();
-      });
-
-      dismissBtn.addEventListener('click', () => {
-          if (onDismiss) onDismiss();
-          card.remove();
-      });
-
-      applyBtn.addEventListener('click', async () => {
-          if (applying) return;
-          const selected = activeItems.filter(it => it._selected);
-          if (!selected.length) return;
-          applying = true;
-          applyBtn.disabled = true;
-          applyBtn.textContent = 'Applying…';
-
-          try {
-              const res = await onApply(selected);
-              const appliedList = Array.isArray(res?.applied) ? res.applied : [];
-              const failedList = Array.isArray(res?.failed) ? res.failed : [];
-              const backupId = res?.backupId || null;
-
-              const appliedKeys = new Set(appliedList.map(a => a.item?._key));
-              const failedMap = new Map(failedList.map(f => [f.item?._key, f.error || 'Failed to apply']));
-
-              // Retain unselected items AND failed items (with error banners) so nothing is silently lost.
-              activeItems = activeItems
-                  .filter(it => !appliedKeys.has(it._key))
-                  .map(it => failedMap.has(it._key) ? { ...it, _error: failedMap.get(it._key), _selected: true } : it);
-
-              // Show result + 1-click Undo banner when anything was applied
-              if (appliedList.length > 0) {
-                  resultBanner.style.display = 'flex';
-                  resultBanner.innerHTML = '';
-                  const msgSpan = document.createElement('span');
-                  msgSpan.className = 'scp-prop-result-text';
-                  msgSpan.textContent = `✓ Applied ${appliedList.length} change${appliedList.length === 1 ? '' : 's'}${failedList.length ? ` (${failedList.length} failed — kept below)` : ''}.`;
-                  resultBanner.appendChild(msgSpan);
-
-                  if (backupId && onUndo) {
-                      const undoBtn = document.createElement('button');
-                      undoBtn.className = 'scp-prop-btn scp-prop-btn-undo';
-                      undoBtn.textContent = 'Undo';
-                      undoBtn.addEventListener('click', async () => {
-                          undoBtn.disabled = true;
-                          undoBtn.textContent = 'Undoing…';
-                          const ok = await onUndo(backupId);
-                          if (ok) {
-                              msgSpan.textContent = '↺ Changes undone and previous state restored.';
-                              undoBtn.remove();
-                          } else {
-                              undoBtn.disabled = false;
-                              undoBtn.textContent = 'Undo failed — retry';
-                          }
-                      });
-                      resultBanner.appendChild(undoBtn);
-                  }
-              }
-
-              if (activeItems.length === 0) {
-                  bodyWrap.style.display = 'none';
-                  collapseBtn.style.display = 'none';
-                  summaryBadge.textContent = 'Applied';
-              } else {
-                  _renderFilterBar();
-                  _renderList();
-              }
-          } catch (err) {
-              resultBanner.style.display = 'flex';
-              resultBanner.innerHTML = `<span class="scp-prop-result-text scp-prop-result-err">⚠ ${escHtml(err?.message || String(err))}</span>`;
-          } finally {
-              applying = false;
-              _updateSummary();
-          }
-      });
-
-      _renderFilterBar();
-      _renderList();
-      return card;
-  }
-
-  const SM = { msg:0, regen:1, sess:2, tokIn:3, tokOut:4, qp:5, lb:6, edit:7 };
-  const _STAT_N = 8;
-  const _STAT_META = [
-      { key:'msg',   label:'Messages',    color:'#7c6dfa', icon:'fa-message' },
-      { key:'regen', label:'Regens',      color:'#4caf7d', icon:'fa-rotate-right' },
-      { key:'sess',  label:'Sessions',    color:'#ffb432', icon:'fa-list' },
-      { key:'tokIn', label:'Tokens In',   color:'#5bc0eb', icon:'fa-arrow-right-to-bracket' },
-      { key:'tokOut',label:'Tokens Out',  color:'#f06292', icon:'fa-arrow-right-from-bracket' },
-      { key:'qp',    label:'QPrompts',    color:'#ff8a65', icon:'fa-bolt' },
-      { key:'lb',    label:'LB Changes',  color:'#ab47bc', icon:'fa-book-open' },
-      { key:'edit',  label:'Edits',       color:'#78909c', icon:'fa-pen-to-square' },
-  ];
-
-  function _ensureStats() {
-      const s = getSettings();
-      if (!s.stats) s.stats = { g:{}, c:{}, ch:{} };
-      if (!s.stats.g) s.stats.g = {};
-      if (!s.stats.c) s.stats.c = {};
-      if (!s.stats.ch) s.stats.ch = {};
-      return s.stats;
-  }
-
-  function _statDateKey() {
-      const d = new Date();
-      return `${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}`;
-  }
-
-  function _toDateKey(d) {
-      return `${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}`;
-  }
-
-  function recordStat(metricIdx, value = 1) {
-      try {
-          if (metricIdx < 0 || metricIdx >= _STAT_N || !value) return;
-          const st = _ensureStats();
-          const dk = _statDateKey();
-          const { charId, chatId } = getBindingKey();
-          const chk = `${charId}\x1f${chatId}`;
-          const inc = obj => {
-              if (!obj[dk]) obj[dk] = [0,0,0,0,0,0,0,0];
-              obj[dk][metricIdx] = (obj[dk][metricIdx] || 0) + value;
-          };
-          inc(st.g);
-          if (!st.c[charId]) st.c[charId] = {};
-          inc(st.c[charId]);
-          if (!st.ch[chk]) st.ch[chk] = {};
-          inc(st.ch[chk]);
-          saveSettings();
-      } catch(_) {}
-  }
-
-  function _statGetObj(scope) {
-      const st = _ensureStats();
-      const { charId, chatId } = getBindingKey();
-      if (scope === 'g') return st.g;
-      if (scope === 'ch') return st.ch[`${charId}\x1f${chatId}`] || {};
-      return st.c[charId] || {};
-  }
-
-  function getStatBuckets(scope, period) {
-      const obj = _statGetObj(scope);
-      const now = new Date();
-      const EMPTY = () => new Array(_STAT_N).fill(0);
-      const results = [];
-
-      if (period === 'day') {
-          for (let i = 29; i >= 0; i--) {
-              const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
-              const v = obj[_toDateKey(d)];
-              const vals = v ? v.slice() : EMPTY();
-              while (vals.length < _STAT_N) vals.push(0);
-              const lbl = i === 0 ? 'Today' : `${d.getMonth()+1}/${d.getDate()}`;
-              results.push({ label: lbl, vals });
-          }
-      } else if (period === 'week') {
-          for (let w = 11; w >= 0; w--) {
-              const wEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate() - w * 7);
-              const wStart = new Date(wEnd.getFullYear(), wEnd.getMonth(), wEnd.getDate() - 6);
-              const agg = EMPTY();
-              for (let d = 0; d <= 6; d++) {
-                  const day = new Date(wStart.getFullYear(), wStart.getMonth(), wStart.getDate() + d);
-                  const v = obj[_toDateKey(day)];
-                  if (v) v.forEach((n, i) => { if (i < _STAT_N) agg[i] += (n || 0); });
-              }
-              results.push({ label: w === 0 ? 'This wk' : `${wStart.getMonth()+1}/${wStart.getDate()}`, vals: agg });
-          }
-      } else if (period === 'month') {
-          for (let m = 11; m >= 0; m--) {
-              const d = new Date(now.getFullYear(), now.getMonth() - m, 1);
-              const y = d.getFullYear(), mo = d.getMonth();
-              const agg = EMPTY();
-              const days = new Date(y, mo + 1, 0).getDate();
-              for (let day = 1; day <= days; day++) {
-                  const key = `${y}${String(mo+1).padStart(2,'0')}${String(day).padStart(2,'0')}`;
-                  const v = obj[key];
-                  if (v) v.forEach((n, i) => { if (i < _STAT_N) agg[i] += (n || 0); });
-              }
-              results.push({ label: d.toLocaleString('default', { month: 'short', year: m > 0 ? '2-digit' : undefined }), vals: agg });
-          }
-      } else {
-          const allKeys = Object.keys(obj);
-          const yearsSet = new Set(allKeys.map(k => k.slice(0,4)));
-          yearsSet.add(String(now.getFullYear()));
-          const years = [...yearsSet].sort();
-          for (const y of years) {
-              const agg = EMPTY();
-              allKeys.forEach(k => {
-                  if (k.startsWith(y)) {
-                      const v = obj[k];
-                      if (v) v.forEach((n, i) => { if (i < _STAT_N) agg[i] += (n || 0); });
-                  }
-              });
-              results.push({ label: y, vals: agg });
-          }
-          if (!results.length) results.push({ label: String(now.getFullYear()), vals: EMPTY() });
-      }
-      return results;
-  }
-
-  function getStatTotals(scope) {
-      const obj = _statGetObj(scope);
-      const totals = new Array(_STAT_N).fill(0);
-      Object.values(obj).forEach(v => {
-          if (Array.isArray(v)) v.forEach((n, i) => { if (i < _STAT_N) totals[i] += (n || 0); });
-      });
-      return totals;
-  }
-
-  function _fmtNum(n) {
-      if (n >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
-      if (n >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, '') + 'K';
-      return String(n);
-  }
-
-  let _statsState = { scope: 'g', period: 'day', metric: 0 };
-
-  function renderStatsPane(container) {
-      if (!container) return;
-      container.innerHTML = '';
-
-      const s = _statsState;
-
-      const controls = document.createElement('div');
-      controls.className = 'scp-stats-controls';
-
-      const mkPillRow = (label, items, stateKey, onSelect) => {
-          const row = document.createElement('div');
-          row.className = 'scp-stats-pill-row';
-          const lbl = document.createElement('span');
-          lbl.className = 'scp-stats-pill-label';
-          lbl.textContent = label;
-          row.appendChild(lbl);
-          items.forEach(([val, txt]) => {
-              const btn = document.createElement('button');
-              btn.className = `scp-stats-pill${s[stateKey] === val ? ' active' : ''}`;
-              btn.textContent = txt;
-              btn.dataset[stateKey] = val;
-              btn.addEventListener('click', () => {
-                  if (_statsState[stateKey] === val) return;
-                  _statsState[stateKey] = val;
-                  container.querySelectorAll(`[data-${stateKey}]`).forEach(b => b.classList.toggle('active', b.dataset[stateKey] === val));
-                  onSelect(val);
-              });
-              row.appendChild(btn);
-          });
-          return row;
-      };
-
-      controls.appendChild(mkPillRow('Scope',
-          [['g','Global'],['c','Character'],['ch','Chat']],
-          'scope',
-          () => { refreshStatCards(container); refreshStatsChart(container); }
-      ));
-      controls.appendChild(mkPillRow('Period',
-          [['day','30 Days'],['week','12 Weeks'],['month','12 Mo'],['year','All Years']],
-          'period',
-          () => refreshStatsChart(container)
-      ));
-      container.appendChild(controls);
-
-      const cardsWrap = document.createElement('div');
-      cardsWrap.className = 'scp-stats-cards';
-      cardsWrap.id = 'scp-stats-cards';
-      container.appendChild(cardsWrap);
-
-      const chartWrap = document.createElement('div');
-      chartWrap.className = 'scp-stats-chart-wrap';
-      chartWrap.id = 'scp-stats-chart-wrap';
-      container.appendChild(chartWrap);
-
-      const danger = document.createElement('div');
-      danger.className = 'scp-sp-group scp-stats-danger';
-      danger.innerHTML = `<div class="scp-sp-group-title" style="color:var(--scp-danger)"><i class="fa-solid fa-triangle-exclamation"></i> Danger Zone</div>`;
-      const resetBtn = document.createElement('button');
-      resetBtn.className = 'scp-action-btn scp-sp-danger-btn';
-      resetBtn.innerHTML = '<i class="fa-solid fa-trash"></i><span>Reset Statistics</span>';
-      resetBtn.addEventListener('click', async () => {
-          const ok = await showCustomDialog({ type:'confirm', title:'Reset Statistics', message:'Delete ALL collected statistics permanently? This cannot be undone.', delayConfirm:3 });
-          if (!ok) return;
-          getSettings().stats = { g:{}, c:{}, ch:{} };
-          saveSettings();
-          renderStatsPane(container);
-          toastr.success('Statistics cleared.', EXT_DISPLAY);
-      });
-      danger.appendChild(resetBtn);
-      container.appendChild(danger);
-
-      refreshStatCards(container);
-      refreshStatsChart(container);
-  }
-
-  function refreshStatCards(container) {
-      const wrap = container.querySelector('#scp-stats-cards');
-      if (!wrap) return;
-      const totals = getStatTotals(_statsState.scope);
-      wrap.innerHTML = '';
-      _STAT_META.forEach((meta, idx) => {
-          const card = document.createElement('div');
-          card.className = `scp-stats-card${_statsState.metric === idx ? ' active' : ''}`;
-          card.style.setProperty('--scp-stat-color', meta.color);
-          card.innerHTML = `<div style="display:flex; justify-content:space-between; width:100%; align-items:center;"><span class="scp-stats-card-val">${_fmtNum(totals[idx])}</span><i class="fa-solid ${meta.icon}" style="color:${meta.color}; opacity:0.4; font-size:16px;"></i></div><span class="scp-stats-card-label">${meta.label}</span>`;
-          card.addEventListener('click', () => {
-              _statsState.metric = idx;
-              container.querySelectorAll('.scp-stats-card').forEach((c, i) => c.classList.toggle('active', i === idx));
-              refreshStatsChart(container);
-          });
-          wrap.appendChild(card);
-      });
-  }
-
-  function refreshStatsChart(container) {
-      const wrap = container.querySelector('#scp-stats-chart-wrap');
-      if (!wrap) return;
-      const buckets = getStatBuckets(_statsState.scope, _statsState.period);
-      renderSVGChart(wrap, buckets, _statsState.metric, _STAT_META[_statsState.metric]);
-  }
-
-  function renderSVGChart(container, buckets, metricIdx, meta) {
-      const W = 580, H = 170, PL = 38, PR = 12, PT = 14, PB = 30;
-      const cW = W - PL - PR, cH = H - PT - PB;
-      const vals = buckets.map(b => b.vals[metricIdx] || 0);
-      const maxVal = Math.max(...vals, 1);
-
-      const px = i => PL + (buckets.length < 2 ? cW / 2 : i / (buckets.length - 1) * cW);
-      const py = v => PT + cH - (v / maxVal) * cH;
-
-      const points = buckets.map((_, i) => [px(i), py(vals[i])]);
-
-      const buildLinePath = (pts) => pts.map((p, i) => `${i===0?'M':'L'}${p[0].toFixed(2)},${p[1].toFixed(2)}`).join(' ');
-      const buildAreaPath = (pts) => buildLinePath(pts) + ` L${pts[pts.length-1][0].toFixed(2)},${(PT+cH).toFixed(2)} L${PL},${(PT+cH).toFixed(2)} Z`;
-
-      const yTicks = [0, 0.5, 1].map(f => ({ y: py(maxVal*f), lbl: _fmtNum(Math.round(maxVal*f)) }));
-      const xStep = Math.max(1, Math.ceil(buckets.length / 9));
-      const gradId = `scpsg${metricIdx}`;
-
-      const xLabels = buckets.map((b, i) => {
-          if (i % xStep !== 0 && i !== buckets.length - 1) return '';
-          return `<text x="${px(i).toFixed(1)}" y="${H-3}" text-anchor="middle" class="scp-stats-axis-label">${escHtml(b.label)}</text>`;
-      }).join('');
-
-      const existing = container.querySelector('.scp-stats-chart-inner');
-      let prevLine = existing?.querySelector('.scp-stats-line-path');
-      let prevArea = existing?.querySelector('.scp-stats-area-path');
-
-      if (!existing) {
-          container.innerHTML = `
-<div class="scp-stats-chart-inner">
-<svg class="scp-stats-svg" viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid meet">
-<defs></defs>
-<path class="scp-stats-area-path" d="" fill="none"/>
-<path class="scp-stats-line-path" d="" fill="none" stroke="${meta.color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-<g class="scp-stats-xlabels"></g>
-</svg>
-<div class="scp-stats-tooltip" id="scp-stats-tt" style="display:none"></div>
-</div>`;
-          prevLine = container.querySelector('.scp-stats-line-path');
-          prevArea = container.querySelector('.scp-stats-area-path');
-      }
-
-      const svgEl2 = container.querySelector('.scp-stats-svg');
-      const defs = svgEl2?.querySelector('defs');
-      if (defs) {
-          defs.innerHTML = `<linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="${meta.color}" stop-opacity="0.22"/>
-            <stop offset="100%" stop-color="${meta.color}" stop-opacity="0.01"/>
-        </linearGradient>`;
-          prevArea.setAttribute('fill', `url(#${gradId})`);
-      }
-      prevLine.style.stroke = meta.color;
-
-      const parsePoints = (pathStr) => {
-          const matches = pathStr.match(/[ML]([\d.]+),([\d.]+)/g) || [];
-          return matches.map(m => { const [x, y] = m.slice(1).split(',').map(Number); return [x, y]; });
-      };
-      
-      let oldPts = parsePoints(prevLine.getAttribute('d') || '');
-      if (oldPts.length === 0) {
-          oldPts = points.map(p => [p[0], PT + cH]);
-      }
-      
-      const newPts = points;
-
-      const oldDotEls = container.querySelectorAll('.scp-stats-dot');
-      oldDotEls.forEach(d => d.remove());
-
-      const dotGroup = container.querySelector('.scp-stats-xlabels');
-      points.forEach((p, i) => {
-          if (vals[i] <= 0) return;
-          const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-          circle.setAttribute('class', 'scp-stats-dot');
-          circle.setAttribute('cx', p[0].toFixed(2));
-          const startY = oldPts[i] ? oldPts[i][1] : (PT + cH);
-          circle.setAttribute('cy', startY.toString()); 
-          circle.setAttribute('r', '3');
-          circle.setAttribute('fill', meta.color);
-          circle.setAttribute('data-i', i);
-          circle.style.opacity = '0';
-          if (dotGroup) svgEl2.insertBefore(circle, dotGroup);
-          else svgEl2.appendChild(circle);
-      });
-
-      const DURATION = 480;
-      const start = performance.now();
-      const lerp = (a, b, t) => a + (b - a) * t;
-      const ease = t => t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t;
-      
-      const dotEls = Array.from(container.querySelectorAll('.scp-stats-dot'));
-      const animFrame = (now) => {
-          const t = ease(Math.min(1, (now - start) / DURATION));
-          const interpolated = newPts.map((np, i) => {
-              const op = oldPts[i] || [np[0], PT + cH];
-              return [lerp(op[0], np[0], t), lerp(op[1], np[1], t)];
-          });
-          
-          prevLine.setAttribute('d', buildLinePath(interpolated));
-          prevArea.setAttribute('d', buildAreaPath(interpolated));
-          
-          dotEls.forEach((d) => {
-              const idx = parseInt(d.getAttribute('data-i') || '0');
-              d.setAttribute('cy', interpolated[idx][1].toFixed(2));
-              if (t > 0.8 && !d.style.transition) {
-                  d.style.transition = 'opacity 0.15s ease-out';
-                  d.style.opacity = '1';
-              }
-          });
-          
-          if (t < 1) requestAnimationFrame(animFrame);
-          else dotEls.forEach(d => d.style.opacity = '1');
-      };
-      requestAnimationFrame(animFrame);
-
-      const labelsEl = container.querySelector('.scp-stats-xlabels');
-      if (labelsEl) labelsEl.innerHTML = xLabels;
-      
-      if (svgEl2) {
-          svgEl2.querySelectorAll('line[x1]').forEach(l => l.remove());
-          svgEl2.querySelectorAll('text.scp-stats-axis-label').forEach(t => t.remove());
-          yTicks.forEach(({ y, lbl }) => {
-              const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-              line.setAttribute('x1', PL); line.setAttribute('y1', y.toFixed(1));
-              line.setAttribute('x2', W - PR); line.setAttribute('y2', y.toFixed(1));
-              line.setAttribute('stroke', 'rgba(255,255,255,0.06)'); line.setAttribute('stroke-width', '1');
-              const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-              text.setAttribute('x', PL - 4); text.setAttribute('y', (y + 4).toFixed(1));
-              text.setAttribute('text-anchor', 'end'); text.setAttribute('class', 'scp-stats-axis-label');
-              text.textContent = lbl;
-              svgEl2.insertBefore(line, svgEl2.firstChild);
-              svgEl2.insertBefore(text, svgEl2.firstChild);
-          });
-      }
-
-      const tt = container.querySelector('#scp-stats-tt');
-      if (!svgEl2 || !tt) return;
-
-      let hlDot = svgEl2.querySelector('.scp-stats-hl-dot');
-      if (!hlDot) {
-          hlDot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-          hlDot.setAttribute('class', 'scp-stats-hl-dot');
-          hlDot.setAttribute('r', '5');
-          hlDot.setAttribute('stroke', 'var(--scp-bg)');
-          hlDot.setAttribute('stroke-width', '2');
-          hlDot.style.display = 'none';
-          hlDot.style.pointerEvents = 'none';
-          svgEl2.appendChild(hlDot);
-      }
-
-      svgEl2._chartState = { buckets, vals, px, py, meta, W, H, tt, hlDot, lastI: -1, rafTt: null };
-
-      if (!svgEl2._chartListenersBound) {
-          svgEl2._chartListenersBound = true;
-          svgEl2.addEventListener('pointermove', e => {
-              const cs = svgEl2._chartState;
-              if (!cs || cs.rafTt) return;
-              cs.rafTt = requestAnimationFrame(() => {
-                  cs.rafTt = null;
-                  const r = svgEl2.getBoundingClientRect();
-                  const svgX = (e.clientX - r.left) / r.width * cs.W;
-                  
-                  let closestIdx = 0;
-                  let minDist = Infinity;
-                  for (let i = 0; i < cs.buckets.length; i++) {
-                      const dist = Math.abs(cs.px(i) - svgX);
-                      if (dist < minDist) { minDist = dist; closestIdx = i; }
-                  }
-                  const idx = closestIdx;
-
-                  if (idx === cs.lastI) return;
-                  cs.lastI = idx;
-                  
-                  const val = cs.vals[idx];
-                  cs.tt.style.display = '';
-                  cs.tt.innerHTML = `<span class="scp-stats-tt-label">${escHtml(cs.buckets[idx].label)}</span><span class="scp-stats-tt-val" style="color:${cs.meta.color}">${_fmtNum(val)}</span>`;
-                  
-                  const dotPxX = cs.px(idx) / cs.W * r.width;
-                  const dotPxY = cs.py(val) / cs.H * r.height;
-                  const ttW = 90;
-                  let left = dotPxX - ttW / 2;
-                  left = Math.max(0, Math.min(left, r.width - ttW));
-                  
-                  cs.tt.style.left = `${left}px`;
-                  cs.tt.style.top = `${Math.max(0, dotPxY - 42)}px`;
-
-                  cs.hlDot.setAttribute('cx', cs.px(idx).toFixed(2));
-                  cs.hlDot.setAttribute('cy', cs.py(val).toFixed(2));
-                  cs.hlDot.setAttribute('fill', cs.meta.color);
-                  cs.hlDot.style.display = '';
-              });
-          });
-          
-          svgEl2.addEventListener('pointerleave', () => {
-              const cs = svgEl2._chartState;
-              if (!cs) return;
-              cs.tt.style.display = 'none';
-              if (cs.hlDot) cs.hlDot.style.display = 'none';
-              cs.lastI = -1;
-          });
-      }
-
-      if ('ontouchstart' in window || window.innerWidth <= 900) {
-          requestAnimationFrame(() => {
-              const inner = container.querySelector('.scp-stats-chart-inner');
-              if (inner) inner.scrollLeft = inner.scrollWidth;
-          });
-      }
-  }
-
-  var featureStats = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    SM: SM,
-    _ensureStats: _ensureStats,
-    _fmtNum: _fmtNum,
-    _statDateKey: _statDateKey,
-    _statGetObj: _statGetObj,
-    _toDateKey: _toDateKey,
-    getStatBuckets: getStatBuckets,
-    getStatTotals: getStatTotals,
-    recordStat: recordStat,
-    refreshStatCards: refreshStatCards,
-    refreshStatsChart: refreshStatsChart,
-    renderSVGChart: renderSVGChart,
-    renderStatsPane: renderStatsPane
-  });
-
-  function reconstructLBChangesBlock(pendingChanges) {
-      if (!pendingChanges.length) return '';
-      return '```lorebook-changes\n{"changes": ' + JSON.stringify(pendingChanges, null, 2) + '}\n```';
-  }
-
-  function openDiffModal(change, originalEntry) {
-      const originalContent = originalEntry?.content || '';
-      let newContent = change.content || '';
-      
-      if (change.action === 'patch' && originalEntry) {
-          let current = originalContent;
-          for (const patch of (change.patches || [])) {
-              const { result } = applySearchReplaceToField(current, patch.search || patch.anchor || '', patch.replace || '');
-              current = result;
-          }
-          newContent = current;
-      } else if (change.action === 'prepend' && originalEntry) {
-          newContent = (change.content || '') + originalContent;
-      } else if (change.action === 'append' && originalEntry) {
-          newContent = originalContent + (change.content || '');
-      }
-      
-      const entryName = change.name || originalEntry?.comment || `Entry #${change.uid || '?'}`;
-      const title = `Diff: "${entryName}" in ${change.worldName || '?'}`;
-      openTextDiffModal(title, originalContent, newContent);
-  }
-
-  function renderLBHistoryContent(msg, contentEl) {
-      contentEl.innerHTML = '';
-      const lines = msg.appliedLines || [];
-      const accepted = lines.filter(l => l.includes('ACCEPTED')).length;
-      const rejected = lines.filter(l => l.includes('REJECTED')).length;
-      const dismissed = lines.filter(l => l.includes('DISMISSED')).length;
-
-      const summaryParts = [];
-      if (accepted) summaryParts.push(`${accepted} applied`);
-      if (rejected) summaryParts.push(`${rejected} rejected`);
-      if (dismissed) summaryParts.push(`${dismissed} dismissed`);
-      const summaryStr = summaryParts.length ? summaryParts.join(', ') : `${lines.length} change${lines.length !== 1 ? 's' : ''}`;
-
-      const summaryRow = document.createElement('div');
-      summaryRow.style.cssText = 'font-size:12px;font-weight:600;color:var(--scp-text);margin-bottom:4px';
-      summaryRow.textContent = `System Notification: ${summaryStr}`;
-      contentEl.appendChild(summaryRow);
-
-      if (lines.length) {
-          const details = document.createElement('details');
-          details.className = 'scp-hist-details';
-          const summary = document.createElement('summary');
-          summary.className = 'scp-hist-summary';
-          summary.textContent = 'Show details';
-          details.appendChild(summary);
-
-          const detailsBody = document.createElement('div');
-          detailsBody.className = 'scp-hist-body';
-          for (const line of lines) {
-              const stripped = line.replace(/\*\*/g, '').replace(/`/g, '');
-              const isAccepted = stripped.includes('ACCEPTED');
-              const isRejected = stripped.includes('REJECTED') && !stripped.includes('DISMISSED');
-              const dot = document.createElement('div');
-              dot.className = 'scp-hist-item';
-              dot.style.cssText = `display:flex;align-items:baseline;gap:6px;padding:2px 0;font-size:11px;color:${isAccepted ? 'var(--scp-success)' : isRejected ? 'var(--scp-danger)' : 'var(--scp-text-muted)'}`;
-              const marker = document.createElement('span');
-              marker.style.cssText = `width:5px;height:5px;border-radius:50%;background:currentColor;flex-shrink:0;margin-top:5px;display:inline-block`;
-              const text = document.createElement('span');
-              const m2 = stripped.match(/(?:ACCEPTED|REJECTED|DISMISSED[^:]*): (.+)/);
-              text.textContent = m2 ? m2[1] : stripped;
-              dot.appendChild(marker);
-              dot.appendChild(text);
-              detailsBody.appendChild(dot);
-          }
-          details.appendChild(detailsBody);
-          contentEl.appendChild(details);
-      }
-  }
-
-  function appendLBHistoryEl(msg, afterMsgId = null) {
-      const c = document.getElementById('scp-messages');
-      if (!c) return;
-      c.querySelector('.scp-empty-state')?.remove();
-
-      const wrap = document.createElement('div');
-      wrap.className = 'scp-msg scp-msg-lb-history';
-      wrap.dataset.id = msg.id;
-
-      const avatar = document.createElement('div');
-      avatar.className = 'scp-msg-avatar scp-msg-avatar-lb';
-      
-      if (msg.isCharEditHistory) {
-          avatar.innerHTML = '<i class="fa-solid fa-user-pen" style="font-size:14px; padding-left:1px;"></i>';
-      } else if (msg.isPersonaEditHistory) {
-          avatar.innerHTML = '<i class="fa-solid fa-id-card" style="font-size:14px; padding-left:1px;"></i>';
-      } else if (msg.isChatEditHistory) {
-          avatar.innerHTML = '<i class="fa-solid fa-comments" style="font-size:14px; padding-left:1px;"></i>';
-      } else {
-          avatar.innerHTML = I.book;
-      }
-
-      const body = document.createElement('div');
-      body.className = 'scp-msg-body';
-
-      const contentEl = document.createElement('div');
-      contentEl.className = 'scp-msg-content scp-lb-history-content';
-      renderLBHistoryContent(msg, contentEl);
-
-      const meta = document.createElement('div');
-      meta.className = 'scp-msg-meta';
-      meta.textContent = new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
-      const closeBtn = document.createElement('button');
-      closeBtn.className = 'scp-msg-btn scp-lb-history-close';
-      closeBtn.innerHTML = I.x;
-      closeBtn.title = 'Dismiss notification';
-      closeBtn.addEventListener('click', () => {
-          const session = getCurrentSession();
-          deleteMsg(session, msg.id);
-          wrap.remove();
-          updateMsgCount(session);
-      });
-
-      body.appendChild(contentEl);
-      body.appendChild(closeBtn);
-      body.appendChild(meta);
-      wrap.appendChild(avatar); wrap.appendChild(body);
-      
-      const anchor = afterMsgId
-          ? (c.querySelector(`.scp-lb-proposal-card[data-for="${afterMsgId}"]`) || c.querySelector(`.scp-msg[data-id="${afterMsgId}"]`))
-          : null;
-      if (anchor) anchor.after(wrap);
-      else c.appendChild(wrap);
-      updateMsgCount(getCurrentSession());
-      if (!anchor) scrollToBottom();
-  }
-
-  function logLBHistoryChanges(changes, statusStr, afterMsgId = null) {
-      if (!changes || !changes.length) return;
-      try {
-          const session = getCurrentSession();
-          const icons = { add: '✚', edit: '✎', update: '⚙', bulk_update: '⚙', patch: '✂', prepend: '⬆', append: '⬇', delete: '✕' };
-          const statusIcon = statusStr === 'Accepted' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
-          const actionText = statusStr === 'Accepted' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED (ignored)');
-
-          const newLines = changes.map(c => {
-              const act = (c.action || 'edit').toUpperCase();
-              const label = c.action === 'bulk_update'
-                  ? `${(c.uids || []).length} entries`
-                  : `"${escHtml(c.name || c.originalName || `Entry #${c.uid ?? '?'}`)}"`;
-              return `${statusIcon} **${actionText}**: ${icons[c.action] || '·'} ${act} ${label} in \`${escHtml(c.worldName || '?')}\``;
-          });
-
-          if (afterMsgId && addHistoryToSwipe(afterMsgId, newLines)) return;
-
-          const histText = `**System Notification** — User interaction with proposed lorebook changes:\n${newLines.join('\n')}`;
-          const histMsg = addMessage(session, 'system', histText, { isLBHistory: true, appliedLines: [...newLines] });
-          appendLBHistoryEl(histMsg);
-      } catch (_) {}
-  }
-
-  async function applyLBChanges(changes, afterMsgId = null) {
-      const result = await applyLBChangesEngine(changes, { createMissingBook: true });
-      if (result.failed.length > 0) {
-          for (const f of result.failed.slice(0, 3)) {
-              toastr.warning(`[LB] ${f.error}`, EXT_DISPLAY, { timeOut: 8000 });
-          }
-      }
-      if (result.applied.length > 0) {
-          recordStat(SM.lb, result.applied.length);
-          logLBHistoryChanges(result.applied.map(a => a.change), 'Accepted', afterMsgId);
-      }
-      return result;
-  }
-
-  function _summarizeLBChange(c) {
-      const parts = [];
-      if (c.worldName) parts.push(`in ${getDisplayName(c.worldName)}`);
-      if (c.action === 'bulk_update') {
-          parts.push(`UIDs: ${(c.uids || []).slice(0, 8).join(', ')}${(c.uids || []).length > 8 ? ` (+${c.uids.length - 8})` : ''}`);
-          const setKeys = Object.entries(c.set || {}).map(([k, v]) => `${k}=${JSON.stringify(v)}`);
-          if (setKeys.length) parts.push(setKeys.join(', '));
-      } else {
-          if (c.uid != null) parts.push(`uid #${c.uid}`);
-          if (Array.isArray(c.triggers) && c.triggers.length) parts.push(`keys: ${c.triggers.slice(0, 4).join(', ')}`);
-          if (c.constant) parts.push('constant');
-          if (c.disable) parts.push('disabled');
-          if (c.outlet || c.outlet_name) parts.push(`outlet: ${c.outlet_name || '(auto)'}`);
-          if (c.order !== undefined) parts.push(`order ${c.order}`);
-          if (c.position !== undefined) parts.push(`pos ${c.position}`);
-          if (c.depth !== undefined) parts.push(`depth ${c.depth}`);
-          if (c.probability !== undefined) parts.push(`prob ${c.probability}%`);
-      }
-      return parts.join(' · ');
-  }
-
-  function _previewLBChange(c) {
-      if (c.action === 'bulk_update') {
-          const setStr = Object.entries(c.set || {}).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join(', ');
-          return `Apply to ${(c.uids || []).length} entries: ${setStr}`;
-      }
-      if (c.action === 'patch' && Array.isArray(c.patches) && c.patches.length) {
-          const first = c.patches[0];
-          return `${c.patches.length} patch(es): "${(first.search || first.anchor || '').slice(0, 60)}" → "${(first.replace || '').slice(0, 60)}"`;
-      }
-      if (c.content) {
-          const s = String(c.content);
-          return s.length > 160 ? s.slice(0, 160) + '…' : s;
-      }
-      return '';
-  }
-
-  function renderProposalCard(changes, msgEl) {
-      if (!changes?.length) return;
-      const msgId = msgEl.dataset.id;
-      _dbgAdd('LB_PROPOSAL_CARD_RENDER', { msgId, changesCount: changes.length });
-
-      document.querySelector(`.scp-lb-proposal-card[data-for="${msgId}"]`)?.remove();
-
-      const actionLabels = {
-          add: '+ Add',
-          edit: '✎ Edit',
-          update: '⚙ Update',
-          bulk_update: '⚙ Bulk',
-          patch: '✂ Patch',
-          prepend: '⬆ Prepend',
-          append: '⬇ Append',
-          delete: '✕ Delete',
-      };
-
-      const items = changes.map((c, idx) => {
-          const copy = { ...c };
-          const title = copy.action === 'bulk_update'
-              ? `Bulk update (${(copy.uids || []).length} entries)`
-              : (copy.name || copy.originalName || `Entry #${copy.uid ?? '?'}`);
-          return {
-              id: `lb_${idx}`,
-              action: copy.action || 'edit',
-              actionLabel: actionLabels[copy.action] || (copy.action || 'edit').toUpperCase(),
-              title,
-              subtitle: _summarizeLBChange(copy),
-              preview: _previewLBChange(copy),
-              selected: true,
-              hasDiff: ['edit', 'update', 'patch', 'prepend', 'append'].includes(copy.action),
-              data: copy,
-          };
-      });
-
-      const syncPendingToMessage = (remainingChanges) => {
-          const session = getCurrentSession();
-          const msg = session.messages.find(m => m.id === msgId);
-          if (!msg) return;
-          const stripped = stripLBChangesBlock(msg.content);
-          msg.content = remainingChanges.length === 0
-              ? stripped
-              : stripped + '\n\n' + reconstructLBChangesBlock(remainingChanges);
-          if (msg.swipes) msg.swipes[msg.swipeIndex || 0].content = msg.content;
-          saveSessionsToMetadata();
-      };
-
-      // Track remaining pending changes & book backups for 1-click Undo.
-      let pendingSet = new Set(items.map(it => it.id));
-      let lastBackupsByBook = {};
-
-      const card = createGroupedProposalCard({
-          cardClass: 'scp-lb-proposal-card',
-          msgId,
-          iconHtml: I.book,
-          title: 'Proposed Lorebook Changes',
-          items,
-          onDiff: async (item) => {
-              const c = item.data;
-              const { origEntry } = await resolveLBChangeTarget(c);
-              if (!origEntry) {
-                  toastr.warning('Could not find original entry to compare against.', EXT_DISPLAY);
-                  return;
-              }
-              openDiffModal(c, origEntry);
-          },
-          renderEditPanel: (item, container) => {
-              const c = item.data;
-              if (c.action === 'delete') {
-                  container.textContent = 'This item will delete the target entry (pre-write backup is saved for 1-click Undo).';
-                  return;
-              }
-              const mkRow = (labelText, el) => {
-                  const row = document.createElement('div');
-                  row.className = 'scp-lb-pe-row';
-                  const lbl = document.createElement('label');
-                  lbl.className = 'scp-lb-pe-label';
-                  lbl.textContent = labelText;
-                  row.append(lbl, el);
-                  return row;
-              };
-
-              const activeBooks = getActiveLorebookNames();
-              const bookSelect = document.createElement('select');
-              bookSelect.className = 'scp-lb-pe-input';
-              const opts = [...new Set([c.worldName, ...activeBooks].filter(Boolean))];
-              for (const b of opts) {
-                  const o = document.createElement('option');
-                  o.value = b;
-                  o.textContent = getDisplayName(b);
-                  if (b === c.worldName) o.selected = true;
-                  bookSelect.appendChild(o);
-              }
-              bookSelect.addEventListener('change', () => { c.worldName = bookSelect.value; });
-              container.appendChild(mkRow('Lorebook', bookSelect));
-
-              if (c.action === 'bulk_update') {
-                  const uidsInp = document.createElement('input');
-                  uidsInp.type = 'text';
-                  uidsInp.className = 'scp-lb-pe-input';
-                  uidsInp.value = (c.uids || []).join(', ');
-                  uidsInp.addEventListener('input', () => {
-                      c.uids = uidsInp.value.split(',').map(s => Number(s.trim())).filter(Number.isFinite);
-                  });
-                  container.appendChild(mkRow('UIDs', uidsInp));
-
-                  const setTa = document.createElement('textarea');
-                  setTa.className = 'scp-lb-pe-textarea';
-                  setTa.rows = 3;
-                  setTa.value = JSON.stringify(c.set || {}, null, 2);
-                  setTa.addEventListener('input', () => {
-                      try { c.set = JSON.parse(setTa.value); } catch (_) {}
-                  });
-                  container.appendChild(mkRow('Fields (JSON)', setTa));
-                  return;
-              }
-
-              const nameInput = document.createElement('input');
-              nameInput.type = 'text';
-              nameInput.className = 'scp-lb-pe-input';
-              nameInput.value = c.name || '';
-              nameInput.addEventListener('input', () => { c.name = nameInput.value; });
-              container.appendChild(mkRow('Name', nameInput));
-
-              const trigInput = document.createElement('input');
-              trigInput.type = 'text';
-              trigInput.className = 'scp-lb-pe-input';
-              trigInput.value = Array.isArray(c.triggers) ? c.triggers.join(', ') : '';
-              trigInput.placeholder = c.triggers === null ? '(keep existing)' : 'comma-separated keywords';
-              trigInput.addEventListener('input', () => {
-                  const v = trigInput.value.trim();
-                  c.triggers = v === '' ? null : v.split(',').map(s => s.trim()).filter(Boolean);
-              });
-              container.appendChild(mkRow('Keys', trigInput));
-
-              if (c.action === 'patch') {
-                  (c.patches || []).forEach((patch) => {
-                      const searchTa = document.createElement('textarea');
-                      searchTa.className = 'scp-lb-pe-textarea';
-                      searchTa.rows = 2;
-                      searchTa.value = patch.search || patch.anchor || '';
-                      searchTa.addEventListener('input', () => { patch.search = searchTa.value; });
-                      const replaceTa = document.createElement('textarea');
-                      replaceTa.className = 'scp-lb-pe-textarea';
-                      replaceTa.rows = 3;
-                      replaceTa.value = patch.replace || '';
-                      replaceTa.addEventListener('input', () => { patch.replace = replaceTa.value; });
-                      container.appendChild(mkRow('Anchor', searchTa));
-                      container.appendChild(mkRow('Replace', replaceTa));
-                  });
-              } else {
-                  const contentTa = document.createElement('textarea');
-                  contentTa.className = 'scp-lb-pe-textarea';
-                  contentTa.rows = 4;
-                  contentTa.value = c.content || '';
-                  contentTa.addEventListener('input', () => { c.content = contentTa.value; });
-                  container.appendChild(mkRow('Content', contentTa));
-              }
-
-              // Compact row for Order / Depth / Position / Probability
-              const settingsRow = document.createElement('div');
-              settingsRow.style.cssText = 'display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:4px;';
-              const mkNum = (ph, key) => {
-                  const inp = document.createElement('input');
-                  inp.type = 'number';
-                  inp.className = 'scp-lb-pe-input';
-                  inp.placeholder = ph;
-                  if (c[key] !== undefined && c[key] !== null) inp.value = String(c[key]);
-                  inp.addEventListener('input', () => {
-                      if (inp.value === '') delete c[key];
-                      else c[key] = Number(inp.value);
-                  });
-                  return inp;
-              };
-              settingsRow.append(
-                  mkNum('Order', 'order'),
-                  mkNum('Depth', 'depth'),
-                  mkNum('Pos 0-7', 'position'),
-                  mkNum('Prob %', 'probability'),
-              );
-              container.appendChild(mkRow('Settings', settingsRow));
-
-              const flagsWrap = document.createElement('div');
-              flagsWrap.style.cssText = 'display:flex;gap:12px;flex-wrap:wrap;margin-top:4px;';
-              const mkCb = (lbl, checked, onChange) => {
-                  const w = document.createElement('label');
-                  w.className = 'scp-sp-check';
-                  const cb = document.createElement('input');
-                  cb.type = 'checkbox';
-                  cb.checked = !!checked;
-                  cb.addEventListener('change', () => onChange(cb.checked));
-                  w.append(cb, Object.assign(document.createElement('span'), { textContent: lbl }));
-                  return w;
-              };
-              flagsWrap.append(
-                  mkCb('Constant', c.constant, v => { c.constant = v; }),
-                  mkCb('Disabled', c.disable, v => { c.disable = v; }),
-                  mkCb('Outlet', c.outlet || !!c.outlet_name, v => { c.outlet = v; }),
-              );
-              container.appendChild(flagsWrap);
-          },
-          onApply: async (selectedItems) => {
-              const selectedChanges = selectedItems.map(it => it.data);
-              const res = await applyLBChanges(selectedChanges, msgId);
-
-              // Map results back to their exact card item instances.
-              const changeToItem = new Map(selectedItems.map(it => [it.data, it]));
-              const appliedItems = [];
-              const failedItems = [];
-              const appliedDataSet = new Set();
-
-              for (const a of res.applied) {
-                  const origItem = selectedItems.find(it => it.data === a.change)
-                      || selectedItems.find(it => it.data.action === a.change.action && it.data.name === a.change.name && it.data.worldName === a.change.worldName);
-                  if (origItem) {
-                      appliedItems.push({ item: origItem, summary: a.summary });
-                      appliedDataSet.add(origItem.id);
-                      pendingSet.delete(origItem.id);
-                  }
-              }
-              for (const f of res.failed) {
-                  const origItem = changeToItem.get(f.change)
-                      || selectedItems.find(it => !appliedDataSet.has(it.id) && it.data.worldName === f.bookName);
-                  if (origItem) failedItems.push({ item: origItem, error: f.error });
-              }
-
-              const remaining = items.filter(it => pendingSet.has(it.id)).map(it => it.data);
-              syncPendingToMessage(remaining);
-
-              lastBackupsByBook = { ...lastBackupsByBook, ...(res.backupsByBook || {}) };
-              const backupKeys = Object.keys(lastBackupsByBook);
-              if (appliedItems.length > 0) {
-                  toastr.success(`[LB] Applied ${appliedItems.length} change${appliedItems.length === 1 ? '' : 's'}.`, EXT_DISPLAY);
-              }
-
-              return {
-                  applied: appliedItems,
-                  failed: failedItems,
-                  backupId: backupKeys.length ? JSON.stringify(lastBackupsByBook) : null,
-              };
-          },
-          onUndo: async (backupToken) => {
-              let map = {};
-              try { map = JSON.parse(backupToken); } catch (_) { return false; }
-              let allOk = true;
-              for (const [bookName, bId] of Object.entries(map)) {
-                  const ok = await undoLorebookEdit(bookName, bId);
-                  if (!ok) allOk = false;
-              }
-              if (allOk) {
-                  toastr.info('[LB] Reverted lorebook changes from backup.', EXT_DISPLAY);
-              }
-              return allOk;
-          },
-          onDismiss: () => {
-              const dismissed = items.filter(it => pendingSet.has(it.id)).map(it => it.data);
-              _dbgAdd('LB_PROPOSAL_ACTION', { action: 'dismissed', msgId, dismissedCount: dismissed.length });
-              if (dismissed.length > 0) logLBHistoryChanges(dismissed, 'Dismissed', msgId);
-              pendingSet.clear();
-              syncPendingToMessage([]);
-          },
-      });
-
-      card.style.margin = '8px 0 0 0';
-      const body = msgEl.querySelector('.scp-msg-body');
-      if (body) body.insertBefore(card, body.querySelector('.scp-swipe-bar'));
-      else msgEl.after(card);
-      bringWindowToFront();
-  }
-
-  async function openLorebookManager() {
-      const overlay = document.getElementById('scp-lb-overlay');
-      if (!overlay) return;
-      _dbgAdd('LB_UI_OPEN');
-      applyCustomTheme(getSettings().customTheme || THEME_PRESETS.default);
-      overlay.style.display = 'flex';
-      bringWindowToFront();
-      const s = getSettings();
-      if (document.getElementById('scp-lb-search')) document.getElementById('scp-lb-search').value = state.lbSearchQuery;
-      
-      // wiCache clear logic
-      Object.keys(wiCache).forEach(k => delete wiCache[k]);
-      
-      await buildLorebookContextBlock(s).catch(() => {});
-      await refreshLorebookList().catch(e => console.error(`[${EXT_DISPLAY}] LB list:`, e));
-      if (state.lbActiveBook) await renderEntryList(state.lbActiveBook, state.lbSearchQuery).catch(() => {});
-  }
-
-  function closeLorebookManager() {
-      document.getElementById('scp-lb-overlay').style.display = 'none';
-      _dbgAdd('LB_UI_CLOSE');
-  }
-
-  function _applyLBBookCheckState(item, name, s) {
-      const isSelected = s.lorebookSelectedBooks.includes(name);
-      const isExcluded = (s.lorebookExcludedBooks || []).includes(name);
-      const check = item.querySelector('.scp-lb-book-check');
-      if (!check) return;
-      check.classList.remove('checked', 'excluded');
-      if (isSelected) check.classList.add('checked');
-      else if (isExcluded) check.classList.add('excluded');
-      check.title = isSelected ? 'Selected: all entries included — click to exclude' : isExcluded ? 'Excluded: all entries blocked — click to reset' : 'Default — click to include all';
-      item.classList.toggle('selected', isSelected);
-      item.classList.toggle('lb-excluded', isExcluded);
-      const isForced = isSelected || isExcluded;
-      if (item.classList.contains('lb-book-open')) {
-          const entriesEl = document.getElementById('scp-lb-entries');
-          if (entriesEl) entriesEl.classList.toggle('lb-entries-dimmed', isForced);
-      }
-  }
-
-  async function refreshLorebookList() {
-      const listEl = document.getElementById('scp-lb-book-list');
-      if (!listEl) return;
-      const ctx = SillyTavern.getContext();
-      if (typeof ctx.updateWorldInfoList === 'function') ctx.updateWorldInfoList().catch(() => {});
-      const activeNamesArray = getActiveLorebookNames();
-      const s = getSettings();
-      listEl.innerHTML = '';
-      
-      if (!activeNamesArray.length) {
-          listEl.innerHTML = '<div class="scp-lb-loading">No active lorebooks found.<br><small style="opacity:.5">Link one to the character or select globally.</small></div>';
-          return;
-      }
-      
-      await Promise.all(activeNamesArray.map(name => fetchWorldInfoBook(name)));
-      
-      const ST_WorldInfo = getHostWorldInfoModule();
-      const ST_Utils = getHostUtilsModule();
-
-      // (G)
-      const globalBooks = ST_WorldInfo?.selected_world_info || (ctx.worldInfoSettings?.globalSelect || []);
-
-      // (Ch)
-      const chatMetadata = window.chat_metadata || ctx.chatMetadata || {};
-      const chatBook = chatMetadata.world_info || null;
-
-      // (P)
-      const pu = window.power_user || ctx.powerUserSettings || {};
-      let personaBook = pu.persona_description_lorebook || null;
-      if (!personaBook) {
-          const personaId = getActivePersonaId();
-          if (personaId && pu.persona_descriptions?.[personaId]?.lorebook) {
-              personaBook = pu.persona_descriptions[personaId].lorebook;
-          }
-      }
-
-      // (C) - Active character (or active group members) only, avoiding O(all characters) scans
-      const charBooks = new Set();
-      const chars = window.characters || ctx.characters || [];
-      const targetIndices = [];
-      if (ctx.groupId && Array.isArray(ctx.groups)) {
-          const grp = ctx.groups.find(g => g.id === ctx.groupId);
-          const members = new Set(grp?.members || []);
-          chars.forEach((c, idx) => { if (c && members.has(c.avatar)) targetIndices.push(idx); });
-      } else if (ctx.characterId !== undefined && ctx.characterId !== null && chars[ctx.characterId]) {
-          targetIndices.push(ctx.characterId);
-      }
-
-      for (const idx of targetIndices) {
-          const char = chars[idx];
-          if (!char) continue;
-          if (char.data?.extensions?.world) charBooks.add(char.data.extensions.world);
-          if (ST_WorldInfo?.world_info?.charLore && Array.isArray(ST_WorldInfo.world_info.charLore)) {
-              let fileName = char.avatar ? char.avatar.replace(/\.[^/.]+$/, '') : null;
-              if (ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
-                  fileName = ST_Utils.getCharaFilename(idx);
-              }
-              const charLore = ST_WorldInfo.world_info.charLore.find(e => e.name === fileName);
-              if (charLore && Array.isArray(charLore.extraBooks)) {
-                  charLore.extraBooks.forEach(b => charBooks.add(b));
-              }
-          }
-      }
-
-      const getSourceInfo = (name) => {
-          if (name === EMBEDDED_BOOK_KEY) return { cls: 'scp-lb-src-character', label: 'C', title: 'Embedded Character Lorebook' };
-          
-          if (name === chatBook) return { cls: 'scp-lb-src-chat', label: 'Ch', title: 'Chat Lorebook' };
-          if (name === personaBook) return { cls: 'scp-lb-src-persona', label: 'P', title: 'Persona Lorebook' };
-          if (charBooks.has(name)) return { cls: 'scp-lb-src-character', label: 'C', title: 'Character Lorebook (Primary or Additional)' };
-          if (globalBooks.includes(name)) return { cls: 'scp-lb-src-global', label: 'G', title: 'Global Lorebook' };
-
-          return { cls: 'scp-lb-src-global', label: 'G', title: 'Global Lorebook' };
-      };
-
-      const frag = document.createDocumentFragment();
-      for (const name of activeNamesArray) {
-          const displayName = getDisplayName(name);
-          const isSelected = s.lorebookSelectedBooks.includes(name);
-          const isExcluded = (s.lorebookExcludedBooks || []).includes(name);
-          const item = document.createElement('div');
-          item.className = `scp-lb-book-item${isSelected ? ' selected' : ''}${isExcluded ? ' lb-excluded' : ''}${state.lbActiveBook === name ? ' lb-book-open' : ''}`;
-          item.dataset.name = name;
-          
-          const cached = wiCache[name];
-          const entryCount = cached ? Object.keys(cached.entries || {}).length : '…';
-          
-          const srcInfo = getSourceInfo(name);
-          const checkState = isSelected ? 'checked' : isExcluded ? 'excluded' : '';
-          
-          item.innerHTML = `
-            <div class="scp-lb-book-check${checkState ? ' ' + checkState : ''}" data-book="${escHtml(name)}"></div>
-            <div class="scp-lb-book-info">
-                <span class="scp-lb-book-name">${escHtml(displayName)}</span>
-                <span class="scp-lb-book-meta">${entryCount} entries</span>
-            </div>
-            <span class="scp-lb-src-badge ${srcInfo.cls}" title="${srcInfo.title}" style="margin-left: auto;">${srcInfo.label}</span>`;
-              
-          item.querySelector('.scp-lb-book-check').addEventListener('click', e => { e.stopPropagation(); toggleLorebookSelection(name); });
-          item.addEventListener('click', () => viewLorebookEntries(name));
-          frag.appendChild(item);
-      }
-      
-      listEl.appendChild(frag);
-      updateLBFooterInfo();
-  }
-
-  async function toggleLorebookSelection(name) {
-      const s = getSettings();
-      const isSelected = s.lorebookSelectedBooks.includes(name);
-      const isExcluded = (s.lorebookExcludedBooks || []).includes(name);
-
-      if (!isSelected && !isExcluded) {
-          s.lorebookSelectedBooks.push(name);
-          s.lorebookExcludedBooks = (s.lorebookExcludedBooks || []).filter(b => b !== name);
-      } else if (isSelected) {
-          s.lorebookSelectedBooks = s.lorebookSelectedBooks.filter(b => b !== name);
-          if (!s.lorebookExcludedBooks) s.lorebookExcludedBooks = [];
-          s.lorebookExcludedBooks.push(name);
-      } else {
-          s.lorebookExcludedBooks = s.lorebookExcludedBooks.filter(b => b !== name);
-      }
-      saveSettings();
-      await buildLorebookContextBlock(s);
-      const item = document.querySelector(`.scp-lb-book-item[data-name="${CSS.escape(name)}"]`);
-      if (item) _applyLBBookCheckState(item, name, s);
-      updateLBFooterInfo();
-      updateMsgCount(getCurrentSession());
-      if (state.lbActiveBook) renderEntryList(state.lbActiveBook, state.lbSearchQuery);
-  }
-
-  async function viewLorebookEntries(name) {
-      state.lbActiveBook = name;
-      document.querySelectorAll('.scp-lb-book-item').forEach(el => el.classList.toggle('lb-book-open', el.dataset.name === name));
-      document.getElementById('scp-lb-main-actions').style.display = '';
-      document.getElementById('scp-lb-ctx-legend').style.display = '';
-      document.getElementById('scp-lb-entry-detail').style.display = 'none';
-      document.getElementById('scp-lb-entries').style.display = '';
-      const s = getSettings();
-      const isForced = s.lorebookSelectedBooks.includes(name) || (s.lorebookExcludedBooks || []).includes(name);
-      const entriesEl = document.getElementById('scp-lb-entries');
-      if (entriesEl) entriesEl.classList.toggle('lb-entries-dimmed', isForced);
-      await renderEntryList(name, state.lbSearchQuery);
-  }
-
-  async function renderEntryList(bookName, search = '') {
-      const container = document.getElementById('scp-lb-entries');
-      if (!container) return;
-      const data = await fetchWorldInfoBook(bookName);
-      if (!data) { container.innerHTML = '<div class="scp-lb-empty-state">Failed to load lorebook</div>'; return; }
-
-      const entries = wiEntriesToArray(data);
-      const s = getSettings();
-      const overrides = s.lorebookEntryOverrides || {};
-      (s.lorebookSelectedBooks || []).includes(bookName);
-      const activeEntryUids = new Set(
-          lastActiveEntries.filter(e => e.bookName === bookName).map(e => e.uid)
-      );
-      const lowerSearch = search.toLowerCase();
-      const filtered = search ? entries.filter(e => {
-          return (e.comment || '').toLowerCase().includes(lowerSearch)
-              || (e.content || '').toLowerCase().includes(lowerSearch)
-              || (e.key || []).join(' ').toLowerCase().includes(lowerSearch);
-      }) : entries;
-
-      const label = document.getElementById('scp-lb-entries-label');
-      if (label) label.textContent = `${getDisplayName(bookName)} — ${filtered.length}${filtered.length !== entries.length ? ` of ${entries.length}` : ''} entr${filtered.length !== 1 ? 'ies' : 'y'}`;
-
-      const frag = document.createDocumentFragment();
-      for (const entry of filtered) {
-          const overKey = getEntryOverrideKey(bookName, entry);
-          const override = overrides[overKey];
-          const isDisabled = !!entry.disable;
-          const isInCtx = activeEntryUids.has(entry.uid);
-          const row = document.createElement('div');
-          row.className = `scp-lb-entry-row${isDisabled ? ' lb-disabled' : ''}${isInCtx ? ' lb-in-ctx' : ''}`;
-          row.dataset.uid = entry.uid;
-
-          let indClass = '', btnText = '~';
-          if (override === true) { indClass = 'forced-on'; btnText = '✓'; }
-          else if (override === false) { indClass = 'forced-off'; btnText = '✕'; }
-          else if (entry.constant && !entry.disable) { indClass = 'forced-on'; btnText = '✓'; }
-          else if (isInCtx) { indClass = 'scp-lb-ind-in-ctx'; }
-
-          row.innerHTML = `
-            <div class="scp-lb-entry-indicator ${indClass}"></div>
-            <div class="scp-lb-entry-info">
-                <span class="scp-lb-entry-name">${escHtml(entry.comment || `#${entry.uid}`)}${isInCtx ? ' <span class="scp-lb-in-ctx-badge">in context</span>' : ''}</span>
-                <span class="scp-lb-entry-keys">${entry.key?.slice(0, 5).map(k => escHtml(k)).join(' · ') || '—'}</span>
-            </div>
-            <div class="scp-lb-entry-actions">
-                <button class="scp-lb-entry-toggle-btn ${indClass}">${btnText}</button>
-                <button class="scp-lb-entry-view-btn">${I.edit}</button>
-            </div>`;
-          row.querySelector('.scp-lb-entry-toggle-btn').addEventListener('click', e => { e.stopPropagation(); cycleEntryOverride(bookName, entry, row); });
-          row.querySelector('.scp-lb-entry-view-btn').addEventListener('click', e => { e.stopPropagation(); showEntryDetail(entry, bookName); });
-          row.addEventListener('click', () => showEntryDetail(entry, bookName));
-          frag.appendChild(row);
-      }
-      container.innerHTML = '';
-      container.appendChild(frag);
-  }
-
-  function cycleEntryOverride(bookName, entry, rowEl) {
-      const s = getSettings();
-      if (!s.lorebookEntryOverrides) s.lorebookEntryOverrides = {};
-      const key = getEntryOverrideKey(bookName, entry);
-      const current = s.lorebookEntryOverrides[key];
-      const isConstantEntry = !!entry.constant && !entry.disable;
-      let next;
-      if (current === undefined) next = isConstantEntry ? false : true;
-      else if (current === true) next = false;
-      else { delete s.lorebookEntryOverrides[key]; next = undefined; }
-      if (next !== undefined) s.lorebookEntryOverrides[key] = next;
-
-      saveSettings();
-
-      const ind = rowEl.querySelector('.scp-lb-entry-indicator');
-      const btn = rowEl.querySelector('.scp-lb-entry-toggle-btn');
-      if (next === true) {
-          ind.className = 'scp-lb-entry-indicator forced-on';
-          btn.textContent = '✓'; btn.className = 'scp-lb-entry-toggle-btn forced-on';
-          rowEl.classList.remove('lb-in-ctx');
-      } else if (next === false) {
-          ind.className = 'scp-lb-entry-indicator forced-off';
-          btn.textContent = '✕'; btn.className = 'scp-lb-entry-toggle-btn forced-off';
-          rowEl.classList.remove('lb-in-ctx');
-      } else {
-          const isInCtx = lastActiveEntries.some(e => e.bookName === bookName && e.uid === entry.uid);
-          ind.className = `scp-lb-entry-indicator${isConstantEntry ? ' forced-on' : (isInCtx ? ' scp-lb-ind-in-ctx' : '')}`;
-          btn.textContent = isConstantEntry ? '✓' : '~'; 
-          btn.className = `scp-lb-entry-toggle-btn${isConstantEntry ? ' forced-on' : ''}`;
-          rowEl.classList.toggle('lb-in-ctx', isInCtx);
-      }
-      updateMsgCount(getCurrentSession());
-  }
-
-  function showEntryDetail(entry, bookName) {
-      state.lbEntryDetailEntry = entry;
-      state.lbEntryDetailBook = bookName;
-      document.getElementById('scp-lb-entry-detail').style.display = 'flex';
-      document.getElementById('scp-lb-entries').style.display = 'none';
-
-      document.getElementById('scp-lb-detail-title').textContent = entry.comment || `Entry #${entry.uid}`;
-      document.getElementById('scp-lb-detail-name').value = entry.comment || '';
-      document.getElementById('scp-lb-detail-triggers').value = (entry.key || []).join(', ');
-      document.getElementById('scp-lb-detail-content').value = entry.content || '';
-
-      const lbStatus = document.getElementById('scp-lb-detail-lb-status');
-      if (lbStatus) {
-          const updateStatus = () => {
-              lbStatus.textContent = entry.disable ? 'Disabled' : 'Enabled';
-              lbStatus.className = `scp-lb-detail-status ${entry.disable ? 'status-disabled' : 'status-enabled'}`;
-          };
-          updateStatus();
-          lbStatus.onclick = async () => {
-              entry.disable = !entry.disable;
-              updateStatus();
-              const data = await fetchWorldInfoBook(bookName);
-              if (data?.entries[entry.uid] !== undefined) {
-                  data.entries[entry.uid].disable = entry.disable;
-                  await saveWorldInfoBook(bookName, data);
-                  toastr.success('Status updated', EXT_DISPLAY);
-                  renderEntryList(bookName, state.lbSearchQuery);
-              }
-          };
-      }
-
-      const s = getSettings();
-      const override = (s.lorebookEntryOverrides || {})[getEntryOverrideKey(bookName, entry)];
-      ['scp-lb-inj-default', 'scp-lb-inj-force-on', 'scp-lb-inj-force-off'].forEach(id => document.getElementById(id)?.classList.remove('active'));
-      if (override === true) document.getElementById('scp-lb-inj-force-on')?.classList.add('active');
-      else if (override === false) document.getElementById('scp-lb-inj-force-off')?.classList.add('active');
-      else document.getElementById('scp-lb-inj-default')?.classList.add('active');
-  }
-
-  async function saveEntryDetail() {
-      if (!state.lbEntryDetailEntry || !state.lbEntryDetailBook) return;
-      if (state.lbEntryDetailBook === EMBEDDED_BOOK_KEY) { toastr.warning('Cannot save embedded character book entries.', EXT_DISPLAY); return; }
-      const data = await fetchWorldInfoBook(state.lbEntryDetailBook);
-      if (!data) return;
-      const entry = data.entries[state.lbEntryDetailEntry.uid];
-      entry.comment = document.getElementById('scp-lb-detail-name')?.value || '';
-      entry.key = (document.getElementById('scp-lb-detail-triggers')?.value || '').split(',').map(t => t.trim()).filter(Boolean);
-      entry.content = document.getElementById('scp-lb-detail-content')?.value || '';
-      Object.assign(state.lbEntryDetailEntry, entry);
-      await saveWorldInfoBook(state.lbEntryDetailBook, data);
-
-      toastr.success('Entry saved', EXT_DISPLAY);
-      document.getElementById('scp-lb-detail-title').textContent = entry.comment || `Entry #${entry.uid}`;
-      renderEntryList(state.lbEntryDetailBook, state.lbSearchQuery);
-      updateMsgCount(getCurrentSession());
-  }
-
-  async function deleteEntryDetail() {
-      if (!state.lbEntryDetailEntry || !state.lbEntryDetailBook) return;
-      const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Entry', message: `Delete "${state.lbEntryDetailEntry.comment || 'this entry'}"?` });
-      if (!ok) return;
-      const data = await fetchWorldInfoBook(state.lbEntryDetailBook);
-      if (!data) return;
-      delete data.entries[state.lbEntryDetailEntry.uid];
-      await saveWorldInfoBook(state.lbEntryDetailBook, data);
-
-      toastr.success('Entry deleted', EXT_DISPLAY);
-      document.getElementById('scp-lb-entry-detail').style.display = 'none';
-      document.getElementById('scp-lb-entries').style.display = '';
-      renderEntryList(state.lbEntryDetailBook, state.lbSearchQuery);
-      updateMsgCount(getCurrentSession());
-  }
-
-  async function addNewEntry() {
-      if (!state.lbActiveBook) { toastr.warning('Select a lorebook first', EXT_DISPLAY); return; }
-      if (state.lbActiveBook === EMBEDDED_BOOK_KEY) { toastr.warning('Cannot add entries to embedded character books.', EXT_DISPLAY); return; }
-      const name = await showCustomDialog({ type: 'prompt', title: 'New Entry', message: 'Entry name:', placeholder: 'New Entry' });
-      if (name === null) return;
-      const data = await fetchWorldInfoBook(state.lbActiveBook);
-      if (!data) return;
-      const uids = Object.keys(data.entries).map(Number);
-      const newUid = uids.length ? Math.max(...uids) + 1 : 1;
-      const newEntry = {
-          uid: newUid, key: [], keysecondary: [], content: '',
-          comment: name.trim() || 'New Entry', disable: false, group: '',
-          selective: false, constant: false, position: 0, depth: 4, displayIndex: newUid
-      };
-
-      data.entries[newUid] = newEntry;
-      await saveWorldInfoBook(state.lbActiveBook, data);
-      toastr.success('Entry created', EXT_DISPLAY);
-      await renderEntryList(state.lbActiveBook, state.lbSearchQuery);
-      showEntryDetail(newEntry, state.lbActiveBook);
-      updateMsgCount(getCurrentSession());
-  }
-
-  function updateLBFooterInfo() {
-      const el = document.getElementById('scp-lb-footer-info');
-      if (!el) return;
-      
-      const activeNames = getActiveLorebookNames() || [];
-      const s = getSettings();
-      
-      const count = (s.lorebookSelectedBooks || []).filter(b => activeNames.includes(b)).length;
-      const excCount = (s.lorebookExcludedBooks || []).filter(b => activeNames.includes(b)).length;
-      
-      const kwOn = s.lorebookAutoKeyword;
-      const parts = [];
-      if (count) parts.push(`${count} book${count !== 1 ? 's' : ''} selected`);
-      if (excCount) parts.push(`${excCount} excluded`);
-      if (kwOn) parts.push('Auto-keywords ON');
-      el.textContent = parts.join(' · ');
-  }
-
-  function setupLorebookManagerListeners() {
-      document.getElementById('scp-lb-close')?.addEventListener('click', closeLorebookManager);
-      
-      document.getElementById('scp-lb-refresh')?.addEventListener('click', async () => {
-          Object.keys(wiCache).forEach(k => delete wiCache[k]);
-          await refreshLorebookList();
-          if (state.lbActiveBook) await renderEntryList(state.lbActiveBook, state.lbSearchQuery);
-      });
-
-      let _lbSearchTid = null;
-      document.getElementById('scp-lb-search')?.addEventListener('input', e => {
-          state.lbSearchQuery = e.target.value;
-          clearTimeout(_lbSearchTid);
-          _lbSearchTid = setTimeout(() => { if (state.lbActiveBook) renderEntryList(state.lbActiveBook, state.lbSearchQuery); }, 200);
-      });
-
-      document.getElementById('scp-lb-enable-all')?.addEventListener('click', () => {
-          if (!state.lbActiveBook || !wiCache[state.lbActiveBook]) return;
-          const s = getSettings();
-          Object.values(wiCache[state.lbActiveBook].entries).forEach(e => { s.lorebookEntryOverrides[getEntryOverrideKey(state.lbActiveBook, e)] = true; });
-          saveSettings(); renderEntryList(state.lbActiveBook, state.lbSearchQuery);
-          Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession()));
-      });
-      
-      document.getElementById('scp-lb-disable-all')?.addEventListener('click', () => {
-          if (!state.lbActiveBook || !wiCache[state.lbActiveBook]) return;
-          const s = getSettings();
-          Object.values(wiCache[state.lbActiveBook].entries).forEach(e => { s.lorebookEntryOverrides[getEntryOverrideKey(state.lbActiveBook, e)] = false; });
-          saveSettings(); renderEntryList(state.lbActiveBook, state.lbSearchQuery);
-          Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession()));
-      });
-      
-      document.getElementById('scp-lb-reset-overrides')?.addEventListener('click', async () => {
-          if (!state.lbActiveBook) return;
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Overrides', message: `Reset all copilot injection overrides for "${state.lbActiveBook}"?` });
-          if (!ok) return;
-          const s = getSettings();
-          if (wiCache[state.lbActiveBook]) Object.values(wiCache[state.lbActiveBook].entries).forEach(e => { delete s.lorebookEntryOverrides[getEntryOverrideKey(state.lbActiveBook, e)]; });
-          saveSettings(); renderEntryList(state.lbActiveBook, state.lbSearchQuery);
-          Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession()));
-      });
-
-      document.getElementById('scp-lb-add-entry')?.addEventListener('click', addNewEntry);
-      
-      document.getElementById('scp-lb-back')?.addEventListener('click', async () => {
-          document.getElementById('scp-lb-entry-detail').style.display = 'none';
-          document.getElementById('scp-lb-entries').style.display = '';
-          await buildLorebookContextBlock(getSettings());
-          if (state.lbActiveBook) await renderEntryList(state.lbActiveBook, state.lbSearchQuery);
-      });
-      
-      document.getElementById('scp-lb-detail-save')?.addEventListener('click', saveEntryDetail);
-      document.getElementById('scp-lb-detail-delete')?.addEventListener('click', deleteEntryDetail);
-      
-      document.getElementById('scp-lb-detail-copy')?.addEventListener('click', () => {
-          const c = document.getElementById('scp-lb-detail-content')?.value; if (c) copyText(c);
-      });
-      
-      ['scp-lb-inj-default', 'scp-lb-inj-force-on', 'scp-lb-inj-force-off'].forEach(id => {
-          document.getElementById(id)?.addEventListener('click', () => {
-              if (!state.lbEntryDetailEntry || !state.lbEntryDetailBook) return;
-              const val = document.getElementById(id)?.dataset.val;
-              const s = getSettings();
-              if (!s.lorebookEntryOverrides) s.lorebookEntryOverrides = {};
-              const key = getEntryOverrideKey(state.lbEntryDetailBook, state.lbEntryDetailEntry);
-              if (val === 'default') delete s.lorebookEntryOverrides[key];
-              else s.lorebookEntryOverrides[key] = val === 'true';
-              
-              saveSettings();
-              ['scp-lb-inj-default', 'scp-lb-inj-force-on', 'scp-lb-inj-force-off'].forEach(bid => document.getElementById(bid)?.classList.remove('active'));
-              document.getElementById(id)?.classList.add('active');
-              showEntryDetail(state.lbEntryDetailEntry, state.lbEntryDetailBook);
-              Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession()));
-          });
-      });
-
-      const ctx = SillyTavern.getContext();
-      const es = ctx.eventSource || window.eventSource;
-      const et = ctx.event_types || window.event_types || {};
-      es?.on?.(et.WORLDINFO_UPDATED || 'worldinfo_updated', (name) => {
-          const overlay = document.getElementById('scp-lb-overlay');
-          if (!overlay || overlay.style.display === 'none') return;
-          refreshLorebookList();
-          if (state.lbActiveBook && name === state.lbActiveBook) {
-              renderEntryList(state.lbActiveBook, state.lbSearchQuery);
-          }
-      });
-  }
-
-  var featureLorebookUi = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    _applyLBBookCheckState: _applyLBBookCheckState,
-    addNewEntry: addNewEntry,
-    appendLBHistoryEl: appendLBHistoryEl,
-    applyLBChanges: applyLBChanges,
-    closeLorebookManager: closeLorebookManager,
-    cycleEntryOverride: cycleEntryOverride,
-    deleteEntryDetail: deleteEntryDetail,
-    logLBHistoryChanges: logLBHistoryChanges,
-    openDiffModal: openDiffModal,
-    openLorebookManager: openLorebookManager,
-    reconstructLBChangesBlock: reconstructLBChangesBlock,
-    refreshLorebookList: refreshLorebookList,
-    renderEntryList: renderEntryList,
-    renderLBHistoryContent: renderLBHistoryContent,
-    renderProposalCard: renderProposalCard,
-    saveEntryDetail: saveEntryDetail,
-    setupLorebookManagerListeners: setupLorebookManagerListeners,
-    showEntryDetail: showEntryDetail,
-    toggleLorebookSelection: toggleLorebookSelection,
-    updateLBFooterInfo: updateLBFooterInfo,
-    viewLorebookEntries: viewLorebookEntries
-  });
-
   function _getAspectEvolutiaCharFields() {
       try {
           const ctx = SillyTavern.getContext();
@@ -6416,13 +5592,6 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
   function isCharacterExcluded(settings, charId) {
       return (settings.charMgrExcluded || []).includes(charId);
-  }
-
-  function setCharacterExcluded(settings, charId, excluded) {
-      if (!Array.isArray(settings.charMgrExcluded)) settings.charMgrExcluded = [];
-      const idx = settings.charMgrExcluded.indexOf(charId);
-      if (excluded && idx === -1) settings.charMgrExcluded.push(charId);
-      else if (!excluded && idx !== -1) settings.charMgrExcluded.splice(idx, 1);
   }
 
   function getCharFieldOverride(settings, charId, field) {
@@ -6511,7 +5680,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           }
       }
 
-      if (eff('authors_note')) {
+      if (eff('authors_note') && isMainChar) {
           const an = getAuthorsNote();
           if (an) parts.push(`<authors_note>\n${an}\n</authors_note>`);
       }
@@ -6520,17 +5689,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       return `<character name="${escHtml(char.name)}">\n${parts.join('\n\n')}\n</character>`;
   }
 
-  function buildCharacterContextBlock(settings) {
-      const entities = getActiveCharacterEntities();
-      if (!entities.length) return '';
-      const excluded = new Set(settings.charMgrExcluded || []);
-      const blocks = entities
-          .filter(ent => !excluded.has(ent.id))
-          .map(ent => buildSingleCharacterBlock(settings, ent))
-          .filter(Boolean);
-      if (!blocks.length) return '';
-      return `<characters>\n${blocks.join('\n\n')}\n</characters>`;
-  }
+  const buildSingleCharacterBlockForEntity = buildSingleCharacterBlock;
 
   function buildCharEditAIInstructions(settings) {
       if (!settings.charEditAIEnabled) return '';
@@ -6602,56 +5761,94 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       return dp[m][n];
   }
 
-  function resolveCharacterByName(aiName, entities = null) {
-      if (!aiName) return null;
+  function _getSessionScopeCharacterEntities() {
       const ctx = SillyTavern.getContext();
-      const list = entities || getActiveCharacterEntities();
-      if (!list.length) return null;
+      const active = getActiveCharacterEntities();
+      const seen = new Set(active.map(e => e.id));
+      const list = [...active];
+      try {
+          const sess = getCurrentSession?.() || null;
+          const wsItems = Array.isArray(sess?.workspace?.items) ? sess.workspace.items : [];
+          for (const it of wsItems) {
+              if (it.type !== 'character' || !it.id || seen.has(it.id)) continue;
+              const c = (ctx.characters || []).find(ch => ch && (ch.avatar === it.id || ch.name === it.id));
+              if (c && !seen.has(c.avatar)) {
+                  seen.add(c.avatar);
+                  list.push({ id: c.avatar, name: c.name, avatar: c.avatar, char: c, isPersona: false });
+              }
+          }
+      } catch (_) {}
+      return list;
+  }
 
-      let found = list.find(e => e.char.name === aiName);
+  function _matchCharInList(aiName, list) {
+      if (!aiName || !list?.length) return null;
+      const normAi = aiName.toLowerCase().trim();
+      const stem = s => String(s || '').replace(/\.png$/i, '').toLowerCase().trim();
+
+      let found = list.find(e => e.char.name === aiName || e.char.avatar === aiName);
       if (found) return found.char;
 
-      const normAi = aiName.toLowerCase().trim();
-      found = list.find(e => e.char.name.toLowerCase().trim() === normAi);
+      found = list.find(e => e.char.name?.toLowerCase().trim() === normAi || stem(e.char.avatar) === normAi);
       if (found) return found.char;
 
       found = list.find(e => {
-          const n = e.char.name.toLowerCase().trim();
-          return n.includes(normAi) || normAi.includes(n);
+          const n = (e.char.name || '').toLowerCase().trim();
+          return n && (n.includes(normAi) || normAi.includes(n));
       });
       if (found) return found.char;
 
-      if (list.length === 1) {
-          const userName = (ctx.name1 || '').toLowerCase().trim();
-          if (normAi !== userName) return list[0].char;
-      }
-
       let best = null, bestDist = Infinity;
       for (const e of list) {
-          const dist = _levenshtein(normAi, e.char.name.toLowerCase().trim());
+          const dist = _levenshtein(normAi, (e.char.name || '').toLowerCase().trim());
           if (dist < bestDist) { bestDist = dist; best = e.char; }
       }
       if (best && bestDist <= 2) return best;
+      return null;
+  }
+
+  function resolveCharacterByName(aiName, entities = null, { allowGlobal = true } = {}) {
+      if (!aiName) return null;
+      const ctx = SillyTavern.getContext();
+      const scopedList = entities || _getSessionScopeCharacterEntities();
+
+      const scopedMatch = _matchCharInList(aiName, scopedList);
+      if (scopedMatch) return scopedMatch;
+
+      if (!entities && allowGlobal && Array.isArray(ctx.characters) && ctx.characters.length) {
+          const globalEntities = ctx.characters
+              .filter(c => c && c.avatar)
+              .map(c => ({ id: c.avatar, name: c.name, avatar: c.avatar, char: c, isPersona: false }));
+          const globalMatch = _matchCharInList(aiName, globalEntities);
+          if (globalMatch) return globalMatch;
+      }
+
+      const normAi = aiName.toLowerCase().trim();
+      if (scopedList.length === 1 && (!Array.isArray(ctx.characters) || ctx.characters.length <= 1)) {
+          const userName = (ctx.name1 || '').toLowerCase().trim();
+          if (normAi !== userName) return scopedList[0].char;
+      }
 
       return null;
   }
 
   function groupChangesByCharacter(changes) {
       const ctx = SillyTavern.getContext();
-      const entities = getActiveCharacterEntities();
+      const scopedEntities = _getSessionScopeCharacterEntities();
+      const allCharsCount = Array.isArray(ctx.characters) ? ctx.characters.length : scopedEntities.length;
       const groups = new Map();
 
       for (const change of changes) {
-          let resolvedChar = change.char ? resolveCharacterByName(change.char, entities) : null;
-          if (!resolvedChar && change.char && entities.length > 1 && change.field !== 'user_persona') {
-              // Guessing in a group chat could write one member's text into another member's card.
+          let resolvedChar = change.char ? resolveCharacterByName(change.char, null, { allowGlobal: true }) : null;
+          if (!resolvedChar && change.char && (scopedEntities.length > 1 || allCharsCount > 1) && change.field !== 'user_persona') {
+              // Never guess when multiple characters exist—writing into the wrong card corrupts canon.
               _dbgAdd('CHAR_ROUTE_UNRESOLVED', { char: change.char, field: change.field });
-              if (typeof toastr !== 'undefined') toastr.warning(`[CharEdit] No group member named "${escHtml(change.char)}"; skipped its "${escHtml(change.field)}" change.`, EXT_DISPLAY, { timeOut: 8000 });
+              if (typeof toastr !== 'undefined') toastr.warning(`[CharEdit] No character named "${escHtml(change.char)}"; skipped its "${escHtml(change.field)}" change.`, EXT_DISPLAY, { timeOut: 8000 });
               continue;
           }
           if (!resolvedChar) {
-              if (entities.length === 1) resolvedChar = entities[0].char;
-              else resolvedChar = ctx.characters?.[ctx.characterId] || entities[0]?.char || null;
+              if (scopedEntities.length === 1) resolvedChar = scopedEntities[0].char;
+              else resolvedChar = ctx.characters?.[ctx.characterId] || scopedEntities[0]?.char || null;
           }
           if (!resolvedChar) continue;
           const key = resolvedChar.avatar;
@@ -7635,6 +6832,12 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       }
   }
 
+  registerUndoStepHandler('card', async (step) => {
+      const char = resolveCharacterEntity(step?.avatar);
+      if (!char || !step?.backupId) return false;
+      return await undoCardEdit(char, step.backupId);
+  });
+
   async function saveCharacterField(char, fieldId, newValue) {
       const ctx = SillyTavern.getContext();
 
@@ -7818,627 +7021,6 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
       return newAvatar || true;
   }
-
-  function buildAltGreetingsPicker(container, isOverride = false) {
-      if (!container) return;
-      container.innerHTML = '';
-      
-      const s = getSettings();
-      if (!s.charEditFields) s.charEditFields = {};
-      if (Array.isArray(s.altGreetingIndices)) s.altGreetingIndices = {};
-      if (!s.altGreetingIndices) s.altGreetingIndices = {};
-      
-      const ctx = SillyTavern.getContext();
-      const char = ctx.characters?.[ctx.characterId];
-      const charId = char?.avatar || 'unknown';
-      const greetings = char?.data?.alternate_greetings || [];
-
-      let isEnabled = false;
-      if (isOverride) {
-          const sess = getCurrentSession();
-          if (sess && sess.overrides && sess.overrides.charField_alternate_greetings !== undefined) {
-              isEnabled = sess.overrides.charField_alternate_greetings;
-          } else {
-              isEnabled = !!s.charEditFields.alternate_greetings;
-          }
-      } else {
-          isEnabled = !!s.charEditFields.alternate_greetings;
-      }
-
-      if (!isEnabled) { container.style.display = 'none'; return; }
-
-      if (!greetings.length) {
-          container.innerHTML = '<div style="font-size:11px;color:var(--scp-text-muted);font-style:italic;padding:4px">No alternate greetings found for current character.</div>';
-          container.style.display = '';
-          return;
-      }
-
-      let targetArray = [];
-      if (isOverride) {
-          const sess = getCurrentSession();
-          if (sess?.overrides?.altGreetingIndices && sess.overrides.altGreetingIndices[charId]) {
-              targetArray = sess.overrides.altGreetingIndices[charId];
-          } else {
-              targetArray = s.altGreetingIndices[charId] || [];
-          }
-      } else {
-          targetArray = s.altGreetingIndices[charId] || [];
-      }
-
-      const label = document.createElement('div');
-      label.style.cssText = 'font-size:10px;text-transform:uppercase;letter-spacing:.05em;color:var(--scp-text-muted,#72728a);margin-bottom:5px';
-      label.textContent = 'Which greetings to include:';
-      container.appendChild(label);
-
-      const wrap = document.createElement('div');
-      wrap.style.cssText = 'display:flex;flex-direction:column;gap:3px;max-height:120px;overflow-y:auto;padding:4px;background:rgba(0,0,0,.15);border-radius:6px;border:1px solid rgba(255,255,255,.06)';
-
-      const allBtn = document.createElement('button');
-      allBtn.type = 'button';
-      allBtn.style.cssText = 'font-size:10px;cursor:pointer;background:none;border:1px solid rgba(255,255,255,.1);border-radius:4px;color:var(--scp-text-muted,#888);padding:2px 8px;align-self:flex-start;margin-bottom:3px;font-family:inherit';
-      allBtn.textContent = targetArray.length === greetings.length ? 'Deselect All' : 'Select All';
-      
-      allBtn.addEventListener('click', () => {
-          const isAll = targetArray.length === greetings.length;
-          const newArray = isAll ? [] : greetings.map((_, i) => i);
-          if (isOverride) {
-              const sess = getCurrentSession();
-              if (!sess.overrides) sess.overrides = {};
-              if (!sess.overrides.altGreetingIndices) sess.overrides.altGreetingIndices = {};
-              sess.overrides.altGreetingIndices[charId] = newArray;
-          } else {
-              getSettings().altGreetingIndices[charId] = newArray;
-          }
-          saveSettings(); buildAltGreetingsPicker(container, isOverride);
-      });
-      wrap.appendChild(allBtn);
-
-      greetings.forEach((greeting, idx) => {
-          const isSelected = targetArray.includes(idx);
-          const row = document.createElement('label');
-          row.style.cssText = 'display:flex;align-items:flex-start;gap:6px;cursor:pointer;padding:3px 4px;border-radius:4px;transition:background .12s';
-          
-          const cb = document.createElement('input');
-          cb.type = 'checkbox'; cb.checked = isSelected; cb.style.cssText = 'flex-shrink:0;margin-top:2px;accent-color:var(--scp-accent,#7c6dfa)';
-          cb.addEventListener('change', () => {
-              let currentArr = [...targetArray];
-              if (cb.checked) { if (!currentArr.includes(idx)) currentArr.push(idx); }
-              else currentArr = currentArr.filter(i => i !== idx);
-              currentArr.sort((a, b) => a - b);
-              
-              if (isOverride) {
-                  const sess = getCurrentSession();
-                  if (!sess.overrides) sess.overrides = {};
-                  if (!sess.overrides.altGreetingIndices) sess.overrides.altGreetingIndices = {};
-                  sess.overrides.altGreetingIndices[charId] = currentArr;
-              } else {
-                  getSettings().altGreetingIndices[charId] = currentArr;
-              }
-              
-              saveSettings();
-              allBtn.textContent = currentArr.length === greetings.length ? 'Deselect All' : 'Select All';
-              targetArray = currentArr;
-          });
-
-          const text = document.createElement('span');
-          text.style.cssText = 'font-size:11px;color:var(--scp-text,#e2e2e6);line-height:1.4;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical';
-          text.textContent = `#${idx + 1}: ${(greeting || '').slice(0, 80)}${greeting?.length > 80 ? '…' : ''}`;
-
-          row.appendChild(cb); row.appendChild(text); wrap.appendChild(row);
-      });
-      container.appendChild(wrap); container.style.display = '';
-  }
-
-  function refreshAltGreetingsPickers() {
-      buildAltGreetingsPicker(document.getElementById('scp-ce-alt-greetings-picker'), false);
-      buildAltGreetingsPicker(document.getElementById('scp-sp-ce-alt-greetings-picker'), false);
-      buildAltGreetingsPicker(document.getElementById('scp-sp-ov-ce-alt-greetings-picker'), true);
-  }
-
-  async function applyCharChangesDetailed(changes, char, afterMsgId = null) {
-      if (!char) {
-          toastr.error('[CharEdit] No active character.', EXT_DISPLAY);
-          return { applied: [], failed: changes.map(op => ({ op, error: 'No active character' })), backupId: null };
-      }
-      const res = await applyCardOpsEngine(char, changes);
-      if (res.applied.length > 0) {
-          logCharEditHistory(res.applied, 'Applied', afterMsgId, char.name);
-          toastr.success(`[CharEdit] ${res.applied.length} change(s) applied to ${char.name}.`, EXT_DISPLAY);
-      }
-      if (res.failed.length > 0) {
-          for (const f of res.failed.slice(0, 3)) {
-              toastr.warning(`[CharEdit] ${f.error}`, EXT_DISPLAY, { timeOut: 8000 });
-          }
-          toastr.warning(`[CharEdit] ${res.failed.length} change(s) failed and were kept as pending.`, EXT_DISPLAY, { timeOut: 8000 });
-      }
-      return res;
-  }
-
-  // Returns the changes that failed, so callers can keep them pending.
-  async function applyCharChanges(changes, char, afterMsgId = null) {
-      const res = await applyCharChangesDetailed(changes, char, afterMsgId);
-      return res.failed.map(f => f.op);
-  }
-
-  const CHAR_FIELD_LABELS = {
-      name: 'Name',
-      tags: 'Tags',
-      description: 'Description',
-      personality: 'Personality',
-      scenario: 'Scenario',
-      first_mes: 'First Message',
-      mes_example: 'Example Dialogue',
-      authors_note: "Author's Note",
-      user_persona: 'User Persona',
-      alternate_greetings: 'Alternate Greetings',
-      system_prompt: 'Main Prompt Override',
-      post_history_instructions: 'Post-History Instructions',
-      creator_notes: 'Creator Notes',
-      creator: 'Creator',
-      character_version: 'Version',
-      depth_prompt: 'Depth Prompt',
-  };
-
-  function _getCharFieldLabel(f) {
-      if (CHAR_FIELD_LABELS[f]) return CHAR_FIELD_LABELS[f];
-      if (f && f.startsWith('evolutia_char:')) return `Aspect (Char): ${f.split('evolutia_char:')[1]}`;
-      if (f && f.startsWith('evolutia_user:')) return `Aspect (User): ${f.split('evolutia_user:')[1]}`;
-      return f || '?';
-  }
-
-  function logCharEditHistory(changes, statusStr, afterMsgId = null, charName = null) {
-      if (!changes?.length) return;
-      try {
-          const session = getCurrentSession();
-          const icon = statusStr === 'Applied' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
-          const actionText = statusStr === 'Applied' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED (ignored)');
-
-          const newLines = changes.map(c => {
-              const patches = c.patches ? ` (${c.patches.length} patch${c.patches.length !== 1 ? 'es' : ''})` : '';
-              return `${icon} **${actionText}**: \`${escHtml(_getCharFieldLabel(c.field))}\` — ${escHtml(c.action || '?')}${c.index ? ` #${c.index}` : ''}${patches}`;
-          });
-
-          if (afterMsgId && addHistoryToSwipe(afterMsgId, newLines, charName)) return;
-
-          const histText = `**System Notification** — Character card edits${charName ? ` for **${escHtml(charName)}**` : ''}:\n${newLines.join('\n')}`;
-          const msg = addMessage(session, 'system', histText, { isCharEditHistory: true, isLBHistory: true, appliedLines: [...newLines], _charName: charName || null });
-          appendLBHistoryEl(msg);
-      } catch (_) {}
-  }
-
-  function logCharCreationHistory(creationData, statusStr, afterMsgId = null) {
-      try {
-          const session = getCurrentSession();
-          const icon = statusStr === 'Applied' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
-          const actionText = statusStr === 'Applied' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED (ignored)');
-          const newLines = [`${icon} **${actionText}**: Character Creation Proposal for "${escHtml(creationData.name || creationData.name_suggestion || 'New Character')}"`];
-
-          if (afterMsgId && addHistoryToSwipe(afterMsgId, newLines)) return;
-
-          const histText = `**System Notification** — Character card edits:\n${newLines.join('\n')}`;
-          const msg = addMessage(session, 'system', histText, { isCharEditHistory: true, isLBHistory: true, appliedLines: [...newLines] });
-          appendLBHistoryEl(msg);
-      } catch (_) {}
-  }
-
-  function _changeToStructuredOp(c) {
-      const base = c.char ? { char: c.char } : {};
-      if (c.field === 'alternate_greetings') {
-          if (c.action === 'append' || c.action === 'add_greeting') return { ...base, op: 'add_greeting', text: c.value ?? '' };
-          if (c.action === 'overwrite' || c.action === 'replace_greeting') return { ...base, op: 'replace_greeting', index: c.index || 1, text: c.value ?? '' };
-          if (c.action === 'replace' || c.action === 'patch_greeting') return { ...base, op: 'patch_greeting', index: c.index || 1, patches: (c.patches || []).map(p => ({ anchor: p.search || p.anchor, replace: p.replace ?? '' })) };
-          if (c.action === 'remove_greeting') return { ...base, op: 'remove_greeting', index: c.index };
-          if (c.action === 'reorder_greetings') return { ...base, op: 'reorder_greetings', order: c.order };
-      }
-      if (c.field === 'tags' && ['add_tags', 'remove_tags', 'set_tags'].includes(c.action)) {
-          return { ...base, op: c.action, tags: c.tags || [] };
-      }
-      if (c.action === 'rename_character') return { ...base, op: 'rename_character', name: c.value ?? '' };
-      if (c.action === 'replace') return { ...base, op: 'patch_field', field: c.field, ...(c.index ? { index: c.index } : {}), patches: (c.patches || []).map(p => ({ anchor: p.search || p.anchor, replace: p.replace ?? '' })) };
-      if (c.action === 'prepend') return { ...base, op: 'prepend_field', field: c.field, ...(c.index ? { index: c.index } : {}), value: c.value ?? '' };
-      if (c.action === 'append_text') return { ...base, op: 'append_field', field: c.field, ...(c.index ? { index: c.index } : {}), value: c.value ?? '' };
-      return { ...base, op: 'set_field', field: c.field, ...(c.index ? { index: c.index } : {}), value: c.value ?? '' };
-  }
-
-  function reconstructCharChangesBlock(pendingChanges) {
-      if (!pendingChanges.length) return '';
-      const ops = pendingChanges.map(_changeToStructuredOp);
-      return '```character-changes\n' + JSON.stringify({ ops }, null, 2) + '\n```';
-  }
-
-  function renderCharCreationCard(creationData, msgEl) {
-      document.querySelector(`.scp-char-creation-card[data-for="${msgEl.dataset.id}"]`)?.remove();
-
-      const editableData = {
-          name: creationData.name || creationData.name_suggestion || '',
-          description: creationData.description || '',
-          personality: creationData.personality || '',
-          scenario: creationData.scenario || '',
-          first_mes: creationData.first_mes || '',
-          mes_example: creationData.mes_example || '',
-          tags: Array.isArray(creationData.tags) ? creationData.tags.join(', ') : (creationData.tags || ''),
-          alternate_greetings: Array.isArray(creationData.alternate_greetings) ? [...creationData.alternate_greetings] : [],
-          system_prompt: creationData.system_prompt || '',
-          post_history_instructions: creationData.post_history_instructions || '',
-          creator_notes: creationData.creator_notes || '',
-          creator: creationData.creator || '',
-          character_version: creationData.character_version || '',
-      };
-
-      const FIELDS = [
-          { key: 'name',        label: 'Name',            multiline: false },
-          { key: 'tags',        label: 'Tags',             multiline: false, hint: 'comma-separated' },
-          { key: 'description', label: 'Description',      multiline: true, rows: 4 },
-          { key: 'personality', label: 'Personality',      multiline: true, rows: 3 },
-          { key: 'scenario',    label: 'Scenario',         multiline: true, rows: 3 },
-          { key: 'first_mes',   label: 'First Message',    multiline: true, rows: 3 },
-          { key: 'mes_example', label: 'Example Dialogue', multiline: true, rows: 3 },
-          { key: 'system_prompt', label: 'System Prompt Override', multiline: true, rows: 2 },
-          { key: 'post_history_instructions', label: 'Post-History Instructions', multiline: true, rows: 2 },
-          { key: 'creator_notes', label: 'Creator Notes',  multiline: true, rows: 2, hint: 'not sent to the roleplay AI' },
-          { key: 'creator',     label: 'Creator',          multiline: false },
-          { key: 'character_version', label: 'Version',    multiline: false },
-      ];
-
-      const card = document.createElement('div');
-      card.className = 'scp-lb-proposal-card scp-char-creation-card';
-      card.dataset.for = msgEl.dataset.id;
-
-      const stripAndRemove = () => {
-          const session = getCurrentSession();
-          const msg = session.messages.find(m => m.id === card.dataset.for);
-          if (msg) {
-              msg.content = stripCharCreationBlock(msg.content);
-              if (msg.swipes) msg.swipes[msg.swipeIndex || 0].content = msg.content;
-              saveSessionsToMetadata();
-          }
-          card.remove();
-      };
-
-      const header = document.createElement('div');
-      header.className = 'scp-lb-proposal-header';
-      const headerLeft = document.createElement('div');
-      headerLeft.style.cssText = 'display:flex;align-items:center;gap:8px;flex:1;min-width:0';
-      headerLeft.innerHTML = `<span class="scp-lb-proposal-icon" style="color:var(--scp-success);display:flex"><i class="fa-solid fa-user-plus"></i></span><span class="scp-lb-proposal-title">New Character Proposal</span>`;
-      const dismissBtn = document.createElement('button');
-      dismissBtn.className = 'scp-lb-proposal-dismiss'; dismissBtn.innerHTML = I.x; dismissBtn.title = 'Dismiss';
-      dismissBtn.addEventListener('click', () => {
-          logCharCreationHistory(editableData, 'Dismissed', card.dataset.for);
-          stripAndRemove();
-      });
-      header.appendChild(headerLeft); header.appendChild(dismissBtn);
-      card.appendChild(header);
-
-      const hint = document.createElement('div');
-      hint.style.cssText = 'font-size:11px;color:var(--scp-text-muted);padding:6px 2px 4px;font-style:italic';
-      hint.textContent = 'Review and edit the proposed V2 character card. Name is required.';
-      card.appendChild(hint);
-
-      const fieldsWrap = document.createElement('div');
-      fieldsWrap.style.cssText = 'display:flex;flex-direction:column;gap:8px;margin-top:4px';
-      const inputs = {};
-      for (const f of FIELDS) {
-          // Hide optional empty advanced fields unless populated or core
-          const isOptionalAdv = ['system_prompt', 'post_history_instructions', 'creator', 'character_version'].includes(f.key);
-          if (isOptionalAdv && !editableData[f.key]) continue;
-
-          const row = document.createElement('div');
-          row.className = 'scp-lb-pe-row';
-          const lbl = document.createElement('label');
-          lbl.className = 'scp-lb-pe-label';
-          lbl.textContent = f.label + (f.key === 'name' ? ' *' : '');
-          let inp;
-          if (f.multiline) {
-              inp = document.createElement('textarea');
-              inp.rows = f.rows || 3;
-              inp.className = 'scp-lb-pe-textarea';
-              inp.style.minHeight = `${(f.rows || 3) * 20}px`;
-          } else {
-              inp = document.createElement('input');
-              inp.type = 'text';
-              inp.className = 'scp-lb-pe-input';
-          }
-          inp.value = editableData[f.key];
-          inp.addEventListener('input', () => { editableData[f.key] = inp.value; });
-          inputs[f.key] = inp;
-          row.appendChild(lbl); row.appendChild(inp);
-          fieldsWrap.appendChild(row);
-      }
-
-      if (editableData.alternate_greetings.length) {
-          const agRow = document.createElement('div');
-          agRow.className = 'scp-lb-pe-row';
-          const lbl = document.createElement('label');
-          lbl.className = 'scp-lb-pe-label';
-          lbl.textContent = `Alternate Greetings (${editableData.alternate_greetings.length})`;
-          const agList = document.createElement('div');
-          agList.style.cssText = 'display:flex;flex-direction:column;gap:6px;width:100%';
-          editableData.alternate_greetings.forEach((g, idx) => {
-              const ta = document.createElement('textarea');
-              ta.rows = 2;
-              ta.className = 'scp-lb-pe-textarea';
-              ta.value = g;
-              ta.placeholder = `Alternate greeting #${idx + 1}`;
-              ta.addEventListener('input', () => { editableData.alternate_greetings[idx] = ta.value; });
-              agList.appendChild(ta);
-          });
-          agRow.append(lbl, agList);
-          fieldsWrap.appendChild(agRow);
-      }
-
-      card.appendChild(fieldsWrap);
-
-      const footer = document.createElement('div');
-      footer.className = 'scp-lb-proposal-footer';
-      footer.style.marginTop = '10px';
-
-      const createBtn = document.createElement('button');
-      createBtn.className = 'scp-lb-proposal-apply';
-      createBtn.innerHTML = '<i class="fa-solid fa-user-plus"></i> Create Character';
-
-      const cancelBtn = document.createElement('button');
-      cancelBtn.className = 'scp-lb-proposal-reject';
-      cancelBtn.textContent = 'Cancel';
-
-      createBtn.addEventListener('click', async () => {
-          if (!editableData.name?.trim()) {
-              toastr.warning('Character name is required.', EXT_DISPLAY);
-              inputs.name?.focus();
-              return;
-          }
-          createBtn.disabled = true;
-          createBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Creating…';
-          try {
-              await createCharacterAPI(editableData);
-              // Strip block ONLY after character creation succeeds so failures never lose the draft.
-              logCharCreationHistory(editableData, 'Applied', card.dataset.for);
-              toastr.success(`Character "${escHtml(editableData.name)}" created!`, EXT_DISPLAY);
-              stripAndRemove();
-          } catch (e) {
-              console.error('[ST-Copilot-Debug] Character creation UI error:', e);
-              toastr.error(`Failed: ${e.message}`, EXT_DISPLAY, { timeOut: 10000 });
-              createBtn.disabled = false;
-              createBtn.innerHTML = '<i class="fa-solid fa-user-plus"></i> Create Character';
-          }
-      });
-      cancelBtn.addEventListener('click', () => {
-          logCharCreationHistory(editableData, 'Rejected', card.dataset.for);
-          stripAndRemove();
-      });
-
-      footer.appendChild(createBtn); footer.appendChild(cancelBtn);
-      card.appendChild(footer);
-      card.style.margin = '8px 0 0 0';
-      const bodyEl = msgEl.querySelector('.scp-msg-body');
-      if (bodyEl) bodyEl.insertBefore(card, bodyEl.querySelector('.scp-swipe-bar'));
-      else msgEl.after(card);
-      bringWindowToFront();
-  }
-
-  function _syncAllCharCardsToMessage(msgId) {
-      const session = getCurrentSession();
-      const msg = session.messages.find(m => m.id === msgId);
-      if (!msg) return;
-      const cards = [...document.querySelectorAll(`.scp-char-proposal-card[data-for="${msgId}"]`)];
-      const pendingAll = [];
-      for (const c of cards) {
-          if (typeof c._getPendingChanges === 'function') {
-              pendingAll.push(...c._getPendingChanges());
-          }
-      }
-      const stripped = stripCharChangesBlock(msg.content);
-      msg.content = pendingAll.length ? stripped + '\n\n' + reconstructCharChangesBlock(pendingAll) : stripped;
-      if (msg.swipes) msg.swipes[msg.swipeIndex || 0].content = msg.content;
-      saveSessionsToMetadata();
-  }
-
-  function _computeCharChangePreview(c, char) {
-      if (c.action === 'remove_greeting') return `Remove alternate greeting #${c.index}`;
-      if (c.action === 'reorder_greetings') return `Reorder greetings to [${(c.order || []).join(', ')}]`;
-      if (c.action === 'add_tags') return `+ ${(c.tags || []).join(', ')}`;
-      if (c.action === 'remove_tags') return `− ${(c.tags || []).join(', ')}`;
-      if (c.action === 'set_tags') return (c.tags || []).join(', ');
-      if (c.action === 'replace' || c.action === 'patch_greeting') {
-          return (c.patches || []).map((p, i) => `Patch ${i + 1}: "${(p.search || '').slice(0, 60)}" → "${(p.replace || '').slice(0, 60)}"`).join('\n');
-      }
-      const val = String(c.value ?? '');
-      return val.length > 160 ? val.slice(0, 160) + '…' : val;
-  }
-
-  function _computeCharDiff(c, char) {
-      if (c.field === 'alternate_greetings') {
-          const arr = Array.isArray(char.data?.alternate_greetings) ? char.data.alternate_greetings : [];
-          if (c.action === 'append' || c.action === 'add_greeting') return { original: '', next: String(c.value ?? '') };
-          const idx = (c.index || 1) - 1;
-          const orig = arr[idx] || '';
-          if (c.action === 'remove_greeting') return { original: orig, next: '' };
-          if (c.action === 'overwrite' || c.action === 'replace_greeting') return { original: orig, next: String(c.value ?? '') };
-          if (c.action === 'prepend') return { original: orig, next: String(c.value ?? '') + (orig ? '\n\n' + orig : '') };
-          if (c.action === 'append_text') return { original: orig, next: (orig ? orig + '\n\n' : '') + String(c.value ?? '') };
-          let cur = orig;
-          for (const p of (c.patches || [])) cur = applySearchReplaceToField(cur, p.search || p.anchor || '', p.replace ?? '').result;
-          return { original: orig, next: cur };
-      }
-      const orig = String(getCharFieldValue(char, c.field) || '');
-      if (c.action === 'overwrite' || c.action === 'rename_character') return { original: orig, next: String(c.value ?? '') };
-      if (c.action === 'prepend') return { original: orig, next: String(c.value ?? '') + (orig ? '\n\n' + orig : '') };
-      if (c.action === 'append_text') return { original: orig, next: (orig ? orig + '\n\n' : '') + String(c.value ?? '') };
-      if (c.action === 'set_tags') return { original: orig, next: (c.tags || []).join(', ') };
-      if (c.action === 'add_tags') return { original: orig, next: [...new Set([...orig.split(',').map(s => s.trim()).filter(Boolean), ...(c.tags || [])])].join(', ') };
-      if (c.action === 'remove_tags') {
-          const rm = new Set((c.tags || []).map(t => t.toLowerCase()));
-          return { original: orig, next: orig.split(',').map(s => s.trim()).filter(s => s && !rm.has(s.toLowerCase())).join(', ') };
-      }
-      let cur = orig;
-      for (const p of (c.patches || [])) cur = applySearchReplaceToField(cur, p.search || p.anchor || '', p.replace ?? '').result;
-      return { original: orig, next: cur };
-  }
-
-  function _buildCharProposalCardForCharacter(changes, msgEl, char) {
-      const msgId = msgEl.dataset.id;
-      const actionBadges = {
-          overwrite: 'Set',
-          replace: 'Patch',
-          prepend: 'Prepend',
-          append_text: 'Append',
-          append: '+ Greeting',
-          add_greeting: '+ Greeting',
-          replace_greeting: 'Set Greeting',
-          patch_greeting: 'Patch Greeting',
-          remove_greeting: '− Greeting',
-          reorder_greetings: 'Reorder',
-          add_tags: '+ Tags',
-          remove_tags: '− Tags',
-          set_tags: 'Set Tags',
-          rename_character: 'Rename',
-      };
-
-      const items = changes.map((raw, idx) => {
-          const c = JSON.parse(JSON.stringify(raw));
-          c.char = char.name;
-          const label = _getCharFieldLabel(c.field) + (c.index ? ` #${c.index}` : '');
-          return {
-              id: `char_${char.avatar}_${idx}`,
-              action: c.action || 'edit',
-              actionLabel: actionBadges[c.action] || (c.action || 'edit'),
-              title: label,
-              subtitle: c.patches?.length ? `${c.patches.length} patch(es)` : '',
-              preview: _computeCharChangePreview(c),
-              selected: true,
-              hasDiff: c.action !== 'reorder_greetings',
-              data: c,
-          };
-      });
-
-      const pendingIds = new Set(items.map(it => it.id));
-
-      const card = createGroupedProposalCard({
-          cardClass: 'scp-char-proposal-card',
-          msgId,
-          iconHtml: '<i class="fa-solid fa-user-pen"></i>',
-          title: `Proposed Card Edits: ${char.name}`,
-          items,
-          onDiff: (item) => {
-              const { original, next } = _computeCharDiff(item.data, char);
-              openTextDiffModal(`Diff: ${item.title} (${char.name})`, original, next);
-          },
-          renderEditPanel: (item, container) => {
-              const c = item.data;
-              const mkRow = (lblText, el) => {
-                  const row = document.createElement('div');
-                  row.className = 'scp-lb-pe-row';
-                  const lbl = document.createElement('label');
-                  lbl.className = 'scp-lb-pe-label';
-                  lbl.textContent = lblText;
-                  row.append(lbl, el);
-                  return row;
-              };
-              if (c.action === 'remove_greeting' || c.action === 'reorder_greetings') {
-                  container.textContent = _computeCharChangePreview(c);
-                  return;
-              }
-              if (['add_tags', 'remove_tags', 'set_tags'].includes(c.action)) {
-                  const inp = document.createElement('input');
-                  inp.type = 'text';
-                  inp.className = 'scp-lb-pe-input';
-                  inp.value = (c.tags || []).join(', ');
-                  inp.addEventListener('input', () => {
-                      c.tags = inp.value.split(',').map(s => s.trim()).filter(Boolean);
-                  });
-                  container.appendChild(mkRow('Tags', inp));
-                  return;
-              }
-              if (c.action === 'replace' || c.action === 'patch_greeting') {
-                  (c.patches || []).forEach((p, pi) => {
-                      const sTa = document.createElement('textarea');
-                      sTa.className = 'scp-lb-pe-textarea'; sTa.rows = 2; sTa.value = p.search || '';
-                      sTa.addEventListener('input', () => { p.search = sTa.value; });
-                      const rTa = document.createElement('textarea');
-                      rTa.className = 'scp-lb-pe-textarea'; rTa.rows = 3; rTa.value = p.replace || '';
-                      rTa.addEventListener('input', () => { p.replace = rTa.value; });
-                      container.appendChild(mkRow(`Anchor ${pi + 1}`, sTa));
-                      container.appendChild(mkRow(`Replace ${pi + 1}`, rTa));
-                  });
-                  return;
-              }
-              const ta = document.createElement('textarea');
-              ta.className = 'scp-lb-pe-textarea';
-              ta.rows = 5;
-              ta.value = String(c.value ?? '');
-              ta.addEventListener('input', () => { c.value = ta.value; });
-              container.appendChild(mkRow('Value', ta));
-          },
-          onApply: async (selectedItems) => {
-              const ops = selectedItems.map(it => it.data);
-              const res = await applyCharChangesDetailed(ops, char, msgId);
-              const appliedSet = new Set(res.applied);
-              const appliedOut = [];
-              const failedOut = [];
-              for (const it of selectedItems) {
-                  if (appliedSet.has(it.data)) {
-                      appliedOut.push({ item: it, summary: it.title });
-                      pendingIds.delete(it.id);
-                  } else {
-                      const fRec = res.failed.find(f => f.op === it.data);
-                      failedOut.push({ item: it, error: fRec?.error || 'Failed to apply' });
-                  }
-              }
-              _syncAllCharCardsToMessage(msgId);
-              return {
-                  applied: appliedOut,
-                  failed: failedOut,
-                  backupId: res.backupId,
-              };
-          },
-          onUndo: async (backupId) => {
-              const ok = await undoCardEdit(char, backupId);
-              if (ok) toastr.info(`[CharEdit] Restored "${escHtml(char.name)}" from pre-edit backup.`, EXT_DISPLAY);
-              return ok;
-          },
-          onDismiss: () => {
-              const dismissed = items.filter(it => pendingIds.has(it.id)).map(it => it.data);
-              if (dismissed.length) logCharEditHistory(dismissed, 'Dismissed', msgId, char.name);
-              pendingIds.clear();
-              _syncAllCharCardsToMessage(msgId);
-          },
-      });
-
-      card._getPendingChanges = () => items.filter(it => pendingIds.has(it.id)).map(it => ({ ...it.data, char: char.name }));
-      card.style.margin = '8px 0 0 0';
-      return card;
-  }
-
-  function renderCharProposalCard(changes, msgEl) {
-      if (!changes?.length) return;
-      const msgId = msgEl.dataset.id;
-      document.querySelectorAll(`.scp-char-proposal-card[data-for="${msgId}"]`).forEach(c => c.remove());
-
-      const groups = groupChangesByCharacter(changes);
-      if (!groups.length) return;
-
-      const body = msgEl.querySelector('.scp-msg-body');
-      const swipeBar = body?.querySelector('.scp-swipe-bar');
-
-      groups.forEach(({ char, changes: charChanges }) => {
-          const card = _buildCharProposalCardForCharacter(charChanges, msgEl, char);
-          if (body) body.insertBefore(card, swipeBar);
-          else msgEl.after(card);
-      });
-      bringWindowToFront();
-  }
-
-  var featureCharacterUi = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    applyCharChanges: applyCharChanges,
-    applyCharChangesDetailed: applyCharChangesDetailed,
-    buildAltGreetingsPicker: buildAltGreetingsPicker,
-    logCharCreationHistory: logCharCreationHistory,
-    logCharEditHistory: logCharEditHistory,
-    reconstructCharChangesBlock: reconstructCharChangesBlock,
-    refreshAltGreetingsPickers: refreshAltGreetingsPickers,
-    renderCharCreationCard: renderCharCreationCard,
-    renderCharProposalCard: renderCharProposalCard
-  });
 
   // Persona management engine for SillyTavern & SillyBunny.
   // Reads/writes power_user.personas, power_user.persona_descriptions, active mirrors,
@@ -8937,6 +7519,11 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       return true;
   }
 
+  registerUndoStepHandler('persona', async (step) => {
+      if (!step?.avatarId || !step?.backupId) return false;
+      return await undoPersonaEdit(step.avatarId, step.backupId);
+  });
+
   // ─── Proposal Block Parsing & AI Instructions ────────────────────────────────
 
   const PERSONA_FORMAT_BLOCK = `\`\`\`persona-changes
@@ -9050,726 +7637,1201 @@ ${PERSONA_FORMAT_BLOCK}
       return _ensureWrapped(body, 'persona_management');
   }
 
-  // Persona Proposal Card UI built on the shared createGroupedProposalCard component.
+  // Multi-Entity Session Workspace & Two-Tier Context Engine (v3.0).
+  // Manages the Working Set of Characters, Lorebooks, Lorebook Entries, and Personas
+  // attached to a Copilot session, supporting:
+  //   - Tier 1 ('full'): Full fields/entries injected directly into context
+  //   - Tier 2 ('index'): Compact ~40-token manifest line + on-demand tool retrieval
+  //   - 'muted': Retained in workspace pills without token cost
+  // Also provides @mention candidate discovery and per-category Token Budget Breakdown.
 
 
-  function reconstructPersonaChangesBlock(pending) {
-      if (!pending || !pending.length) return '';
-      return '```persona-changes\n' + JSON.stringify({ changes: pending }, null, 2) + '\n```';
+  function ensureSessionWorkspace(session) {
+      if (!session) return { items: [] };
+      if (!session.workspace || typeof session.workspace !== 'object') {
+          session.workspace = { items: [] };
+      }
+      if (!Array.isArray(session.workspace.items)) {
+          session.workspace.items = [];
+      }
+      return session.workspace;
   }
 
-  function logPersonaEditHistory(changes, statusStr, afterMsgId = null) {
-      if (!changes?.length) return;
-      try {
-          const session = getCurrentSession();
-          const icon = statusStr === 'Applied' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
-          const actionText = statusStr === 'Applied' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED (ignored)');
-
-          const newLines = changes.map(c => {
-              if (c.action === 'create') {
-                  return `${icon} **${actionText}**: CREATE persona "${escHtml(c.name || 'New Persona')}"`;
-              }
-              const opsDesc = (c.ops || []).map(o => o.op || o.action).join(', ');
-              return `${icon} **${actionText}**: EDIT persona "${escHtml(c.persona || 'Active Persona')}" (${escHtml(opsDesc)})`;
-          });
-
-          if (afterMsgId && addHistoryToSwipe(afterMsgId, newLines)) return;
-
-          const histText = `**System Notification** — Persona changes:\n${newLines.join('\n')}`;
-          const msg = addMessage(session, 'system', histText, {
-              isPersonaEditHistory: true,
-              isLBHistory: true,
-              appliedLines: [...newLines],
-          });
-          appendLBHistoryEl(msg);
-      } catch (_) {}
+  function workspaceItemKey(type, id) {
+      return `${type}:${String(id || '').trim()}`;
   }
 
-  function _describePersonaOp(op) {
-      const kind = String(op.op || op.action || '').toLowerCase();
-      if (kind === 'set_name') return `Rename → "${op.name ?? op.value ?? ''}"`;
-      if (kind === 'set_description' || kind === 'overwrite') return String(op.description ?? op.value ?? '').slice(0, 140);
-      if (kind === 'patch_description' || kind === 'replace') return `Patch description (${(op.patches || []).length || 1} patch)`;
-      if (kind === 'set_position') return `Position → ${op.position ?? op.value}`;
-      if (kind === 'set_depth') return `Depth → ${op.depth ?? op.value}`;
-      if (kind === 'set_role') return `Role → ${op.role ?? op.value}`;
-      if (kind === 'set_lorebook') return `Lorebook → ${op.lorebook ?? op.value ?? '(none)'}`;
-      if (kind === 'set_title') return `Title → ${op.title ?? op.value ?? ''}`;
-      if (kind === 'lock_to_chat') return 'Lock persona to current chat';
-      if (kind === 'unlock_from_chat') return 'Unlock persona from current chat';
-      if (kind === 'lock_to_character') return 'Lock persona to current character';
-      if (kind === 'unlock_from_character') return 'Unlock persona from current character';
-      return kind;
+  function getCharacterBoundLorebooks(char) {
+      if (!char) return { primary: null, extra: [] };
+      const ctx = SillyTavern.getContext();
+      const ST_WorldInfo = getHostWorldInfoModule();
+      const ST_Utils = getHostUtilsModule();
+      const primary = char.data?.extensions?.world || char.world || null;
+
+      let fileName = String(char.avatar || '').replace(/\.png$/i, '');
+      const chIdx = (ctx.characters || []).findIndex(c => c?.avatar === char.avatar);
+      if (chIdx >= 0 && ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
+          try { fileName = ST_Utils.getCharaFilename(chIdx); } catch (_) {}
+      }
+
+      const charLoreList = ST_WorldInfo?.world_info?.charLore
+          || (typeof window !== 'undefined' ? window.world_info?.charLore : null)
+          || ctx.world_info?.charLore
+          || [];
+
+      let extra = [];
+      if (Array.isArray(charLoreList)) {
+          const match = charLoreList.find(e => e && (e.name === fileName || e.name === char.avatar));
+          if (Array.isArray(match?.extraBooks)) extra = [...match.extraBooks];
+      }
+      return { primary: primary || null, extra };
   }
 
-  function renderPersonaProposalCard(changes, msgEl) {
-      if (!changes?.length) return;
-      const msgId = msgEl.dataset.id;
-      document.querySelectorAll(`.scp-persona-proposal-card[data-for="${msgId}"]`).forEach(c => c.remove());
+  /**
+   * Attach or update an entity in the session's workspace and link it in the central v5 index.
+   */
+  function attachWorkspaceItem(session, { type, id, mode = 'index', label = '', meta = {}, autoLinked = false } = {}) {
+      if (!session || !type || !id) return null;
+      const cleanId = String(id).trim();
+      if (!cleanId) return null;
 
-      const activeId = getActivePersonaId();
-      let modifiesActive = false;
-      let hasCreate = false;
+      const ws = ensureSessionWorkspace(session);
+      const key = workspaceItemKey(type, cleanId);
+      const validMode = ['full', 'index', 'muted'].includes(mode) ? mode : 'index';
+      let existing = ws.items.find(it => workspaceItemKey(it.type, it.id) === key);
 
-      const items = [];
-      changes.forEach((raw, idx) => {
-          const copy = JSON.parse(JSON.stringify(raw));
-          if (copy.action === 'create') {
-              hasCreate = true;
-              items.push({
-                  id: `persona_create_${idx}`,
-                  action: 'create',
-                  actionLabel: '+ Create',
-                  title: `New Persona: ${copy.name}`,
-                  subtitle: `pos: ${copy.position ?? 'in_prompt'} · depth: ${copy.depth ?? 2} · role: ${copy.role ?? 'system'}`,
-                  preview: copy.description ? (copy.description.length > 160 ? copy.description.slice(0, 160) + '…' : copy.description) : '(empty description)',
-                  selected: true,
-                  hasDiff: false,
-                  data: { kind: 'create', change: copy },
-              });
-          } else {
-              const resolvedId = resolvePersonaAvatarId(copy.persona);
-              if (resolvedId && activeId && resolvedId === activeId) modifiesActive = true;
-              const info = getPersona(copy.persona);
-              const displayTarget = !info.error ? info.name : (copy.persona || 'Active Persona');
+      if (existing) {
+          existing.mode = validMode;
+          if (!autoLinked) existing.autoLinked = false;
+          if (label) existing.label = label;
+          if (meta && Object.keys(meta).length) existing.meta = { ...(existing.meta || {}), ...meta };
+      } else {
+          existing = {
+              type,
+              id: cleanId,
+              mode: validMode,
+              label: label || cleanId,
+              autoLinked: !!autoLinked,
+              meta: meta || {},
+          };
+          ws.items.push(existing);
+      }
 
-              (copy.ops || []).forEach((op, oi) => {
-                  const kind = String(op.op || op.action || 'edit').toLowerCase();
-                  items.push({
-                      id: `persona_edit_${idx}_${oi}`,
-                      action: 'edit',
-                      actionLabel: kind.replace(/_/g, ' '),
-                      title: `${displayTarget}: ${kind.replace(/_/g, ' ')}`,
-                      subtitle: resolvedId || copy.persona || 'active persona',
-                      preview: _describePersonaOp(op),
-                      selected: true,
-                      hasDiff: ['set_description', 'overwrite', 'patch_description', 'replace', 'prepend_description', 'append_description'].includes(kind),
-                      data: { kind: 'edit', persona: copy.persona, resolvedId, op },
-                  });
-              });
-          }
-      });
-
-      if (!items.length) return;
-
-      const pendingIds = new Set(items.map(it => it.id));
-
-      const syncPendingToMessage = () => {
-          const session = getCurrentSession();
-          const msg = session.messages.find(m => m.id === msgId);
-          if (!msg) return;
-          const remaining = [];
-          const editsByPersona = new Map();
-          for (const it of items) {
-              if (!pendingIds.has(it.id)) continue;
-              if (it.data.kind === 'create') {
-                  remaining.push(it.data.change);
-              } else {
-                  const key = it.data.persona || '__active__';
-                  if (!editsByPersona.has(key)) editsByPersona.set(key, { action: 'edit', persona: it.data.persona, ops: [] });
-                  editsByPersona.get(key).ops.push(it.data.op);
-              }
-          }
-          remaining.push(...editsByPersona.values());
-          const stripped = stripPersonaChangesBlock(msg.content);
-          msg.content = remaining.length ? stripped + '\n\n' + reconstructPersonaChangesBlock(remaining) : stripped;
-          if (msg.swipes) msg.swipes[msg.swipeIndex || 0].content = msg.content;
+      if (!autoLinked) {
+          session._explicit = true;
+          if (type === 'character') linkEntityToSession(session, 'character', cleanId);
+          else if (type === 'lorebook') linkEntityToSession(session, 'lorebook', cleanId);
+          else if (type === 'lorebook_entry' && meta?.bookName) linkEntityToSession(session, 'lorebook', meta.bookName);
+          else if (type === 'persona') linkEntityToSession(session, 'persona', cleanId);
           saveSessionsToMetadata();
+      }
+      return existing;
+  }
+
+  function attachToWorkspace(item) {
+      const session = getActiveSession(true);
+      return attachWorkspaceItem(session, item);
+  }
+
+  function setWorkspaceItemMode(session, type, id, mode) {
+      if (!session || !type || !id) return false;
+      const validMode = ['full', 'index', 'muted'].includes(mode) ? mode : 'index';
+      const ws = ensureSessionWorkspace(session);
+      const key = workspaceItemKey(type, id);
+      const found = ws.items.find(it => workspaceItemKey(it.type, it.id) === key);
+      if (found) {
+          found.mode = validMode;
+          found.autoLinked = false;
+          session._explicit = true;
+          saveSessionsToMetadata();
+          return true;
+      }
+      // Allows overriding an auto-active character or lorebook into index/muted/full mode.
+      attachWorkspaceItem(session, { type, id, mode: validMode, autoLinked: false });
+      return true;
+  }
+
+  function removeWorkspaceItem(session, type, id) {
+      if (!session || !type || !id) return false;
+      const ws = ensureSessionWorkspace(session);
+      const key = workspaceItemKey(type, id);
+      const before = ws.items.length;
+      ws.items = ws.items.filter(it => workspaceItemKey(it.type, it.id) !== key);
+      if (ws.items.length !== before) {
+          if (type === 'character') unlinkEntityFromSession(session, 'character', id);
+          else if (type === 'lorebook') unlinkEntityFromSession(session, 'lorebook', id);
+          else if (type === 'persona') unlinkEntityFromSession(session, 'persona', id);
+          saveSessionsToMetadata();
+          return true;
+      }
+      return false;
+  }
+
+  const detachWorkspaceItem = removeWorkspaceItem;
+
+  /**
+   * Compute the merged Working Set for the current session:
+   * - Active chat character(s) default to 'full' (unless excluded or overridden in session.workspace)
+   * - Active chat lorebooks default to 'auto' (handled by keyword scan + listed as active) unless overridden
+   * - Explicitly attached characters/lorebooks/entries/personas default to 'index' (two-tier context!)
+   */
+  function getEffectiveWorkspaceItems(session = null, settings = null) {
+      const s = settings || getSettings();
+      const sess = session || getActiveSession(false);
+      const ws = sess ? ensureSessionWorkspace(sess) : { items: [] };
+      const explicitMap = new Map(ws.items.map(it => [workspaceItemKey(it.type, it.id), it]));
+
+      const allChars = getAllCharacters();
+      const activeEntities = getActiveCharacterEntities();
+      const activeBooks = getActiveLorebookNames();
+      const out = [];
+      const seen = new Set();
+
+      // 1. Active chat characters
+      for (const ent of activeEntities) {
+          const key = workspaceItemKey('character', ent.id);
+          seen.add(key);
+          const explicit = explicitMap.get(key);
+          const defaultMode = isCharacterExcluded(s, ent.id) ? 'muted' : 'full';
+          out.push({
+              type: 'character',
+              id: ent.id,
+              label: ent.name || ent.id,
+              char: ent.char,
+              mode: explicit ? explicit.mode : defaultMode,
+              isActiveChatEntity: true,
+              isExplicit: !!explicit && !explicit.autoLinked,
+              meta: explicit?.meta || {},
+          });
+      }
+
+      // 2. Active chat lorebooks
+      for (const bookName of activeBooks) {
+          const key = workspaceItemKey('lorebook', bookName);
+          seen.add(key);
+          const explicit = explicitMap.get(key);
+          const excluded = (s.lorebookExcludedBooks || []).includes(bookName);
+          // Active books use keyword-driven injection by default ('index' = keyword-triggered + summarized; 'full' = force all enabled entries)
+          out.push({
+              type: 'lorebook',
+              id: bookName,
+              label: getDisplayName(bookName),
+              mode: explicit ? explicit.mode : (excluded ? 'muted' : 'index'),
+              isActiveChatEntity: true,
+              isExplicit: !!explicit && !explicit.autoLinked,
+              meta: explicit?.meta || {},
+          });
+      }
+
+      // 3. Explicit workspace attachments (non-active canon characters, extra lorebooks, specific entries, extra personas)
+      for (const it of ws.items) {
+          const key = workspaceItemKey(it.type, it.id);
+          if (seen.has(key)) continue;
+          seen.add(key);
+
+          if (it.type === 'character') {
+              const charObj = allChars.find(c => c && (c.avatar === it.id || c.name === it.id));
+              if (!charObj) continue;
+              out.push({
+                  type: 'character',
+                  id: charObj.avatar,
+                  label: charObj.name || charObj.avatar,
+                  char: charObj,
+                  mode: it.mode || 'index',
+                  isActiveChatEntity: false,
+                  isExplicit: true,
+                  meta: it.meta || {},
+              });
+          } else if (it.type === 'lorebook') {
+              out.push({
+                  type: 'lorebook',
+                  id: it.id,
+                  label: it.label || getDisplayName(it.id),
+                  mode: it.mode || 'index',
+                  isActiveChatEntity: false,
+                  isExplicit: true,
+                  meta: it.meta || {},
+              });
+          } else if (it.type === 'lorebook_entry') {
+              out.push({
+                  type: 'lorebook_entry',
+                  id: it.id,
+                  label: it.label || it.id,
+                  mode: it.mode || 'full',
+                  isActiveChatEntity: false,
+                  isExplicit: true,
+                  meta: it.meta || {},
+              });
+          } else if (it.type === 'persona') {
+              out.push({
+                  type: 'persona',
+                  id: it.id,
+                  label: it.label || it.id,
+                  mode: it.mode || 'index',
+                  isActiveChatEntity: it.id === getActivePersonaId(),
+                  isExplicit: true,
+                  meta: it.meta || {},
+              });
+          }
+      }
+
+      return out;
+  }
+
+  /**
+   * Returns all characters currently in scope for the session (non-muted workspace characters).
+   */
+  function getWorkspaceCharacterEntities(session = null, settings = null, { includeMuted = false } = {}) {
+      const items = getEffectiveWorkspaceItems(session, settings);
+      return items
+          .filter(it => it.type === 'character' && it.char && (includeMuted || it.mode !== 'muted'))
+          .map(it => ({
+              id: it.char.avatar,
+              name: it.char.name,
+              avatar: it.char.avatar,
+              char: it.char,
+              mode: it.mode,
+              isActiveChatEntity: it.isActiveChatEntity,
+              isPersona: false,
+          }));
+  }
+
+  /**
+   * Returns all lorebook names currently in scope for the session (active + workspace-attached).
+   */
+  function getWorkspaceLorebookNames(session = null, settings = null, { includeMuted = false } = {}) {
+      const items = getEffectiveWorkspaceItems(session, settings);
+      return items
+          .filter(it => it.type === 'lorebook' && (includeMuted || it.mode !== 'muted'))
+          .map(it => it.id);
+  }
+
+  /**
+   * Build Tier-1 ('full') character XML blocks + Tier-2 ('index') compact manifest across
+   * all workspace entities (characters, lorebooks, pinned lorebook entries, extra personas).
+   */
+  async function buildWorkspaceContextBlocks(session, settings) {
+      const items = getEffectiveWorkspaceItems(session, settings);
+      const fullCharBlocks = [];
+      const indexLines = [];
+      const pinnedEntryBlocks = [];
+      const extraPersonaBlocks = [];
+
+      for (const it of items) {
+          if (it.mode === 'muted') continue;
+
+          if (it.type === 'character' && it.char) {
+              if (it.mode === 'full') {
+                  const block = buildSingleCharacterBlockForEntity(settings, { id: it.char.avatar, char: it.char });
+                  if (block) fullCharBlocks.push(block);
+              } else if (it.mode === 'index') {
+                  const d = it.char.data || {};
+                  const tags = getTagsForCharacter(it.char);
+                  const descLen = String(d.description || it.char.description || '').length;
+                  const persLen = String(d.personality || it.char.personality || '').length;
+                  const scenLen = String(d.scenario || it.char.scenario || '').length;
+                  const agCount = Array.isArray(d.alternate_greetings) ? d.alternate_greetings.length : 0;
+                  const { primary, extra } = getCharacterBoundLorebooks(it.char);
+                  const booksNote = [primary ? `primary="${primary}"` : '', extra.length ? `extra=[${extra.join(', ')}]` : ''].filter(Boolean).join(', ');
+                  indexLines.push(
+                      `- [Character: "${it.char.name}"] avatar="${it.char.avatar}"`
+                      + (tags.length ? ` | tags: ${tags.slice(0, 8).join(', ')}` : '')
+                      + ` | sizes: desc=${descLen}ch, pers=${persLen}ch, scen=${scenLen}ch, alt_greetings=${agCount}`
+                      + (booksNote ? ` | lorebooks: ${booksNote}` : '')
+                      + ` → Call \`get_card_fields\` with character="${it.char.name}" to read exact text before editing.`
+                  );
+              }
+          } else if (it.type === 'lorebook') {
+              const data = await fetchWorldInfoBook(it.id).catch(() => null);
+              const entries = data ? wiEntriesToArray(data) : [];
+              if (it.mode === 'full' && !it.isActiveChatEntity) {
+                  // Force-inject all enabled non-outlet entries of an explicitly 'full'-pinned inactive book
+                  const enabledEntries = entries.filter(e => !e.disable && !isEntryOutlet(e));
+                  if (enabledEntries.length) {
+                      const body = enabledEntries.map(e => {
+                          const kw = Array.isArray(e.key) && e.key.length ? ` triggers="${escHtml(e.key.join(', '))}"` : '';
+                          return `  <entry uid="${e.uid}" name="${escHtml(e.comment || `Entry #${e.uid}`)}"${kw}>\n${e.content || ''}\n  </entry>`;
+                      }).join('\n');
+                      pinnedEntryBlocks.push(`<workspace_lorebook name="${escHtml(it.id)}" mode="full">\n${body}\n</workspace_lorebook>`);
+                  }
+              } else if (it.mode === 'index' && !it.isActiveChatEntity) {
+                  let enabledCount = 0, constantCount = 0, outletCount = 0;
+                  for (const e of entries) {
+                      if (!e.disable) enabledCount++;
+                      if (e.constant && !e.disable) constantCount++;
+                      if (isEntryOutlet(e)) outletCount++;
+                  }
+                  indexLines.push(
+                      `- [Lorebook: "${it.id}"] ${entries.length} entries (${enabledCount} enabled, ${constantCount} constant, ${outletCount} outlets)`
+                      + ` → Call \`list_lorebook_entries\` or \`search_lorebook_entries\` with book_name="${it.id}" to inspect entries.`
+                  );
+              }
+          } else if (it.type === 'lorebook_entry') {
+              const bookName = it.meta?.bookName || String(it.id).split('::')[0];
+              const uid = it.meta?.uid ?? String(it.id).split('::')[1];
+              if (bookName && uid !== undefined) {
+                  const data = await fetchWorldInfoBook(bookName).catch(() => null);
+                  const entries = data ? wiEntriesToArray(data) : [];
+                  const entry = entries.find(e => String(e.uid) === String(uid));
+                  if (entry) {
+                      const kw = Array.isArray(entry.key) ? entry.key.join(', ') : '';
+                      pinnedEntryBlocks.push(
+                          `<referenced_lorebook_entry book="${escHtml(bookName)}" uid="${entry.uid}" name="${escHtml(entry.comment || '')}" triggers="${escHtml(kw)}">\n${entry.content || ''}\n</referenced_lorebook_entry>`
+                      );
+                  }
+              }
+          } else if (it.type === 'persona' && !it.isActiveChatEntity) {
+              const p = getPersona(it.id);
+              if (p && !p.error) {
+                  if (it.mode === 'full') {
+                      extraPersonaBlocks.push(`<workspace_persona name="${escHtml(p.name)}" avatar="${escHtml(p.avatarId)}">\n${p.description || ''}\n</workspace_persona>`);
+                  } else {
+                      indexLines.push(
+                          `- [Persona: "${p.name}"] avatar="${p.avatarId}" (${String(p.description || '').length} chars)`
+                          + ` → Call \`get_persona\` with persona="${p.avatarId}" to read full description.`
+                      );
+                  }
+              }
+          }
+      }
+
+      const charactersXml = fullCharBlocks.length
+          ? `<characters>\n${fullCharBlocks.join('\n\n')}\n</characters>`
+          : '';
+
+      const workspaceIndexXml = indexLines.length
+          ? `\n\n<workspace_index>\nThe following additional canon entities are attached to this session in lightweight index mode to save tokens. Use your read/search tools to inspect their full text on demand, and you may target any of them in your proposed changes:\n${indexLines.join('\n')}\n</workspace_index>`
+          : '';
+
+      const extraLoreXml = pinnedEntryBlocks.length
+          ? `\n\n${pinnedEntryBlocks.join('\n\n')}`
+          : '';
+
+      const extraPersonaXml = extraPersonaBlocks.length
+          ? `\n\n${extraPersonaBlocks.join('\n\n')}`
+          : '';
+
+      return {
+          charactersXml,
+          workspaceIndexXml,
+          extraLoreXml,
+          extraPersonaXml,
+      };
+  }
+
+  // ─── @Mention Discovery & Inline Parsing ─────────────────────────────────────
+
+  async function getAtMentionCandidates(query = '') {
+      const lq = String(query || '').trim().toLowerCase();
+      const candidates = [];
+
+      // 1. Characters
+      for (const c of getAllCharacters()) {
+          if (!c || !c.avatar) continue;
+          const tags = getTagsForCharacter(c);
+          const hay = `${c.name || ''} ${c.avatar} ${tags.join(' ')}`.toLowerCase();
+          if (!lq || hay.includes(lq)) {
+              candidates.push({
+                  type: 'character',
+                  id: c.avatar,
+                  label: c.name || c.avatar,
+                  subtitle: tags.slice(0, 4).join(', ') || c.avatar,
+                  icon: '🎭',
+              });
+          }
+      }
+
+      // 2. Lorebooks (all installed + active)
+      const allBookNames = new Set([...getWorldNames(), ...getActiveLorebookNames()]);
+      for (const bookName of allBookNames) {
+          if (!bookName || bookName === EMBEDDED_BOOK_KEY) continue;
+          const disp = getDisplayName(bookName);
+          if (!lq || disp.toLowerCase().includes(lq) || bookName.toLowerCase().includes(lq)) {
+              candidates.push({
+                  type: 'lorebook',
+                  id: bookName,
+                  label: disp,
+                  subtitle: 'Lorebook',
+                  icon: '📚',
+              });
+          }
+      }
+
+      // 3. Specific Lorebook Entries (when user types a slash like "Eldoria/Guard" or >=2 chars matching loaded/active books)
+      if (lq.length >= 2) {
+          const slashIdx = lq.indexOf('/');
+          const bookFilter = slashIdx > 0 ? lq.slice(0, slashIdx).trim() : '';
+          const entryFilter = slashIdx > 0 ? lq.slice(slashIdx + 1).trim() : lq;
+          const booksToScan = [...allBookNames]
+              .filter(b => b && b !== EMBEDDED_BOOK_KEY && (!bookFilter || b.toLowerCase().includes(bookFilter)))
+              .slice(0, 6);
+
+          for (const bName of booksToScan) {
+              const data = await fetchWorldInfoBook(bName).catch(() => null);
+              if (!data) continue;
+              for (const e of wiEntriesToArray(data)) {
+                  const eName = e.comment || `Entry #${e.uid}`;
+                  const keys = Array.isArray(e.key) ? e.key.join(', ') : '';
+                  if (!entryFilter || eName.toLowerCase().includes(entryFilter) || keys.toLowerCase().includes(entryFilter)) {
+                      candidates.push({
+                          type: 'lorebook_entry',
+                          id: `${bName}::${e.uid}`,
+                          label: `${bName} / ${eName}`,
+                          subtitle: keys ? `Keys: ${keys.slice(0, 40)}` : `UID #${e.uid}`,
+                          icon: '📄',
+                          meta: { bookName: bName, uid: e.uid, entryName: eName },
+                      });
+                      if (candidates.length >= 45) break;
+                  }
+              }
+              if (candidates.length >= 45) break;
+          }
+      }
+
+      // 4. Personas
+      try {
+          const pRes = listPersonas();
+          for (const p of (pRes?.personas || [])) {
+              if (!lq || String(p.name || '').toLowerCase().includes(lq) || String(p.avatarId || '').toLowerCase().includes(lq)) {
+                  candidates.push({
+                      type: 'persona',
+                      id: p.avatarId,
+                      label: p.name || p.avatarId,
+                      subtitle: p.isActive ? 'Active Persona' : 'Persona',
+                      icon: '👤',
+                  });
+              }
+          }
+      } catch (_) {}
+
+      return candidates.slice(0, 40);
+  }
+
+  // ─── Interactive Token Budget Breakdown ──────────────────────────────────────
+
+  async function calculateTokenBreakdown(session, settings, estimateTokensFn, { rpChatText = '', memoryText = '', systemBaseText = '', historyText = '', draftText = '' } = {}) {
+      const est = typeof estimateTokensFn === 'function' ? estimateTokensFn : (async t => Math.ceil(String(t || '').length / 3.5));
+      const items = getEffectiveWorkspaceItems(session, settings);
+
+      const entityBreakdowns = [];
+      let charTokens = 0;
+      let lbTokens = 0;
+
+      for (const it of items) {
+          let tk = 0;
+          if (it.mode === 'muted') {
+              tk = 0;
+          } else if (it.type === 'character' && it.char) {
+              if (it.mode === 'full') {
+                  const blk = buildSingleCharacterBlockForEntity(settings, { id: it.char.avatar, char: it.char });
+                  tk = await est(blk);
+              } else {
+                  tk = 42; // compact index manifest line
+              }
+              charTokens += tk;
+          } else if (it.type === 'lorebook') {
+              if (it.mode === 'full') {
+                  const data = await fetchWorldInfoBook(it.id).catch(() => null);
+                  const entries = data ? wiEntriesToArray(data).filter(e => !e.disable && !isEntryOutlet(e)) : [];
+                  const txt = entries.map(e => `${e.comment || ''}\n${e.content || ''}`).join('\n');
+                  tk = await est(txt);
+              } else {
+                  tk = 36;
+              }
+              lbTokens += tk;
+          } else if (it.type === 'lorebook_entry') {
+              const bookName = it.meta?.bookName || String(it.id).split('::')[0];
+              const uid = it.meta?.uid ?? String(it.id).split('::')[1];
+              const data = bookName ? await fetchWorldInfoBook(bookName).catch(() => null) : null;
+              const entry = data ? wiEntriesToArray(data).find(e => String(e.uid) === String(uid)) : null;
+              tk = entry ? await est(entry.content || '') : 0;
+              lbTokens += tk;
+          } else if (it.type === 'persona') {
+              const p = getPersona(it.id);
+              tk = it.mode === 'full' ? await est(p?.description || '') : 28;
+              charTokens += tk;
+          }
+
+          entityBreakdowns.push({
+              type: it.type,
+              id: it.id,
+              label: it.label,
+              mode: it.mode,
+              isActiveChatEntity: it.isActiveChatEntity,
+              meta: it.meta || {},
+              tokens: tk,
+          });
+      }
+
+      const [sysTk, rpTk, memTk, histTk, draftTk] = await Promise.all([
+          est(systemBaseText),
+          est(rpChatText),
+          est(memoryText),
+          est(historyText),
+          draftText ? est(draftText) : Promise.resolve(0),
+      ]);
+
+      const total = sysTk + charTokens + lbTokens + rpTk + memTk + histTk + draftTk;
+
+      return {
+          categories: {
+              system: sysTk,
+              characters: charTokens,
+              lorebooks: lbTokens,
+              rpChat: rpTk,
+              memories: memTk,
+              history: histTk,
+              draft: draftTk,
+          },
+          total,
+          entities: entityBreakdowns,
+      };
+  }
+
+  function computeLCS(a, b) {
+      const m = a.length, n = b.length;
+      if (m === 0 || n === 0) return [];
+      const dp = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+      for (let i = 1; i <= m; i++)
+          for (let j = 1; j <= n; j++)
+              dp[i][j] = a[i-1] === b[j-1] ? dp[i-1][j-1] + 1 : Math.max(dp[i-1][j], dp[i][j-1]);
+      const result =[];
+      let i = m, j = n;
+      while (i > 0 && j > 0) {
+          if (a[i-1] === b[j-1]) { result.unshift([i-1, j-1]); i--; j--; }
+          else if (dp[i-1][j] > dp[i][j-1]) i--;
+          else j--;
+      }
+      return result;
+  }
+
+  function computeLineDiff(original, modified) {
+      const a = original ? original.replace(/\r\n/g, '\n').split('\n') : [];
+      const b = modified ? modified.replace(/\r\n/g, '\n').split('\n') : [];
+      const lcs = computeLCS(a, b);
+      const result =[];
+      let ai = 0, bi = 0, li = 0;
+      while (ai < a.length || bi < b.length) {
+          if (li < lcs.length) {
+              while (ai < lcs[li][0]) result.push({ type: 'removed', text: a[ai++] });
+              while (bi < lcs[li][1]) result.push({ type: 'added', text: b[bi++] });
+              result.push({ type: 'unchanged', text: a[ai++] });
+              bi++; li++;
+          } else {
+              while (ai < a.length) result.push({ type: 'removed', text: a[ai++] });
+              while (bi < b.length) result.push({ type: 'added', text: b[bi++] });
+          }
+      }
+      return result;
+  }
+
+  function highlightInlineDiff(oldLine, newLine) {
+      const tokenize = s => s.match(/[\w]+|[^\w\s]+|\s+/g) || [];
+      const a = tokenize(oldLine);
+      const b = tokenize(newLine);
+      const lcs = computeLCS(a, b);
+      let ai = 0, bi = 0, li = 0;
+      let oldHtml = '', newHtml = '';
+      
+      const wrapSegment = (text, type) => {
+          if (!text) return '';
+          return `<span class="scp-diff-word-${type}">${escHtml(text)}</span>`;
       };
 
-      // Opt-in checkbox for switching to newly created persona (unchecked by default for mid-chat safety)
-      let switchAfterCreate = false;
-      let headerExtraEl = null;
-      if (hasCreate) {
-          const lbl = document.createElement('label');
-          lbl.className = 'scp-sp-check';
-          lbl.style.cssText = 'font-size:11px;gap:5px;white-space:nowrap;';
-          const cb = document.createElement('input');
-          cb.type = 'checkbox';
-          cb.checked = false;
-          cb.addEventListener('change', () => { switchAfterCreate = cb.checked; });
-          lbl.append(cb, Object.assign(document.createElement('span'), { textContent: 'Switch to new persona' }));
-          headerExtraEl = lbl;
+      while (ai < a.length || bi < b.length) {
+          if (li < lcs.length) {
+              let r = '', ad = '';
+              while (ai < lcs[li][0]) r += a[ai++];
+              while (bi < lcs[li][1]) ad += b[bi++];
+              
+              oldHtml += wrapSegment(r, 'rem');
+              newHtml += wrapSegment(ad, 'add');
+              
+              const match = escHtml(a[ai]);
+              oldHtml += match; newHtml += match;
+              ai++; bi++; li++;
+          } else {
+              let r = '', ad = '';
+              while (ai < a.length) r += a[ai++];
+              while (bi < b.length) ad += b[bi++];
+              
+              oldHtml += wrapSegment(r, 'rem');
+              newHtml += wrapSegment(ad, 'add');
+          }
+      }
+      return { oldHtml, newHtml };
+  }
+
+  function processDiffLinesForInline(diffLines) {
+      const result =[];
+      let i = 0;
+      while (i < diffLines.length) {
+          if (diffLines[i].type === 'removed') {
+              let remStart = i;
+              while (i < diffLines.length && diffLines[i].type === 'removed') i++;
+              let remEnd = i;
+              
+              let addStart = i;
+              while (i < diffLines.length && diffLines[i].type === 'added') i++;
+              let addEnd = i;
+              
+              const remLines = diffLines.slice(remStart, remEnd);
+              const addLines = diffLines.slice(addStart, addEnd);
+              
+              let maxLen = Math.max(remLines.length, addLines.length);
+              for (let j = 0; j < maxLen; j++) {
+                  if (j < remLines.length && j < addLines.length) {
+                      const { oldHtml, newHtml } = highlightInlineDiff(remLines[j].text, addLines[j].text);
+                      result.push({ type: 'removed', html: oldHtml });
+                      result.push({ type: 'added', html: newHtml });
+                  } else if (j < remLines.length) {
+                      result.push({ type: 'removed', html: escHtml(remLines[j].text) });
+                  } else {
+                      result.push({ type: 'added', html: escHtml(addLines[j].text) });
+                  }
+              }
+          } else if (diffLines[i].type === 'added') {
+              result.push({ type: 'added', html: escHtml(diffLines[i].text) });
+              i++;
+          } else {
+              result.push({ type: 'unchanged', html: escHtml(diffLines[i].text) });
+              i++;
+          }
+      }
+      return result;
+  }
+
+  function renderDiffUnified(diffLines) {
+      if (!diffLines.length) return '<div style="padding:20px;color:var(--scp-text-muted);text-align:center">No changes to display</div>';
+      const processed = processDiffLinesForInline(diffLines);
+      return `<div class="scp-diff-unified">${processed.map(l => {
+        const cls = l.type === 'added' ? 'scp-diff-add' : l.type === 'removed' ? 'scp-diff-rem' : 'scp-diff-ctx';
+        const pfx = l.type === 'added' ? '+' : l.type === 'removed' ? '-' : ' ';
+        return `<div class="${cls}"><span class="scp-diff-pfx">${pfx}</span>${l.html}</div>`;
+    }).join('')}</div>`;
+  }
+
+  function renderDiffSplit(original, modified) {
+      const a = original ? original.replace(/\r\n/g, '\n').split('\n') : [];
+      const b = modified ? modified.replace(/\r\n/g, '\n').split('\n') : [];
+      const lcs = computeLCS(a, b);
+      const rows =[];
+      let ai = 0, bi = 0, li = 0;
+      
+      const processMismatch = (startA, endA, startB, endB) => {
+          const remLines = [], addLines =[];
+          let currAi = startA, currBi = startB;
+          while (currAi < endA) remLines.push(a[currAi++]);
+          while (currBi < endB) addLines.push(b[currBi++]);
+          
+          const maxLen = Math.max(remLines.length, addLines.length);
+          for (let j = 0; j < maxLen; j++) {
+              let htmlA = '', htmlB = '', clsA = '', clsB = '';
+              if (j < remLines.length && j < addLines.length) {
+                  const { oldHtml, newHtml } = highlightInlineDiff(remLines[j], addLines[j]);
+                  htmlA = oldHtml; htmlB = newHtml;
+                  clsA = 'scp-diff-rem'; clsB = 'scp-diff-add';
+              } else if (j < remLines.length) {
+                  htmlA = escHtml(remLines[j]); clsA = 'scp-diff-rem';
+              } else if (j < addLines.length) {
+                  htmlB = escHtml(addLines[j]); clsB = 'scp-diff-add';
+              }
+              rows.push(`<tr><td class="${clsA}">${htmlA}</td><td class="${clsB}">${htmlB}</td></tr>`);
+          }
+      };
+
+      while (ai < a.length || bi < b.length) {
+          if (li < lcs.length) {
+              processMismatch(ai, lcs[li][0], bi, lcs[li][1]);
+              ai = lcs[li][0]; bi = lcs[li][1];
+              rows.push(`<tr class="scp-diff-ctx"><td>${escHtml(a[ai++])}</td><td>${escHtml(b[bi++])}</td></tr>`);
+              li++;
+          } else {
+              processMismatch(ai, a.length, bi, b.length);
+              ai = a.length; bi = b.length;
+          }
+      }
+      return `<table class="scp-diff-split-table"><thead><tr><th>Original</th><th>Modified</th></tr></thead><tbody>${rows.join('')}</tbody></table>`;
+  }
+
+  function openTextDiffModal(title, originalText, newText) {
+      _dbgAdd('LB_DIFF_MODAL_TOGGLE', { title });
+
+      const modal = document.getElementById('scp-diff-modal');
+      if (!modal) return;
+      
+      const diffLines = computeLineDiff(originalText, newText);
+      const titleEl = modal.querySelector('.scp-diff-modal-title');
+      if (titleEl) titleEl.textContent = title;
+
+      const body = document.getElementById('scp-diff-body');
+      if (body) body.innerHTML = renderDiffSplit(originalText, newText);
+
+      modal.querySelectorAll('[data-diff-tab]').forEach(tab => {
+          tab.classList.toggle('active', tab.dataset.diffTab === 'split');
+          tab.onclick = () => {
+              modal.querySelectorAll('[data-diff-tab]').forEach(t => t.classList.remove('active'));
+              tab.classList.add('active');
+              if (body) {
+                  body.innerHTML = tab.dataset.diffTab === 'split' 
+                      ? renderDiffSplit(originalText, newText) 
+                      : renderDiffUnified(diffLines);
+              }
+          };
+      });
+      modal.style.display = 'flex';
+      Promise.resolve().then(function () { return uiWindow; }).then(m => m.bringWindowToFront());
+  }
+
+  // Shared grouped Proposal Card UI component.
+  // Used by Lorebook, Character Card, and Persona proposals so large batches (30+ items)
+  // stay fast, filterable, reviewable with diffs, and 1-click undoable.
+
+
+  /**
+   * Render a grouped, filterable, checkbox-selectable Proposal Card with lazy edit drawers,
+   * Diff Modal hooks, partial-failure retention, and 1-click Undo.
+   *
+   * @param {object} opts
+   * @param {string} opts.cardClass       Extra CSS class (e.g. 'scp-lb-proposal-card')
+   * @param {string} opts.msgId           Parent message ID for data-for attribute
+   * @param {string} opts.iconHtml        Header icon HTML
+   * @param {string} opts.title           Card title (e.g. 'Lorebook Changes')
+   * @param {HTMLElement|null} [opts.headerExtraEl] Optional element rendered in header (e.g. book picker)
+   * @param {string|null} [opts.warningText] Optional warning banner text
+   * @param {Array<object>} opts.items    Items to render. Each item:
+   *   {
+   *     id: string,
+   *     action: string,          // e.g. 'add' | 'edit' | 'delete' | 'set' | 'patch' | 'rename' | 'create'
+   *     actionLabel?: string,    // badge text (defaults to action.toUpperCase())
+   *     title: string,           // primary item title
+   *     subtitle?: string,       // optional meta (e.g. UID, keys, target field)
+   *     preview?: string,        // short summary/preview text
+   *     selected?: boolean,      // default true
+   *     hasDiff?: boolean,       // show Diff button
+   *     data?: any,              // domain payload
+   *   }
+   * @param {(item: object) => void} [opts.onDiff]           Open diff modal for an item
+   * @param {(item: object, container: HTMLElement) => void} [opts.renderEditPanel] Lazy edit panel builder
+   * @param {(selectedItems: Array<object>) => Promise<{
+   *   applied: Array<{ item: object, summary: string }>,
+   *   failed: Array<{ item: object, error: string }>,
+   *   backupId?: string | null,
+   *   historyLines?: string[],
+   * }>} opts.onApply
+   * @param {(backupId: string) => Promise<boolean>} [opts.onUndo]
+   * @param {() => void} [opts.onDismiss]
+   * @returns {HTMLElement}
+   */
+  function createGroupedProposalCard(opts) {
+      const {
+          cardClass = '',
+          msgId = '',
+          iconHtml = I.edit,
+          title = 'Proposed Changes',
+          headerExtraEl = null,
+          warningText = null,
+          items: initialItems = [],
+          onDiff = null,
+          renderEditPanel = null,
+          onApply,
+          onUndo = null,
+          undoLabel = 'Undo',
+          onDismiss = null,
+      } = opts;
+
+      let activeItems = initialItems.map((it, idx) => ({
+          ...it,
+          _key: it.id || `item_${idx}`,
+          _selected: it.selected !== false,
+          _error: null,
+      }));
+
+      let activeFilter = 'all';
+      let searchQuery = '';
+      let collapsed = false;
+      let applying = false;
+
+      const card = document.createElement('div');
+      card.className = `scp-prop-card ${cardClass}`.trim();
+      if (msgId) card.dataset.for = msgId;
+
+      // ── Header ──
+      const header = document.createElement('div');
+      header.className = 'scp-prop-header';
+
+      const titleWrap = document.createElement('div');
+      titleWrap.className = 'scp-prop-title-wrap';
+      titleWrap.innerHTML = `<span class="scp-prop-icon">${iconHtml}</span><span class="scp-prop-title">${escHtml(title)}</span>`;
+
+      const summaryBadge = document.createElement('span');
+      summaryBadge.className = 'scp-prop-summary';
+      titleWrap.appendChild(summaryBadge);
+
+      const collapseBtn = document.createElement('button');
+      collapseBtn.className = 'scp-prop-icon-btn';
+      collapseBtn.title = 'Collapse / Expand';
+      collapseBtn.textContent = '▾';
+
+      header.append(titleWrap);
+      if (headerExtraEl) {
+          const extraWrap = document.createElement('div');
+          extraWrap.className = 'scp-prop-header-extra';
+          extraWrap.appendChild(headerExtraEl);
+          header.appendChild(extraWrap);
+      }
+      header.appendChild(collapseBtn);
+      card.appendChild(header);
+
+      const bodyWrap = document.createElement('div');
+      bodyWrap.className = 'scp-prop-body';
+      card.appendChild(bodyWrap);
+
+      if (warningText) {
+          const warn = document.createElement('div');
+          warn.className = 'scp-prop-warning';
+          warn.textContent = warningText;
+          bodyWrap.appendChild(warn);
       }
 
-      const warningText = modifiesActive
-          ? 'Note: This edits your currently active persona mid-chat. Live prompt mirrors will update immediately (1-click Undo is available).'
-          : null;
+      // ── Filter bar (auto-shown for >= 6 items) ──
+      const filterBar = document.createElement('div');
+      filterBar.className = 'scp-prop-filter-bar';
+      bodyWrap.appendChild(filterBar);
 
-      let lastBackupsByAvatar = {};
+      // ── Items container ──
+      const listEl = document.createElement('div');
+      listEl.className = 'scp-prop-list';
+      bodyWrap.appendChild(listEl);
 
-      const card = createGroupedProposalCard({
-          cardClass: 'scp-persona-proposal-card',
-          msgId,
-          iconHtml: '<i class="fa-solid fa-id-card"></i>',
-          title: 'Proposed Persona Changes',
-          headerExtraEl,
-          warningText,
-          items,
-          onDiff: (item) => {
-              if (item.data.kind !== 'edit') return;
-              const info = getPersona(item.data.persona);
-              const orig = info.error ? '' : (info.description || '');
-              const op = item.data.op;
-              const kind = String(op.op || op.action || '').toLowerCase();
-              let next = orig;
-              if (kind === 'set_description' || kind === 'overwrite') next = String(op.description ?? op.value ?? '');
-              else if (kind === 'prepend_description') next = String(op.value ?? op.text ?? '') + (orig ? '\n\n' + orig : '');
-              else if (kind === 'append_description') next = (orig ? orig + '\n\n' : '') + String(op.value ?? op.text ?? '');
-              else if (kind === 'patch_description' || kind === 'replace') {
-                  const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
-                  for (const p of patches) {
-                      next = applySearchReplaceToField(next, p.search || p.anchor || '', p.replace ?? '').result;
-                  }
-              }
-              openTextDiffModal(`Diff: Persona "${info.name || 'Active'}"`, orig, next);
-          },
-          renderEditPanel: (item, container) => {
-              const mkRow = (lblText, el) => {
-                  const row = document.createElement('div');
-                  row.className = 'scp-lb-pe-row';
-                  const lbl = document.createElement('label');
-                  lbl.className = 'scp-lb-pe-label';
-                  lbl.textContent = lblText;
-                  row.append(lbl, el);
-                  return row;
-              };
-              if (item.data.kind === 'create') {
-                  const c = item.data.change;
-                  const nameInp = document.createElement('input');
-                  nameInp.type = 'text'; nameInp.className = 'scp-lb-pe-input'; nameInp.value = c.name || '';
-                  nameInp.addEventListener('input', () => { c.name = nameInp.value; });
-                  const descTa = document.createElement('textarea');
-                  descTa.className = 'scp-lb-pe-textarea'; descTa.rows = 4; descTa.value = c.description || '';
-                  descTa.addEventListener('input', () => { c.description = descTa.value; });
-                  container.append(mkRow('Name', nameInp), mkRow('Description', descTa));
-                  return;
-              }
-              const op = item.data.op;
-              const kind = String(op.op || op.action || '').toLowerCase();
-              if (kind === 'set_description' || kind === 'overwrite') {
-                  const ta = document.createElement('textarea');
-                  ta.className = 'scp-lb-pe-textarea'; ta.rows = 4; ta.value = String(op.description ?? op.value ?? '');
-                  ta.addEventListener('input', () => { op.description = ta.value; op.value = ta.value; });
-                  container.appendChild(mkRow('Description', ta));
-              } else if (kind === 'set_name') {
-                  const inp = document.createElement('input');
-                  inp.type = 'text'; inp.className = 'scp-lb-pe-input'; inp.value = String(op.name ?? op.value ?? '');
-                  inp.addEventListener('input', () => { op.name = inp.value; });
-                  container.appendChild(mkRow('Name', inp));
-              } else {
-                  container.textContent = _describePersonaOp(op);
-              }
-          },
-          onApply: async (selectedItems) => {
-              const appliedOut = [];
-              const failedOut = [];
-              const historyChanges = [];
+      // ── Footer ──
+      const footer = document.createElement('div');
+      footer.className = 'scp-prop-footer';
 
-              // Group edit ops by target persona so each persona gets ONE backup snapshot.
-              const editBuckets = new Map();
-              const createItems = [];
-              for (const it of selectedItems) {
-                  if (it.data.kind === 'create') createItems.push(it);
-                  else {
-                      const key = it.data.persona || '__active__';
-                      if (!editBuckets.has(key)) editBuckets.set(key, { persona: it.data.persona, items: [] });
-                      editBuckets.get(key).items.push(it);
-                  }
+      const selControls = document.createElement('div');
+      selControls.className = 'scp-prop-sel-controls';
+      const selAllBtn = document.createElement('button');
+      selAllBtn.className = 'scp-prop-link-btn';
+      selAllBtn.textContent = 'All';
+      const selNoneBtn = document.createElement('button');
+      selNoneBtn.className = 'scp-prop-link-btn';
+      selNoneBtn.textContent = 'None';
+      selControls.append(selAllBtn, selNoneBtn);
+
+      const actionBtns = document.createElement('div');
+      actionBtns.className = 'scp-prop-actions';
+
+      const dismissBtn = document.createElement('button');
+      dismissBtn.className = 'scp-prop-btn scp-prop-btn-ghost';
+      dismissBtn.textContent = 'Dismiss';
+
+      const applyBtn = document.createElement('button');
+      applyBtn.className = 'scp-prop-btn scp-prop-btn-primary';
+
+      actionBtns.append(dismissBtn, applyBtn);
+      footer.append(selControls, actionBtns);
+      bodyWrap.appendChild(footer);
+
+      // ── Result / Undo Banner ──
+      const resultBanner = document.createElement('div');
+      resultBanner.className = 'scp-prop-result';
+      resultBanner.style.display = 'none';
+      card.appendChild(resultBanner);
+
+      const _updateSummary = () => {
+          const counts = {};
+          for (const it of activeItems) {
+              const k = (it.action || 'edit').toLowerCase();
+              counts[k] = (counts[k] || 0) + 1;
+          }
+          const breakdown = Object.entries(counts).map(([k, n]) => `${n} ${k}`).join(', ');
+          summaryBadge.textContent = `${activeItems.length} item${activeItems.length === 1 ? '' : 's'}${breakdown ? ` · ${breakdown}` : ''}`;
+
+          const selectedCount = activeItems.filter(it => it._selected).length;
+          applyBtn.textContent = `Apply Selected (${selectedCount})`;
+          applyBtn.disabled = applying || selectedCount === 0;
+          selControls.style.display = activeItems.length > 1 ? 'flex' : 'none';
+      };
+
+      const _renderFilterBar = () => {
+          if (activeItems.length < 6) {
+              filterBar.style.display = 'none';
+              return;
+          }
+          filterBar.style.display = 'flex';
+          filterBar.innerHTML = '';
+
+          const actions = ['all', ...new Set(activeItems.map(it => (it.action || 'edit').toLowerCase()))];
+          const pillsWrap = document.createElement('div');
+          pillsWrap.className = 'scp-prop-pills';
+          for (const act of actions) {
+              const pill = document.createElement('button');
+              pill.className = `scp-prop-pill${activeFilter === act ? ' active' : ''}`;
+              const cnt = act === 'all' ? activeItems.length : activeItems.filter(i => (i.action || 'edit').toLowerCase() === act).length;
+              pill.textContent = `${act === 'all' ? 'All' : act.toUpperCase()} (${cnt})`;
+              pill.addEventListener('click', () => {
+                  activeFilter = act;
+                  _renderFilterBar();
+                  _renderList();
+              });
+              pillsWrap.appendChild(pill);
+          }
+
+          const searchInp = document.createElement('input');
+          searchInp.type = 'text';
+          searchInp.className = 'scp-prop-search';
+          searchInp.placeholder = 'Filter items…';
+          searchInp.value = searchQuery;
+          searchInp.addEventListener('input', () => {
+              searchQuery = searchInp.value;
+              _renderList();
+          });
+
+          filterBar.append(pillsWrap, searchInp);
+      };
+
+      const _getVisibleItems = () => {
+          const lq = searchQuery.trim().toLowerCase();
+          return activeItems.filter(it => {
+              if (activeFilter !== 'all' && (it.action || 'edit').toLowerCase() !== activeFilter) return false;
+              if (lq) {
+                  const hay = `${it.group || ''} ${it.title || ''} ${it.subtitle || ''} ${it.preview || ''}`.toLowerCase();
+                  if (!hay.includes(lq)) return false;
+              }
+              return true;
+          });
+      };
+
+      const _renderList = () => {
+          listEl.innerHTML = '';
+          const visible = _getVisibleItems();
+          if (!visible.length) {
+              const empty = document.createElement('div');
+              empty.className = 'scp-prop-empty';
+              empty.textContent = activeItems.length ? 'No items match this filter.' : 'All items processed.';
+              listEl.appendChild(empty);
+              _updateSummary();
+              return;
+          }
+
+          const frag = document.createDocumentFragment();
+          let lastGroup = null;
+          for (const it of visible) {
+              if (it.group && it.group !== lastGroup) {
+                  lastGroup = it.group;
+                  const grpEl = document.createElement('div');
+                  grpEl.className = 'scp-prop-group-hdr';
+                  grpEl.textContent = it.group;
+                  frag.appendChild(grpEl);
+              }
+              const row = document.createElement('div');
+              const actCls = (it.action || 'edit').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+              row.className = `scp-prop-item${it._error ? ' scp-prop-item-error' : ''}`;
+
+              const top = document.createElement('div');
+              top.className = 'scp-prop-item-top';
+
+              const cb = document.createElement('input');
+              cb.type = 'checkbox';
+              cb.className = 'scp-prop-cb';
+              cb.checked = it._selected;
+              cb.addEventListener('change', () => {
+                  it._selected = cb.checked;
+                  _updateSummary();
+              });
+
+              const badge = document.createElement('span');
+              badge.className = `scp-prop-badge scp-prop-badge-${actCls}`;
+              badge.textContent = it.actionLabel || (it.action || 'edit').toUpperCase();
+
+              const info = document.createElement('div');
+              info.className = 'scp-prop-item-info';
+              const tEl = document.createElement('div');
+              tEl.className = 'scp-prop-item-title';
+              tEl.textContent = it.title || '';
+              info.appendChild(tEl);
+              if (it.subtitle) {
+                  const subEl = document.createElement('div');
+                  subEl.className = 'scp-prop-item-sub';
+                  subEl.textContent = it.subtitle;
+                  info.appendChild(subEl);
               }
 
-              for (const it of createItems) {
-                  try {
-                      const c = it.data.change;
-                      await createPersona({ ...c, switchTo: switchAfterCreate });
-                      appliedOut.push({ item: it, summary: `Created "${c.name}"` });
-                      pendingIds.delete(it.id);
-                      historyChanges.push(c);
-                  } catch (err) {
-                      failedOut.push({ item: it, error: err.message });
-                  }
+              const itemBtns = document.createElement('div');
+              itemBtns.className = 'scp-prop-item-btns';
+
+              if (onDiff && it.hasDiff !== false) {
+                  const diffBtn = document.createElement('button');
+                  diffBtn.className = 'scp-prop-mini-btn';
+                  diffBtn.textContent = 'Diff';
+                  diffBtn.title = 'Compare before & after';
+                  diffBtn.addEventListener('click', e => { e.stopPropagation(); onDiff(it); });
+                  itemBtns.appendChild(diffBtn);
               }
 
-              for (const { persona, items: bucketItems } of editBuckets.values()) {
-                  const ops = bucketItems.map(i => i.data.op);
-                  const res = await editPersona(persona, ops);
-                  const appliedOps = new Set(res.applied);
-                  const appliedThisBucket = [];
-                  for (const it of bucketItems) {
-                      if (appliedOps.has(it.data.op)) {
-                          appliedOut.push({ item: it, summary: it.title });
-                          pendingIds.delete(it.id);
-                          appliedThisBucket.push(it.data.op);
+              let editDrawer = null;
+              if (renderEditPanel) {
+                  const editBtn = document.createElement('button');
+                  editBtn.className = 'scp-prop-mini-btn';
+                  editBtn.textContent = 'Edit';
+                  editBtn.title = 'Modify before applying';
+                  editBtn.addEventListener('click', e => {
+                      e.stopPropagation();
+                      if (!editDrawer) {
+                          editDrawer = document.createElement('div');
+                          editDrawer.className = 'scp-prop-edit-drawer';
+                          renderEditPanel(it, editDrawer);
+                          row.appendChild(editDrawer);
+                          editBtn.classList.add('active');
                       } else {
-                          const fRec = res.failed.find(f => f.op === it.data.op);
-                          failedOut.push({ item: it, error: fRec?.error || 'Failed to apply' });
+                          const hidden = editDrawer.style.display === 'none';
+                          editDrawer.style.display = hidden ? '' : 'none';
+                          editBtn.classList.toggle('active', hidden);
                       }
-                  }
-                  if (appliedThisBucket.length) {
-                      historyChanges.push({ action: 'edit', persona, ops: appliedThisBucket });
-                  }
-                  if (res.backupId && res.avatarId) {
-                      lastBackupsByAvatar[res.avatarId] = res.backupId;
-                  }
+                  });
+                  itemBtns.appendChild(editBtn);
               }
 
-              if (historyChanges.length) {
-                  logPersonaEditHistory(historyChanges, 'Applied', msgId);
-                  toastr.success(`[Persona] Applied ${appliedOut.length} change${appliedOut.length === 1 ? '' : 's'}.`, EXT_DISPLAY);
-              }
-              syncPendingToMessage();
+              top.append(cb, badge, info, itemBtns);
+              row.appendChild(top);
 
-              const bkKeys = Object.keys(lastBackupsByAvatar);
-              return {
-                  applied: appliedOut,
-                  failed: failedOut,
-                  backupId: bkKeys.length ? JSON.stringify(lastBackupsByAvatar) : null,
-              };
-          },
-          onUndo: async (backupToken) => {
-              let map = {};
-              try { map = JSON.parse(backupToken); } catch (_) { return false; }
-              let allOk = true;
-              for (const [avatarId, bId] of Object.entries(map)) {
-                  const ok = await undoPersonaEdit(avatarId, bId);
-                  if (!ok) allOk = false;
+              if (it.preview) {
+                  const prev = document.createElement('div');
+                  prev.className = 'scp-prop-item-preview';
+                  prev.textContent = it.preview;
+                  row.appendChild(prev);
               }
-              if (allOk) toastr.info('[Persona] Reverted persona changes from backup.', EXT_DISPLAY);
-              return allOk;
-          },
-          onDismiss: () => {
-              const dismissed = [];
-              for (const it of items) {
-                  if (!pendingIds.has(it.id)) continue;
-                  if (it.data.kind === 'create') dismissed.push(it.data.change);
-                  else dismissed.push({ action: 'edit', persona: it.data.persona, ops: [it.data.op] });
+
+              if (it._error) {
+                  const errEl = document.createElement('div');
+                  errEl.className = 'scp-prop-item-err-msg';
+                  errEl.textContent = `⚠ ${it._error}`;
+                  row.appendChild(errEl);
               }
-              if (dismissed.length) logPersonaEditHistory(dismissed, 'Dismissed', msgId);
-              pendingIds.clear();
-              syncPendingToMessage();
-          },
+
+              frag.appendChild(row);
+          }
+          listEl.appendChild(frag);
+          _updateSummary();
+      };
+
+      collapseBtn.addEventListener('click', () => {
+          collapsed = !collapsed;
+          bodyWrap.style.display = collapsed ? 'none' : '';
+          collapseBtn.textContent = collapsed ? '▸' : '▾';
       });
 
-      card.style.margin = '8px 0 0 0';
-      const body = msgEl.querySelector('.scp-msg-body');
-      if (body) body.insertBefore(card, body.querySelector('.scp-swipe-bar'));
-      else msgEl.after(card);
-      bringWindowToFront();
-  }
+      selAllBtn.addEventListener('click', () => {
+          for (const it of _getVisibleItems()) it._selected = true;
+          _renderList();
+      });
+      selNoneBtn.addEventListener('click', () => {
+          for (const it of _getVisibleItems()) it._selected = false;
+          _renderList();
+      });
 
-  // Indices of the last `depth` messages; never negative when the chat is shorter than depth.
-  function _lastIndices(total, depth) {
-      if (depth <= 0) return [];
-      const start = Math.max(0, total - depth);
-      return Array.from({ length: total - start }, (_, i) => start + i);
-  }
+      dismissBtn.addEventListener('click', () => {
+          if (onDismiss) onDismiss();
+          card.remove();
+      });
 
-  function buildChatEditAIInstructions(settings) {
-      if (!settings.chatEditAIEnabled) return '';
-      const ctx = SillyTavern.getContext();
-      const stMsgs = ctx.chat || [];
-      const chatDisplayName = ctx.chatMetadata?.name || (typeof window.chat_file_name === 'string' ? window.chat_file_name : '') || 'unknown';
-      const depth = Math.max(0, parseInt(settings.contextDepth) || 0);
-      let slice;
-      try {
-          const sess = getCurrentSession();
-          const picked = sess.pickedChatIndices;
-          if (picked && picked.length > 0) {
-              slice = picked.filter(i => i >= 0 && i < stMsgs.length);
-          } else {
-              slice = _lastIndices(stMsgs.length, depth);
-          }
-      } catch(_) {
-          slice = _lastIndices(stMsgs.length, depth);
-      }
-      const activeChatIds = slice.map(i => `#${i}`).join(', ') || 'none';
-      const base = (settings.chatEditPrompt || DEFAULT_CHAT_EDIT_DIRECTIVE.trim())
-          .replace('{{chat_edit_format}}', CHAT_EDIT_FORMAT_BLOCK)
-          .replace('{{active_chat_ids}}', activeChatIds);
-      const chatNameNote = `\nCurrent chat name: "${chatDisplayName}"`;
-      return `<chat_messages_editing>\n${base}${chatNameNote}\n</chat_messages_editing>`;
-  }
+      applyBtn.addEventListener('click', async () => {
+          if (applying) return;
+          const selected = activeItems.filter(it => it._selected);
+          if (!selected.length) return;
+          applying = true;
+          applyBtn.disabled = true;
+          applyBtn.textContent = 'Applying…';
 
-  function parseChatChangesFromText(text) {
-      let raw = null;
-      const strict = text.match(/```chat-changes\s*([\s\S]*?)```/);
-      if (strict) { raw = strict[1].trim(); }
-      else {
-          const open = text.match(/```chat-changes\s*([\s\S]*?)(?=```|$)/);
-          if (open) raw = open[1].trim();
-      }
-      if (!raw) return null;
-      try {
-          const data = JSON.parse(raw);
-          if (Array.isArray(data.changes)) return _sanitizeChatChanges(data.changes);
-      } catch (_) {}
-      try {
-          const data = JSON.parse(_repairJSON(raw));
-          if (Array.isArray(data.changes)) return _sanitizeChatChanges(data.changes);
-      } catch (_) {}
-      return null;
-  }
-
-  function _sanitizeChatChanges(changes) {
-      if (!Array.isArray(changes)) return null;
-      const valid = [];
-      for (const c of changes) {
-          if (!c || typeof c !== 'object') continue;
-          if (!['replace', 'overwrite', 'prepend', 'append', 'bulk_replace', 'regex', 'delete', 'add', 'hide', 'unhide', 'rename_chat'].includes(c.action)) continue;
-
-          if (c.action === 'rename_chat') {
-              if (!c.name?.trim()) continue;
-              valid.push(c);
-              continue;
-          }
-
-          if (c.msg_indices !== undefined) {
-              if (typeof c.msg_indices === 'string') {
-                  c.msg_indices = c.msg_indices.split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n));
-              }
-              if (!Array.isArray(c.msg_indices) || !c.msg_indices.length) delete c.msg_indices;
-              else c.msg_indices = [...new Set(c.msg_indices)].sort((a, b) => a - b);
-          }
-
-          if (c.action === 'add') {
-              if (!c.role) c.role = 'assistant';
-              if (c.msg_index === undefined) c.msg_index = 99999;
-          } else if (c.action === 'bulk_replace' || c.action === 'hide' || c.action === 'unhide') {
-              if (c.action === 'bulk_replace' && (!Array.isArray(c.replacements) || (!Array.isArray(c.msg_range) && !Array.isArray(c.msg_indices)))) continue;
-              if (c.action === 'bulk_replace') {
-                  c.replacements = c.replacements.map(r => {
-                      if (typeof r === 'object') {
-                          r.search = r.search || r.anchor;
-                          if (r.search !== undefined) return r;
-                      }
-                      return null;
-                  }).filter(Boolean);
-              }
-          } else {
-              if (c.msg_index === undefined && c.msg_id === undefined && c.msg_range === undefined && !c.msg_indices) continue;
-          }
-          if (c.action === 'replace' && Array.isArray(c.patches)) {
-              c.patches = c.patches.map(p => {
-                  if (typeof p === 'object') {
-                      p.search = p.search || p.anchor;
-                      if (p.search !== undefined) return p;
-                  }
-                  return null;
-              }).filter(Boolean);
-          }
-          valid.push(c);
-      }
-      return valid.length ? valid : null;
-  }
-
-  function stripChatChangesBlock(text) {
-      return text.replace(/```chat-changes[\s\S]*?```/g, '').replace(/```chat-changes[\s\S]*/g, '').trim();
-  }
-
-  function reconstructChatChangesBlock(pendingChanges) {
-      if (!pendingChanges.length) return '';
-      return '```chat-changes\n{"changes": ' + JSON.stringify(pendingChanges, null, 2) + '}\n```';
-  }
-
-  function _resolveStMsgByIndexOrId(change) {
-      const ctx = SillyTavern.getContext();
-      const msgs = ctx.chat || [];
-      if (typeof change.msg_index === 'number') {
-          if (change.msg_index >= 0 && change.msg_index < msgs.length) {
-              return { idx: change.msg_index, msg: msgs[change.msg_index] };
-          }
-      }
-      return null;
-  }
-
-  async function _saveChatMessage(ctx, idx, msg) {
-      try {
-          if (typeof ctx.saveChat === 'function') await ctx.saveChat();
-          else if (typeof window.saveChat === 'function') await window.saveChat();
-          const es = ctx.eventSource || window.eventSource;
-          const et = ctx.event_types || window.event_types;
-          if (es && et?.MESSAGE_UPDATED) {
-              es.emit(et.MESSAGE_UPDATED, idx);
-          }
-      } catch(e) { console.warn('[ChatEdit] Save error:', e); }
-  }
-
-  async function _saveChatAfterDelete(ctx) {
-      try {
-          if (typeof ctx.saveChat === 'function') await ctx.saveChat();
-          else if (typeof window.saveChat === 'function') await window.saveChat();
-      } catch(e) {}
-  }
-
-  function _refreshSTChatDOM(ctx) {
-      try {
-          const es = ctx.eventSource || window.eventSource;
-          const et = ctx.event_types || window.event_types;
-          if (es && et?.CHAT_CHANGED) es.emit(et.CHAT_CHANGED);
-          if (typeof window.printMessages === 'function') window.printMessages();
-          else if (typeof ctx.printMessages === 'function') ctx.printMessages();
-      } catch(_) {}
-  }
-
-  async function logChatEditHistory$1(changes, statusStr, afterMsgId = null) {
-      if (!changes?.length) return;
-      try {
-          const session = getCurrentSession();
-          const icon = statusStr === 'Applied' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
-          const actionText = statusStr === 'Applied' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED');
-          
-          const newLines = changes.map(c => {
-              let target = `\`#${escHtml(c.msg_index ?? c.msg_id ?? '?')}\``;
-              if (c.msg_range && Array.isArray(c.msg_range)) target = `[${c.msg_range[0]}–${c.msg_range[1]}]`;
-              if (Array.isArray(c.msg_indices) && c.msg_indices.length) target = `[${c.msg_indices.join(', ')}]`;
-              let extras = c.affectedCount !== undefined ? ` (${c.affectedCount} affected)` : '';
-              return `${icon} **${actionText}**: \`${escHtml(c.action)}\` on message ${target}${extras}`;
-          });
-          
-          const uiChatMod = await Promise.resolve().then(function () { return uiChat; });
-          if (afterMsgId && uiChatMod.addHistoryToSwipe(afterMsgId, newLines)) return;
-
-          const histText = `**System Notification** — Chat message edits:\n${newLines.join('\n')}`;
-          const msg = addMessage(session, 'system', histText, { isChatEditHistory: true, isLBHistory: true, appliedLines: [...newLines] });
-          
-          const lbUiMod = await Promise.resolve().then(function () { return featureLorebookUi; });
-          if (lbUiMod.appendLBHistoryEl) {
-              lbUiMod.appendLBHistoryEl(msg);
-          }
-      } catch(_) {}
-  }
-
-  async function applyChatChanges(changes, afterMsgId = null) {
-      const ctx = SillyTavern.getContext();
-      const msgs = ctx.chat;
-      if (!msgs) { toastr.error('[ChatEdit] No active chat.', EXT_DISPLAY); return; }
-      const successLog = [];
-
-      for (const change of changes) {
           try {
-              if (change.action === 'rename_chat') {
-                  const newName = change.name.trim();
-                  const ctx2 = SillyTavern.getContext();
-                  const oldFileName = window.chat_file_name;
-                  
-                  try {
-                      if (typeof ctx2.executeSlashCommandsWithOptions === 'function') {
-                          await ctx2.executeSlashCommandsWithOptions(`/renamechat ${newName}`);
-                      }
-                      
-                      if (window.chat_file_name && window.chat_file_name !== oldFileName) {
-                          const sess = getCurrentSession();
-                          if (sess && sess.stChatId === oldFileName) {
-                              sess.stChatId = window.chat_file_name;
+              const res = await onApply(selected);
+              const appliedList = Array.isArray(res?.applied) ? res.applied : [];
+              const failedList = Array.isArray(res?.failed) ? res.failed : [];
+              const backupId = res?.backupId || null;
+
+              const appliedKeys = new Set(appliedList.map(a => a.item?._key));
+              const failedMap = new Map(failedList.map(f => [f.item?._key, f.error || 'Failed to apply']));
+
+              // Retain unselected items AND failed items (with error banners) so nothing is silently lost.
+              activeItems = activeItems
+                  .filter(it => !appliedKeys.has(it._key))
+                  .map(it => failedMap.has(it._key) ? { ...it, _error: failedMap.get(it._key), _selected: true } : it);
+
+              // Show result + 1-click Undo banner when anything was applied
+              if (appliedList.length > 0) {
+                  resultBanner.style.display = 'flex';
+                  resultBanner.innerHTML = '';
+                  const msgSpan = document.createElement('span');
+                  msgSpan.className = 'scp-prop-result-text';
+                  msgSpan.textContent = `✓ Applied ${appliedList.length} change${appliedList.length === 1 ? '' : 's'}${failedList.length ? ` (${failedList.length} failed — kept below)` : ''}.`;
+                  resultBanner.appendChild(msgSpan);
+
+                  if (backupId && onUndo) {
+                      const undoBtn = document.createElement('button');
+                      undoBtn.className = 'scp-prop-btn scp-prop-btn-undo';
+                      undoBtn.textContent = undoLabel;
+                      undoBtn.addEventListener('click', async () => {
+                          undoBtn.disabled = true;
+                          undoBtn.textContent = 'Undoing…';
+                          const ok = await onUndo(backupId);
+                          if (ok) {
+                              msgSpan.textContent = '↺ Changes undone and previous state restored.';
+                              undoBtn.remove();
+                          } else {
+                              undoBtn.disabled = false;
+                              undoBtn.textContent = 'Undo failed — retry';
                           }
-                      }
-                      
-                      if (ctx2.chatMetadata) {
-                          ctx2.chatMetadata.name = newName;
-                      }
-                      successLog.push(change);
-                  } catch(e) {
-                      console.error('[ChatEdit] Error renaming chat', e);
+                      });
+                      resultBanner.appendChild(undoBtn);
                   }
-                  continue;
-              }
-              if (change.action === 'hide' || change.action === 'unhide') {
-                  const cmd = change.action === 'hide' ? '/hide' : '/unhide';
-                  if (Array.isArray(change.msg_indices) && change.msg_indices.length) {
-                      const valid = change.msg_indices.filter(i => i >= 0 && i < msgs.length);
-                      if (typeof ctx.executeSlashCommandsWithOptions === 'function') {
-                          for (const idx of valid) {
-                              await ctx.executeSlashCommandsWithOptions(`${cmd} ${idx}-${idx}`);
-                          }
-                      }
-                      successLog.push({ ...change, affectedCount: valid.length });
-                  } else {
-                      let startIdx = 0, endIdx = msgs.length - 1;
-                      if (Array.isArray(change.msg_range)) {
-                          startIdx = change.msg_range[0]; endIdx = change.msg_range[1];
-                      } else if (change.msg_index !== undefined) {
-                          startIdx = change.msg_index; endIdx = change.msg_index;
-                      }
-                      if (typeof ctx.executeSlashCommandsWithOptions === 'function') {
-                          await ctx.executeSlashCommandsWithOptions(`${cmd} ${startIdx}-${endIdx}`);
-                      }
-                      successLog.push({ ...change, affectedCount: endIdx - startIdx + 1 });
-                  }
-                  continue;
               }
 
-              if (change.action === 'add') {
-                  const isSys = change.role === 'system';
-                  const isUser = change.role === 'user';
-                  const newMsg = {
-                      name: isSys ? 'System' : (isUser ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')),
-                      is_user: isUser,
-                      is_system: isSys,
-                      send_date: Date.now(),
-                      mes: change.content || '',
-                      extra: {}
-                  };
-                  let insertIdx = msgs.length;
-                  if (typeof change.msg_index === 'number' && change.msg_index >= 0) {
-                      insertIdx = Math.min(change.msg_index, msgs.length);
-                  }
-                  msgs.splice(insertIdx, 0, newMsg);
-                  await _saveChatAfterDelete(ctx);
-                  successLog.push(change);
-                  continue;
+              if (activeItems.length === 0) {
+                  bodyWrap.style.display = 'none';
+                  collapseBtn.style.display = 'none';
+                  summaryBadge.textContent = 'Applied';
+              } else {
+                  _renderFilterBar();
+                  _renderList();
               }
-
-              if (change.action === 'bulk_replace' || change.action === 'regex') {
-                  let targetIndices = [];
-                  if (Array.isArray(change.msg_indices) && change.msg_indices.length) {
-                      targetIndices = change.msg_indices.filter(i => i >= 0 && i < msgs.length);
-                  } else {
-                      let startIdx = 0, endIdx = msgs.length - 1;
-                      if (Array.isArray(change.msg_range)) {
-                          startIdx = change.msg_range[0]; endIdx = change.msg_range[1];
-                      } else if (change.msg_index !== undefined) {
-                          startIdx = change.msg_index; endIdx = change.msg_index;
-                      }
-                      for (let i = Math.max(0, startIdx); i <= Math.min(msgs.length - 1, endIdx); i++) targetIndices.push(i);
-                  }
-
-                  let affected = 0;
-                  for (const i of targetIndices) {
-                      const msg = msgs[i];
-                      let content = msg.mes || '';
-                      let changed = false;
-
-                      if (change.action === 'bulk_replace') {
-                          for (const rp of (change.replacements || [])) {
-                              if (!rp.search && !rp.anchor) continue;
-                              const { result, matched } = applyBulkReplacement(content, rp.search || rp.anchor, rp.replace || '');
-                              if (matched) { content = result; changed = true; }
-                          }
-                      } else if (change.action === 'regex') {
-                          try {
-                              const m = (change.regex || '').match(/^\/([\s\S]+)\/([a-z]*)$/i);
-                              const re = m ? new RegExp(m[1], m[2]) : new RegExp(change.regex, 'g');
-                              re.lastIndex = 0;
-                              if (re.test(content)) {
-                                  content = content.replace(re, change.replace || '');
-                                  changed = true;
-                              }
-                          } catch(e) { toastr.error(`[ChatEdit] Invalid regex: ${change.regex}`, EXT_DISPLAY); }
-                      }
-
-                      if (changed) {
-                          msg.mes = content;
-                          await _saveChatMessage(ctx, i, msg);
-                          affected++;
-                      }
-                  }
-                  successLog.push({ ...change, affectedCount: affected });
-                  continue;
-              }
-
-              if (Array.isArray(change.msg_indices) && change.msg_indices.length) {
-                  let allSuccess = true;
-                  const sortedIndices = [...change.msg_indices].sort((a, b) =>
-                      change.action === 'delete' ? b - a : a - b
-                  );
-                  for (const idx of sortedIndices) {
-                      if (idx < 0 || idx >= msgs.length) {
-                          toastr.warning(`[ChatEdit] Message #${idx} not found`, EXT_DISPLAY, { timeOut: 6000 });
-                          allSuccess = false; continue;
-                      }
-                      const msg = msgs[idx];
-                      if (change.action === 'delete') {
-                          msgs.splice(idx, 1);
-                          await _saveChatAfterDelete(ctx);
-                          continue;
-                      }
-                      let content = msg.mes || '';
-                      if (change.action === 'overwrite') {
-                          content = change.content || '';
-                      } else if (change.action === 'prepend') {
-                          content = (change.content || '') + content;
-                      } else if (change.action === 'append') {
-                          content = content + (change.content || '');
-                      } else if (change.action === 'replace') {
-                          let matched = true;
-                          for (const patch of (change.patches || [])) {
-                              const { result, matched: m } = applySearchReplaceToField(content, patch.search || patch.anchor || '', patch.replace || '');
-                              if (!m) { toastr.warning(`[ChatEdit] ANCHOR not found in #${idx}: "${(patch.search || patch.anchor || '').slice(0, 60)}"`, EXT_DISPLAY, { timeOut: 8000 }); matched = false; break; }
-                              content = result;
-                          }
-                          if (!matched) { allSuccess = false; continue; }
-                      }
-                      msg.mes = content;
-                      await _saveChatMessage(ctx, idx, msg);
-                  }
-                  if (allSuccess) successLog.push(change);
-                  continue;
-              }
-
-              const resolved = _resolveStMsgByIndexOrId(change);
-              if (!resolved) {
-                  toastr.warning(`[ChatEdit] Message not found: Index ${change.msg_index ?? change.msg_id}`, EXT_DISPLAY, { timeOut: 6000 });
-                  continue;
-              }
-              const { idx, msg } = resolved;
-
-              if (change.action === 'delete') {
-                  msgs.splice(idx, 1);
-                  if (typeof ctx.deleteMessage === 'function') ctx.deleteMessage(idx);
-                  else await _saveChatAfterDelete(ctx);
-                  successLog.push(change);
-                  continue;
-              }
-
-              let content = msg.mes || '';
-              if (change.action === 'overwrite') {
-                  content = change.content || '';
-              } else if (change.action === 'prepend') {
-                  content = (change.content || '') + content;
-              } else if (change.action === 'append') {
-                  content = content + (change.content || '');
-              } else if (change.action === 'replace') {
-                  let allMatched = true;
-                  for (const patch of (change.patches || [])) {
-                      const { result, matched } = applySearchReplaceToField(content, patch.search || patch.anchor || '', patch.replace || '');
-                      if (!matched) {
-                          toastr.warning(`[ChatEdit] ANCHOR not found in message ${change.msg_index ?? change.msg_id}: "${(patch.search || patch.anchor || '').slice(0, 60)}"`, EXT_DISPLAY, { timeOut: 8000 });
-                          allMatched = false; break;
-                      }
-                      content = result;
-                  }
-                  if (!allMatched) continue;
-              }
-              msg.mes = content;
-              await _saveChatMessage(ctx, idx, msg);
-              successLog.push(change);
-          } catch (e) {
-              console.error(`[ST-Copilot-Debug] ChatEdit Failed:`, e);
-              toastr.error(`[ChatEdit] Failed on change: ${e.message}`, EXT_DISPLAY, { timeOut: 10000 });
+          } catch (err) {
+              resultBanner.style.display = 'flex';
+              resultBanner.innerHTML = `<span class="scp-prop-result-text scp-prop-result-err">⚠ ${escHtml(err?.message || String(err))}</span>`;
+          } finally {
+              applying = false;
+              _updateSummary();
           }
-      }
+      });
 
-      if (successLog.length > 0) {
-          setTimeout(() => _refreshSTChatDOM(ctx), 100);
-          await logChatEditHistory$1(successLog, 'Applied', afterMsgId);
-          toastr.success(`[ChatEdit] ${successLog.length} change(s) applied.`, EXT_DISPLAY);
-      }
+      _renderFilterBar();
+      _renderList();
+      return card;
   }
 
-  var featureChateditEngine = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    _refreshSTChatDOM: _refreshSTChatDOM,
-    _resolveStMsgByIndexOrId: _resolveStMsgByIndexOrId,
-    _sanitizeChatChanges: _sanitizeChatChanges,
-    _saveChatAfterDelete: _saveChatAfterDelete,
-    _saveChatMessage: _saveChatMessage,
-    applyChatChanges: applyChatChanges,
-    buildChatEditAIInstructions: buildChatEditAIInstructions,
-    logChatEditHistory: logChatEditHistory$1,
-    parseChatChangesFromText: parseChatChangesFromText,
-    reconstructChatChangesBlock: reconstructChatChangesBlock,
-    stripChatChangesBlock: stripChatChangesBlock
-  });
+  async function _getCaptionViaExtension(file) {
+      const ctx = SillyTavern.getContext();
+      try {
+          const captionMod = await import('/scripts/extensions/image-captioning/index.js').catch(() => null);
+          if (captionMod && typeof captionMod.getCaptionForFile === 'function') {
+              const caption = await captionMod.getCaptionForFile(file, null, true);
+              return caption || '';
+          }
+      } catch (_) {}
+      try {
+          const dataUrl = await _fileToDataUrl(file);
+          const base64 = dataUrl.split(',')[1];
+          const res = await fetch('/api/extra/caption', {
+              method: 'POST',
+              headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
+              body: JSON.stringify({ image: base64 }),
+          });
+          if (res.ok) {
+              const data = await res.json();
+              return data.caption || '';
+          }
+      } catch (_) {}
+      return '';
+  }
 
   // Editing of SillyTavern Chat Completion presets attached to a Copilot message.
   //
@@ -10549,6 +9611,5734 @@ ${PRESET_CHANGES_FORMAT}
       }
       try { JSON.parse(JSON.stringify(data)); } catch (_) { problems.push('Not serializable'); }
       return problems;
+  }
+
+  function _attachmentId() { 
+      return `att_${Date.now()}_${Math.random().toString(36).slice(2,6)}`; 
+  }
+
+  async function _processAttachmentsBeforeSend(atts, isPreview = false) {
+      const s = getSettings();
+      const mode = s.imageAnalysisMode || 'direct';
+      const processed = [];
+      for (const a of atts) {
+          if (a.isImage && mode === 'caption') {
+              if (isPreview) {
+                  processed.push({ ...a, sendAsText: true, textContent: `[Image "${a.name}" (caption will be generated on send)]` });
+              } else {
+                  let cap = await _getCaptionViaExtension(a.file).catch((e)=>{
+                      console.warn("[ST-Copilot] Captioning error:", e);
+                      _dbgAdd('IMAGE_CAPTIONING_SERVICE_MISSING', { name: a.name });
+                      return '';
+                  });
+                  if (!cap) toastr.warning(`Captioning failed for ${a.name}`, EXT_DISPLAY);
+                  processed.push({
+                      ...a,
+                      sendAsText: true,
+                      textContent: cap ? `[Image "${a.name}" caption: ${cap}]` : `[Image "${a.name}" (captioning failed)]`
+                  });
+              }
+          } else if (!a.isImage) {
+              let text = a.textContent;
+              if (!text && a.file) {
+                  try { text = await a.file.text(); } catch(e) { text = '(binary data or read error)'; }
+              }
+              const preset = /\.json$/i.test(a.name || '') || /json/i.test(a.type || '') ? detectChatCompletionPreset(text) : null;
+              if (preset) {
+                  // The raw file is never sent. The model gets an outline of the session's working
+                  // copy in the system prompt and edits it through preset-changes operations.
+                  processed.push({
+                      ...a, isPreset: true, sendAsText: true,
+                      textContent: `[Attached SillyTavern Chat Completion preset "${a.name}". It is loaded as this session's working copy and outlined in <attached_preset>; edit it with a preset-changes block.]`,
+                      presetPayload: { fileName: a.name, data: preset.data, format: preset.format },
+                  });
+                  continue;
+              }
+              processed.push({ ...a, isTextFile: true, sendAsText: true, textContent: text });
+          } else {
+              processed.push({ ...a });
+          }
+      }
+      return processed;
+  }
+
+  function _mergeContent(baseText, atts) {
+      if (!atts || !atts.length) return baseText;
+      // Attachment text is wrapped as verbatim so macro/outlet expansion never touches it.
+      const textParts = atts.filter(a => a.textContent).map(a => protectVerbatim(
+          a.isTextFile || !a.sendAsText ? `[Attached file "${a.name}"]\n${a.textContent}\n[End of attached file "${a.name}"]` : a.textContent
+      ));
+      const textPrefix = textParts.join('\n\n');
+      
+      let combinedText = '';
+      if (textPrefix && baseText) combinedText = `${textPrefix}\n\n${baseText}`;
+      else if (textPrefix) combinedText = textPrefix;
+      else combinedText = baseText;
+      
+      const imgBlocks = atts.filter(a => a.isImage && !a.sendAsText).map(a => ({ type: 'image_url', image_url: { url: a.dataUrl } }));
+      
+      if (imgBlocks.length > 0) {
+          return [...imgBlocks, { type: 'text', text: combinedText }];
+      }
+      return combinedText;
+  }
+
+  function _renderAttachmentPreviews() {
+      let previewBar = document.getElementById('scp-attachment-bar');
+      const inputRow = document.querySelector('.scp-input-row');
+      if (!inputRow) return;
+
+      if (!state.pendingAttachments.length) {
+          previewBar?.remove();
+          return;
+      }
+
+      if (!previewBar) {
+          previewBar = document.createElement('div');
+          previewBar.id = 'scp-attachment-bar';
+          previewBar.className = 'scp-attachment-bar';
+          inputRow.parentNode.insertBefore(previewBar, inputRow);
+      }
+      previewBar.innerHTML = '';
+
+      for (const att of state.pendingAttachments) {
+          const item = document.createElement('div');
+          item.className = 'scp-att-item';
+          item.dataset.id = att.id;
+
+          if (att.isImage) {
+              const img = document.createElement('img');
+              img.src = att.dataUrl;
+              img.className = 'scp-att-thumb';
+              img.title = att.name;
+              img.addEventListener('click', () => _openImageLightbox(att));
+              item.appendChild(img);
+          } else {
+              const icon = document.createElement('div');
+              icon.className = 'scp-att-icon';
+              icon.innerHTML = `<i class="fa-solid fa-file"></i>`;
+              icon.title = att.name;
+              item.appendChild(icon);
+              const lbl = document.createElement('div');
+              lbl.className = 'scp-att-label';
+              lbl.textContent = att.name.length > 14 ? att.name.slice(0, 12) + '…' : att.name;
+              item.appendChild(lbl);
+              item.addEventListener('click', () => _openTextLightbox(att));
+          }
+
+          const removeBtn = document.createElement('button');
+          removeBtn.className = 'scp-att-remove';
+          removeBtn.innerHTML = '×';
+          removeBtn.title = 'Remove';
+          removeBtn.addEventListener('click', e => {
+              e.stopPropagation();
+              _dbgAdd('ATTACHMENT_REMOVE', { id: att.id });
+              state.pendingAttachments = state.pendingAttachments.filter(a => a.id !== att.id);
+              _renderAttachmentPreviews();
+              updateMsgCount(getCurrentSession());
+          });
+          item.appendChild(removeBtn);
+          previewBar.appendChild(item);
+      }
+  }
+
+  let _lightboxEl = null;
+  let _lightboxScale = 1;
+  let _lightboxEscHandler = null;
+
+  function _closeLightbox() {
+      if (_lightboxEl) { _lightboxEl.remove(); _lightboxEl = null; }
+      if (_lightboxEscHandler) {
+          document.removeEventListener('keydown', _lightboxEscHandler);
+          _lightboxEscHandler = null;
+      }
+  }
+
+  function _openImageLightbox(att) {
+      _dbgAdd('ATTACHMENT_LIGHTBOX_OPEN', { isImage: true });
+
+      _closeLightbox();
+      _lightboxScale = 1;
+
+      const overlay = document.createElement('div');
+      overlay.className = 'scp-lightbox';
+      _lightboxEl = overlay;
+
+      const img = document.createElement('img');
+      img.src = att.dataUrl;
+      img.className = 'scp-lightbox-img';
+      img.style.transform = `scale(1)`;
+      img.style.transformOrigin = '50% 50%';
+
+      overlay.appendChild(img);
+      document.body.appendChild(overlay);
+
+      img.addEventListener('click', e => {
+          if (_lightboxScale >= 3) { _lightboxScale = 1; }
+          else { _lightboxScale = Math.min(3, _lightboxScale + 1); }
+          const rect = img.getBoundingClientRect();
+          const ox = ((e.clientX - rect.left) / rect.width * 100).toFixed(1);
+          const oy = ((e.clientY - rect.top) / rect.height * 100).toFixed(1);
+          img.style.transformOrigin = `${ox}% ${oy}%`;
+          img.style.transform = `scale(${_lightboxScale})`;
+          img.style.cursor = _lightboxScale > 1 ? 'zoom-out' : 'zoom-in';
+      });
+      overlay.addEventListener('click', e => {
+          if (e.target === overlay) _closeLightbox();
+      });
+      _lightboxEscHandler = e => { if (e.key === 'Escape') _closeLightbox(); };
+      document.addEventListener('keydown', _lightboxEscHandler);
+  }
+
+  async function _openTextLightbox(att) {
+      _dbgAdd('ATTACHMENT_LIGHTBOX_OPEN', { isImage: false });
+
+      _closeLightbox();
+      const overlay = document.createElement('div');
+      overlay.className = 'scp-lightbox';
+      _lightboxEl = overlay;
+      const pre = document.createElement('pre');
+      pre.className = 'scp-lightbox-text';
+      
+      let text = att.textContent;
+      if (!text && att.file) {
+          try { text = await att.file.text(); att.textContent = text; } 
+          catch(e) { text = 'Error reading file.'; }
+      }
+      pre.textContent = text || 'Loading...';
+      
+      overlay.appendChild(pre);
+      document.body.appendChild(overlay);
+      overlay.addEventListener('click', e => { if (e.target === overlay) _closeLightbox(); });
+      _lightboxEscHandler = e => { if (e.key === 'Escape') _closeLightbox(); };
+      document.addEventListener('keydown', _lightboxEscHandler);
+  }
+
+  async function _addAttachments(files) {
+      for (const file of files) {
+          const isImage = file.type.startsWith('image/');
+          let dataUrl = null;
+          if (isImage) {
+              dataUrl = await _fileToDataUrl(file).catch(() => null);
+              if (!dataUrl) continue;
+          }
+          
+          state.pendingAttachments.push({
+              id: _attachmentId(),
+              name: file.name, type: file.type, mimeType: file.type,
+              dataUrl, isImage, file, textContent: null,
+          });
+
+          _dbgAdd('ATTACHMENT_ADD', { name: file.name, type: file.type, size: file.size });
+      }
+      _renderAttachmentPreviews();
+      updateMsgCount(getCurrentSession());
+  }
+
+  function _setupAttachButton() {
+      const btn = document.getElementById('scp-attach-btn');
+      if (!btn) return;
+      btn.addEventListener('click', () => {
+          const inp = document.createElement('input');
+          inp.type = 'file';
+          inp.multiple = true;
+          inp.accept = 'image/*,text/*,.pdf,.json,.txt,.md,.csv,.log,.js,.py,.html,.css';
+          inp.onchange = () => { 
+              if (inp.files?.length) {
+                  const file = inp.files[0];
+                  if (file.size > 25 * 1024 * 1024) _dbgAdd('ATTACHMENT_SIZE_EXCEEDED', { name: file.name, size: file.size });
+                  _addAttachments(Array.from(inp.files)); 
+              }
+          };
+          inp.click();
+      });
+  }
+
+  var featureAttachments = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    _addAttachments: _addAttachments,
+    _attachmentId: _attachmentId,
+    _mergeContent: _mergeContent,
+    _openImageLightbox: _openImageLightbox,
+    _openTextLightbox: _openTextLightbox,
+    _processAttachmentsBeforeSend: _processAttachmentsBeforeSend,
+    _renderAttachmentPreviews: _renderAttachmentPreviews,
+    _setupAttachButton: _setupAttachButton
+  });
+
+  function _getSummaryceptionSummary() {
+      try {
+          const ctx = SillyTavern.getContext();
+          if (ctx.extensionSettings?.summaryception?.enabled === false) return null;
+          const store = ctx.chatMetadata?.summaryception;
+          if (!store || !Array.isArray(store.layers)) return null;
+          const snippets = [];
+          for (let i = store.layers.length - 1; i >= 1; i--) {
+              const layer = store.layers[i];
+              if (layer && layer.length) snippets.push(...layer.map(sn => sn.text).filter(Boolean));
+          }
+          if (store.layers[0] && store.layers[0].length) {
+              snippets.push(...store.layers[0].map(sn => sn.text).filter(Boolean));
+          }
+          if (!snippets.length) return null;
+          const summaryText = snippets.join(' ');
+          const template = ctx.extensionSettings?.summaryception?.injectionTemplate || '<summary>\n{{summary}}\n</summary>';
+          return template.replace('{{summary}}', summaryText).trim();
+      } catch(_) {}
+      return null;
+  }
+
+  // Indices of the last `depth` messages; never negative when the chat is shorter than depth.
+  function _lastIndices(total, depth) {
+      if (depth <= 0) return [];
+      const start = Math.max(0, total - depth);
+      return Array.from({ length: total - start }, (_, i) => start + i);
+  }
+
+  function buildChatEditAIInstructions(settings) {
+      if (!settings.chatEditAIEnabled) return '';
+      const ctx = SillyTavern.getContext();
+      const stMsgs = ctx.chat || [];
+      const chatDisplayName = ctx.chatMetadata?.name || (typeof window.chat_file_name === 'string' ? window.chat_file_name : '') || 'unknown';
+      const depth = Math.max(0, parseInt(settings.contextDepth) || 0);
+      let slice;
+      try {
+          const sess = getCurrentSession();
+          const picked = sess.pickedChatIndices;
+          if (picked && picked.length > 0) {
+              slice = picked.filter(i => i >= 0 && i < stMsgs.length);
+          } else {
+              slice = _lastIndices(stMsgs.length, depth);
+          }
+      } catch(_) {
+          slice = _lastIndices(stMsgs.length, depth);
+      }
+      const activeChatIds = slice.map(i => `#${i}`).join(', ') || 'none';
+      const base = (settings.chatEditPrompt || DEFAULT_CHAT_EDIT_DIRECTIVE.trim())
+          .replace('{{chat_edit_format}}', CHAT_EDIT_FORMAT_BLOCK)
+          .replace('{{active_chat_ids}}', activeChatIds);
+      const chatNameNote = `\nCurrent chat name: "${chatDisplayName}"`;
+      return `<chat_messages_editing>\n${base}${chatNameNote}\n</chat_messages_editing>`;
+  }
+
+  function parseChatChangesFromText(text) {
+      let raw = null;
+      const strict = text.match(/```chat-changes\s*([\s\S]*?)```/);
+      if (strict) { raw = strict[1].trim(); }
+      else {
+          const open = text.match(/```chat-changes\s*([\s\S]*?)(?=```|$)/);
+          if (open) raw = open[1].trim();
+      }
+      if (!raw) return null;
+      try {
+          const data = JSON.parse(raw);
+          if (Array.isArray(data.changes)) return _sanitizeChatChanges(data.changes);
+      } catch (_) {}
+      try {
+          const data = JSON.parse(_repairJSON(raw));
+          if (Array.isArray(data.changes)) return _sanitizeChatChanges(data.changes);
+      } catch (_) {}
+      return null;
+  }
+
+  function _sanitizeChatChanges(changes) {
+      if (!Array.isArray(changes)) return null;
+      const valid = [];
+      for (const c of changes) {
+          if (!c || typeof c !== 'object') continue;
+          if (!['replace', 'overwrite', 'prepend', 'append', 'bulk_replace', 'regex', 'delete', 'add', 'hide', 'unhide', 'rename_chat'].includes(c.action)) continue;
+
+          if (c.action === 'rename_chat') {
+              if (!c.name?.trim()) continue;
+              valid.push(c);
+              continue;
+          }
+
+          if (c.msg_indices !== undefined) {
+              if (typeof c.msg_indices === 'string') {
+                  c.msg_indices = c.msg_indices.split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n));
+              }
+              if (!Array.isArray(c.msg_indices) || !c.msg_indices.length) delete c.msg_indices;
+              else c.msg_indices = [...new Set(c.msg_indices)].sort((a, b) => a - b);
+          }
+
+          if (c.action === 'add') {
+              if (!c.role) c.role = 'assistant';
+              if (c.msg_index === undefined) c.msg_index = 99999;
+          } else if (c.action === 'bulk_replace' || c.action === 'hide' || c.action === 'unhide') {
+              if (c.action === 'bulk_replace' && (!Array.isArray(c.replacements) || (!Array.isArray(c.msg_range) && !Array.isArray(c.msg_indices)))) continue;
+              if (c.action === 'bulk_replace') {
+                  c.replacements = c.replacements.map(r => {
+                      if (typeof r === 'object') {
+                          r.search = r.search || r.anchor;
+                          if (r.search !== undefined) return r;
+                      }
+                      return null;
+                  }).filter(Boolean);
+              }
+          } else {
+              if (c.msg_index === undefined && c.msg_id === undefined && c.msg_range === undefined && !c.msg_indices) continue;
+          }
+          if (c.action === 'replace' && Array.isArray(c.patches)) {
+              c.patches = c.patches.map(p => {
+                  if (typeof p === 'object') {
+                      p.search = p.search || p.anchor;
+                      if (p.search !== undefined) return p;
+                  }
+                  return null;
+              }).filter(Boolean);
+          }
+          valid.push(c);
+      }
+      return valid.length ? valid : null;
+  }
+
+  function stripChatChangesBlock(text) {
+      return text.replace(/```chat-changes[\s\S]*?```/g, '').replace(/```chat-changes[\s\S]*/g, '').trim();
+  }
+
+  function reconstructChatChangesBlock(pendingChanges) {
+      if (!pendingChanges.length) return '';
+      return '```chat-changes\n{"changes": ' + JSON.stringify(pendingChanges, null, 2) + '}\n```';
+  }
+
+  function _resolveStMsgByIndexOrId(change) {
+      const ctx = SillyTavern.getContext();
+      const msgs = ctx.chat || [];
+      if (typeof change.msg_index === 'number') {
+          if (change.msg_index >= 0 && change.msg_index < msgs.length) {
+              return { idx: change.msg_index, msg: msgs[change.msg_index] };
+          }
+      }
+      return null;
+  }
+
+  async function _saveChatMessage(ctx, idx, msg) {
+      try {
+          if (typeof ctx.saveChat === 'function') await ctx.saveChat();
+          else if (typeof window.saveChat === 'function') await window.saveChat();
+          const es = ctx.eventSource || window.eventSource;
+          const et = ctx.event_types || window.event_types;
+          if (es && et?.MESSAGE_UPDATED) {
+              es.emit(et.MESSAGE_UPDATED, idx);
+          }
+      } catch(e) { console.warn('[ChatEdit] Save error:', e); }
+  }
+
+  async function _saveChatAfterDelete(ctx) {
+      try {
+          if (typeof ctx.saveChat === 'function') await ctx.saveChat();
+          else if (typeof window.saveChat === 'function') await window.saveChat();
+      } catch(e) {}
+  }
+
+  function _refreshSTChatDOM(ctx) {
+      try {
+          const es = ctx.eventSource || window.eventSource;
+          const et = ctx.event_types || window.event_types;
+          if (es && et?.CHAT_CHANGED) es.emit(et.CHAT_CHANGED);
+          if (typeof window.printMessages === 'function') window.printMessages();
+          else if (typeof ctx.printMessages === 'function') ctx.printMessages();
+      } catch(_) {}
+  }
+
+  async function logChatEditHistory$1(changes, statusStr, afterMsgId = null) {
+      if (!changes?.length) return;
+      try {
+          const session = getCurrentSession();
+          const icon = statusStr === 'Applied' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
+          const actionText = statusStr === 'Applied' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED');
+          
+          const newLines = changes.map(c => {
+              let target = `\`#${escHtml(c.msg_index ?? c.msg_id ?? '?')}\``;
+              if (c.msg_range && Array.isArray(c.msg_range)) target = `[${c.msg_range[0]}–${c.msg_range[1]}]`;
+              if (Array.isArray(c.msg_indices) && c.msg_indices.length) target = `[${c.msg_indices.join(', ')}]`;
+              let extras = c.affectedCount !== undefined ? ` (${c.affectedCount} affected)` : '';
+              return `${icon} **${actionText}**: \`${escHtml(c.action)}\` on message ${target}${extras}`;
+          });
+          
+          const uiChatMod = await Promise.resolve().then(function () { return uiChat; });
+          if (afterMsgId && uiChatMod.addHistoryToSwipe(afterMsgId, newLines)) return;
+
+          const histText = `**System Notification** — Chat message edits:\n${newLines.join('\n')}`;
+          const msg = addMessage(session, 'system', histText, { isChatEditHistory: true, isLBHistory: true, appliedLines: [...newLines] });
+          
+          const lbUiMod = await Promise.resolve().then(function () { return featureLorebookUi; });
+          if (lbUiMod.appendLBHistoryEl) {
+              lbUiMod.appendLBHistoryEl(msg);
+          }
+      } catch(_) {}
+  }
+
+  async function applyChatChanges(changes, afterMsgId = null) {
+      const ctx = SillyTavern.getContext();
+      const msgs = ctx.chat;
+      if (!msgs) { toastr.error('[ChatEdit] No active chat.', EXT_DISPLAY); return; }
+      const successLog = [];
+
+      for (const change of changes) {
+          try {
+              if (change.action === 'rename_chat') {
+                  const newName = change.name.trim();
+                  const ctx2 = SillyTavern.getContext();
+                  const oldFileName = window.chat_file_name;
+                  
+                  try {
+                      if (typeof ctx2.executeSlashCommandsWithOptions === 'function') {
+                          await ctx2.executeSlashCommandsWithOptions(`/renamechat ${newName}`);
+                      }
+                      
+                      if (window.chat_file_name && window.chat_file_name !== oldFileName) {
+                          const sess = getCurrentSession();
+                          if (sess && sess.stChatId === oldFileName) {
+                              sess.stChatId = window.chat_file_name;
+                          }
+                      }
+                      
+                      if (ctx2.chatMetadata) {
+                          ctx2.chatMetadata.name = newName;
+                      }
+                      successLog.push(change);
+                  } catch(e) {
+                      console.error('[ChatEdit] Error renaming chat', e);
+                  }
+                  continue;
+              }
+              if (change.action === 'hide' || change.action === 'unhide') {
+                  const cmd = change.action === 'hide' ? '/hide' : '/unhide';
+                  if (Array.isArray(change.msg_indices) && change.msg_indices.length) {
+                      const valid = change.msg_indices.filter(i => i >= 0 && i < msgs.length);
+                      if (typeof ctx.executeSlashCommandsWithOptions === 'function') {
+                          for (const idx of valid) {
+                              await ctx.executeSlashCommandsWithOptions(`${cmd} ${idx}-${idx}`);
+                          }
+                      }
+                      successLog.push({ ...change, affectedCount: valid.length });
+                  } else {
+                      let startIdx = 0, endIdx = msgs.length - 1;
+                      if (Array.isArray(change.msg_range)) {
+                          startIdx = change.msg_range[0]; endIdx = change.msg_range[1];
+                      } else if (change.msg_index !== undefined) {
+                          startIdx = change.msg_index; endIdx = change.msg_index;
+                      }
+                      if (typeof ctx.executeSlashCommandsWithOptions === 'function') {
+                          await ctx.executeSlashCommandsWithOptions(`${cmd} ${startIdx}-${endIdx}`);
+                      }
+                      successLog.push({ ...change, affectedCount: endIdx - startIdx + 1 });
+                  }
+                  continue;
+              }
+
+              if (change.action === 'add') {
+                  const isSys = change.role === 'system';
+                  const isUser = change.role === 'user';
+                  const newMsg = {
+                      name: isSys ? 'System' : (isUser ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')),
+                      is_user: isUser,
+                      is_system: isSys,
+                      send_date: Date.now(),
+                      mes: change.content || '',
+                      extra: {}
+                  };
+                  let insertIdx = msgs.length;
+                  if (typeof change.msg_index === 'number' && change.msg_index >= 0) {
+                      insertIdx = Math.min(change.msg_index, msgs.length);
+                  }
+                  msgs.splice(insertIdx, 0, newMsg);
+                  await _saveChatAfterDelete(ctx);
+                  successLog.push(change);
+                  continue;
+              }
+
+              if (change.action === 'bulk_replace' || change.action === 'regex') {
+                  let targetIndices = [];
+                  if (Array.isArray(change.msg_indices) && change.msg_indices.length) {
+                      targetIndices = change.msg_indices.filter(i => i >= 0 && i < msgs.length);
+                  } else {
+                      let startIdx = 0, endIdx = msgs.length - 1;
+                      if (Array.isArray(change.msg_range)) {
+                          startIdx = change.msg_range[0]; endIdx = change.msg_range[1];
+                      } else if (change.msg_index !== undefined) {
+                          startIdx = change.msg_index; endIdx = change.msg_index;
+                      }
+                      for (let i = Math.max(0, startIdx); i <= Math.min(msgs.length - 1, endIdx); i++) targetIndices.push(i);
+                  }
+
+                  let affected = 0;
+                  for (const i of targetIndices) {
+                      const msg = msgs[i];
+                      let content = msg.mes || '';
+                      let changed = false;
+
+                      if (change.action === 'bulk_replace') {
+                          for (const rp of (change.replacements || [])) {
+                              if (!rp.search && !rp.anchor) continue;
+                              const { result, matched } = applyBulkReplacement(content, rp.search || rp.anchor, rp.replace || '');
+                              if (matched) { content = result; changed = true; }
+                          }
+                      } else if (change.action === 'regex') {
+                          try {
+                              const m = (change.regex || '').match(/^\/([\s\S]+)\/([a-z]*)$/i);
+                              const re = m ? new RegExp(m[1], m[2]) : new RegExp(change.regex, 'g');
+                              re.lastIndex = 0;
+                              if (re.test(content)) {
+                                  content = content.replace(re, change.replace || '');
+                                  changed = true;
+                              }
+                          } catch(e) { toastr.error(`[ChatEdit] Invalid regex: ${change.regex}`, EXT_DISPLAY); }
+                      }
+
+                      if (changed) {
+                          msg.mes = content;
+                          await _saveChatMessage(ctx, i, msg);
+                          affected++;
+                      }
+                  }
+                  successLog.push({ ...change, affectedCount: affected });
+                  continue;
+              }
+
+              if (Array.isArray(change.msg_indices) && change.msg_indices.length) {
+                  let allSuccess = true;
+                  const sortedIndices = [...change.msg_indices].sort((a, b) =>
+                      change.action === 'delete' ? b - a : a - b
+                  );
+                  for (const idx of sortedIndices) {
+                      if (idx < 0 || idx >= msgs.length) {
+                          toastr.warning(`[ChatEdit] Message #${idx} not found`, EXT_DISPLAY, { timeOut: 6000 });
+                          allSuccess = false; continue;
+                      }
+                      const msg = msgs[idx];
+                      if (change.action === 'delete') {
+                          msgs.splice(idx, 1);
+                          await _saveChatAfterDelete(ctx);
+                          continue;
+                      }
+                      let content = msg.mes || '';
+                      if (change.action === 'overwrite') {
+                          content = change.content || '';
+                      } else if (change.action === 'prepend') {
+                          content = (change.content || '') + content;
+                      } else if (change.action === 'append') {
+                          content = content + (change.content || '');
+                      } else if (change.action === 'replace') {
+                          let matched = true;
+                          for (const patch of (change.patches || [])) {
+                              const { result, matched: m } = applySearchReplaceToField(content, patch.search || patch.anchor || '', patch.replace || '');
+                              if (!m) { toastr.warning(`[ChatEdit] ANCHOR not found in #${idx}: "${(patch.search || patch.anchor || '').slice(0, 60)}"`, EXT_DISPLAY, { timeOut: 8000 }); matched = false; break; }
+                              content = result;
+                          }
+                          if (!matched) { allSuccess = false; continue; }
+                      }
+                      msg.mes = content;
+                      await _saveChatMessage(ctx, idx, msg);
+                  }
+                  if (allSuccess) successLog.push(change);
+                  continue;
+              }
+
+              const resolved = _resolveStMsgByIndexOrId(change);
+              if (!resolved) {
+                  toastr.warning(`[ChatEdit] Message not found: Index ${change.msg_index ?? change.msg_id}`, EXT_DISPLAY, { timeOut: 6000 });
+                  continue;
+              }
+              const { idx, msg } = resolved;
+
+              if (change.action === 'delete') {
+                  msgs.splice(idx, 1);
+                  if (typeof ctx.deleteMessage === 'function') ctx.deleteMessage(idx);
+                  else await _saveChatAfterDelete(ctx);
+                  successLog.push(change);
+                  continue;
+              }
+
+              let content = msg.mes || '';
+              if (change.action === 'overwrite') {
+                  content = change.content || '';
+              } else if (change.action === 'prepend') {
+                  content = (change.content || '') + content;
+              } else if (change.action === 'append') {
+                  content = content + (change.content || '');
+              } else if (change.action === 'replace') {
+                  let allMatched = true;
+                  for (const patch of (change.patches || [])) {
+                      const { result, matched } = applySearchReplaceToField(content, patch.search || patch.anchor || '', patch.replace || '');
+                      if (!matched) {
+                          toastr.warning(`[ChatEdit] ANCHOR not found in message ${change.msg_index ?? change.msg_id}: "${(patch.search || patch.anchor || '').slice(0, 60)}"`, EXT_DISPLAY, { timeOut: 8000 });
+                          allMatched = false; break;
+                      }
+                      content = result;
+                  }
+                  if (!allMatched) continue;
+              }
+              msg.mes = content;
+              await _saveChatMessage(ctx, idx, msg);
+              successLog.push(change);
+          } catch (e) {
+              console.error(`[ST-Copilot-Debug] ChatEdit Failed:`, e);
+              toastr.error(`[ChatEdit] Failed on change: ${e.message}`, EXT_DISPLAY, { timeOut: 10000 });
+          }
+      }
+
+      if (successLog.length > 0) {
+          setTimeout(() => _refreshSTChatDOM(ctx), 100);
+          await logChatEditHistory$1(successLog, 'Applied', afterMsgId);
+          toastr.success(`[ChatEdit] ${successLog.length} change(s) applied.`, EXT_DISPLAY);
+      }
+  }
+
+  var featureChateditEngine = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    _refreshSTChatDOM: _refreshSTChatDOM,
+    _resolveStMsgByIndexOrId: _resolveStMsgByIndexOrId,
+    _sanitizeChatChanges: _sanitizeChatChanges,
+    _saveChatAfterDelete: _saveChatAfterDelete,
+    _saveChatMessage: _saveChatMessage,
+    applyChatChanges: applyChatChanges,
+    buildChatEditAIInstructions: buildChatEditAIInstructions,
+    logChatEditHistory: logChatEditHistory$1,
+    parseChatChangesFromText: parseChatChangesFromText,
+    reconstructChatChangesBlock: reconstructChatChangesBlock,
+    stripChatChangesBlock: stripChatChangesBlock
+  });
+
+  const VALID_MEMORY_SCOPES = ['global', 'canon', 'character', 'chat', 'session'];
+
+  function genMemoryId() {
+      return 'mem_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+  }
+
+  function getMemories() {
+      const s = getSettings();
+      if (!s.memories || typeof s.memories !== 'object') s.memories = {};
+      return s.memories;
+  }
+
+  function getActiveCanonEntitySets() {
+      const { charId } = getBindingKey();
+      const session = getActiveSession(false);
+      const characters = new Set();
+      const lorebooks = new Set();
+
+      if (charId && charId !== '__home__') characters.add(charId);
+
+      const wsItems = Array.isArray(session?.workspace?.items) ? session.workspace.items : [];
+      for (const it of wsItems) {
+          if (!it || it.mode === 'muted' || !it.id) continue;
+          if (it.type === 'character') characters.add(String(it.id));
+          else if (it.type === 'lorebook') lorebooks.add(String(it.id));
+          else if (it.type === 'lorebook_entry' && it.bookName) lorebooks.add(String(it.bookName));
+      }
+
+      if (Array.isArray(session?.links?.characters)) {
+          session.links.characters.forEach(c => c && characters.add(String(c)));
+      }
+      if (Array.isArray(session?.links?.lorebooks)) {
+          session.links.lorebooks.forEach(b => b && lorebooks.add(String(b)));
+      }
+
+      try {
+          for (const b of getActiveLorebookNames()) {
+              if (b) lorebooks.add(String(b));
+          }
+      } catch (_) {}
+
+      return { characters, lorebooks };
+  }
+
+  function _normalizeLinkedEntities(raw) {
+      const characters = new Set();
+      const lorebooks = new Set();
+
+      const addChar = (val) => {
+          const s = String(val || '').trim();
+          if (!s) return;
+          const resolved = resolveCharacterEntity(s);
+          characters.add(resolved?.avatar || s);
+      };
+      const addBook = (val) => {
+          const s = String(val || '').trim();
+          if (s) lorebooks.add(s);
+      };
+
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          if (Array.isArray(raw.characters)) raw.characters.forEach(addChar);
+          if (Array.isArray(raw.lorebooks)) raw.lorebooks.forEach(addBook);
+      } else if (Array.isArray(raw)) {
+          const knownBooks = new Set(getWorldNames().map(n => String(n).toLowerCase()));
+          for (const item of raw) {
+              const s = String(item || '').trim();
+              if (!s) continue;
+              if (knownBooks.has(s.toLowerCase())) {
+                  const exact = getWorldNames().find(n => String(n).toLowerCase() === s.toLowerCase()) || s;
+                  addBook(exact);
+              } else {
+                  const resolved = resolveCharacterEntity(s);
+                  if (resolved?.avatar) characters.add(resolved.avatar);
+                  else lorebooks.add(s);
+              }
+          }
+      }
+
+      if (characters.size === 0 && lorebooks.size === 0) {
+          const active = getActiveCanonEntitySets();
+          active.characters.forEach(c => characters.add(c));
+          active.lorebooks.forEach(b => lorebooks.add(b));
+      }
+
+      return {
+          characters: [...characters],
+          lorebooks: [...lorebooks],
+      };
+  }
+
+  function getVisibleMemories() {
+      const { charId, chatId } = getBindingKey();
+      const sessionId = getActiveSession(false)?.id || null;
+      const all = Object.values(getMemories());
+      const canonSets = getActiveCanonEntitySets();
+
+      return all.filter(m => {
+          if (m.disabled) return false;
+          if (m.scope === 'global') return true;
+          if (m.scope === 'canon') {
+              const linkedChars = Array.isArray(m.linkedEntities?.characters) ? m.linkedEntities.characters : [];
+              const linkedBooks = Array.isArray(m.linkedEntities?.lorebooks) ? m.linkedEntities.lorebooks : [];
+              if (linkedChars.some(c => canonSets.characters.has(c))) return true;
+              if (linkedBooks.some(b => canonSets.lorebooks.has(b))) return true;
+              if (linkedChars.length === 0 && linkedBooks.length === 0) return m.charId === charId;
+              return false;
+          }
+          if (m.scope === 'character') return m.charId === charId;
+          if (m.scope === 'chat') return m.charId === charId && m.chatId === chatId;
+          if (m.scope === 'session') return m.charId === charId && m.chatId === chatId && m.sessionId === sessionId;
+          return m.charId === charId; // fallback
+      });
+  }
+
+  function addMemory(key, value, scope = 'character', extra = {}) {
+      const { charId, chatId } = getBindingKey();
+      const ctx = SillyTavern.getContext();
+      let charName = charId || 'Unknown Character';
+      if (charId.startsWith('group:')) {
+          const gid = charId.slice(6);
+          charName = ctx.groups?.find(g => String(g.id) === gid)?.name || charId;
+      } else {
+          const ch = ctx.characters?.find(c => c?.avatar === charId) || ctx.characters?.[ctx.characterId];
+          if (ch?.name) charName = ch.name;
+      }
+      const chatName = chatId || 'Unknown Chat';
+      const sessionObj = getCurrentSession();
+      const sessionId = sessionObj?.id;
+      const sessionName = sessionObj?.name || sessionId || 'Unknown Session';
+
+      const normScope = VALID_MEMORY_SCOPES.includes(scope) ? scope : 'character';
+      const id = genMemoryId();
+      const record = {
+          id,
+          key: key.trim(),
+          value: value.trim(),
+          createdAt: Date.now(),
+          scope: normScope,
+          charId, charName,
+          chatId, chatName,
+          sessionId, sessionName,
+          disabled: false,
+      };
+      if (normScope === 'canon') {
+          record.linkedEntities = _normalizeLinkedEntities(extra?.linkedEntities || extra?.entities);
+      }
+      getMemories()[id] = record;
+      saveSettings();
+      updateMemoryDot();
+      return id;
+  }
+
+  function updateMemory(id, key, value, extra = null) {
+      const mem = getMemories()[id];
+      if (!mem) return;
+      mem.key = key.trim();
+      mem.value = value.trim();
+      if (extra && extra.linkedEntities) {
+          mem.linkedEntities = _normalizeLinkedEntities(extra.linkedEntities);
+      }
+      mem.updatedAt = Date.now();
+      saveSettings();
+  }
+
+  function deleteMemory(id) {
+      _dbgAdd('MEM_DELETE', { id });
+      delete getMemories()[id];
+      saveSettings();
+      updateMemoryDot();
+  }
+
+  function clearAllMemories() {
+      _dbgAdd('MEM_CLEAR_ALL');
+      getSettings().memories = {};
+      saveSettings();
+      updateMemoryDot();
+  }
+
+  function updateMemoryDot() {
+      if (typeof document === 'undefined') return;
+      const has = Object.keys(getMemories()).length > 0;
+      document.getElementById('scp-sp-memory-dot')?.style.setProperty('display', has ? '' : 'none');
+  }
+
+  function buildMemoryContextBlock(settings) {
+      const s = settings || getSettings();
+      if (!s.memoryEnabled || !s.memoryInject) return '';
+      const mems = getVisibleMemories();
+      if (!mems.length) return '';
+
+      const lines = mems.map(m => `- [${m.scope.toUpperCase()}][${m.key}]: ${m.value}`).join('\n');
+      return `\n\n<persistent_memory>\nThese are facts about the user and canon that you should remember and reference when relevant:\n${lines}\n</persistent_memory>`;
+  }
+
+  function buildMemoryAIInstructions(settings) {
+      const s = settings || getSettings();
+      if (!s.memoryEnabled) return '';
+      const rawPrompt = s.memoryManagePrompt || DEFAULT_MEMORY_PROMPT;
+
+      const mems = getVisibleMemories();
+      let memsText = 'None';
+      if (mems.length > 0) {
+          const grouped = {};
+          for (const m of mems) {
+              if (!grouped[m.scope]) grouped[m.scope] = [];
+              grouped[m.scope].push(`"${m.key}"`);
+          }
+          memsText = Object.entries(grouped)
+              .map(([scope, keys]) => `- ${scope.toUpperCase()}: ${keys.join(', ')}`)
+              .join('\n');
+      }
+
+      const finalPrompt = rawPrompt
+          .replace('{{memory_format}}', MEMORY_FORMAT_BLOCK)
+          .replace('{{current_memories}}', memsText);
+
+      return '\n\n' + _ensureWrapped(finalPrompt, 'memory_system');
+  }
+
+  function parseMemoryBlockFromText(text) {
+      const re = new RegExp('```memory-update\\s*([\\s\\S]*?)```', 'i');
+      const m = text.match(re);
+      if (!m) return null;
+      try { return JSON.parse(m[1].trim()); } catch (_) {}
+      try { const fixed = m[1].trim().replace(/,\s*]/g, ']').replace(/,\s*}/g, '}'); return JSON.parse(fixed); }
+      catch (_) {
+          _dbgAdd('MEM_AI_UPDATE_BLOCK_FAILED', { raw: m[1] });
+          return null;
+      }
+  }
+
+  function stripMemoryBlock(text) {
+      return text.replace(/```memory-update[\s\S]*?```/gi, '').trim();
+  }
+
+  function processMemoryUpdates(text, msgId) {
+      const s = getSettings();
+      if (!s.memoryEnabled) return;
+      const changes = parseMemoryBlockFromText(text);
+      if (!changes?.length) return;
+      const applied = [];
+      for (const ch of changes) {
+          if (ch.action === 'add' && ch.key && ch.value) {
+              const targetScope = VALID_MEMORY_SCOPES.includes(ch.scope) ? ch.scope : 'character';
+              const mem = getVisibleMemories().find(m => m.scope === targetScope && m.key === ch.key);
+
+              if (mem) {
+                  const newVal = mem.value + '\n' + ch.value;
+                  updateMemory(mem.id, ch.key, newVal);
+                  applied.push({ action: 'update', key: ch.key, value: newVal });
+              } else {
+                  const linkedEntities = ch.linkedEntities || ch.entities || (
+                      (ch.characters || ch.lorebooks) ? { characters: ch.characters || [], lorebooks: ch.lorebooks || [] } : null
+                  );
+                  addMemory(ch.key, ch.value, targetScope, { linkedEntities });
+                  applied.push({ action: 'add', key: ch.key, value: ch.value });
+              }
+          } else if ((ch.action === 'edit' || ch.action === 'update') && ch.scope && ch.key && ch.value) {
+              const mem = getVisibleMemories().find(m => m.scope === ch.scope && m.key === ch.key);
+              if (mem) {
+                  updateMemory(mem.id, ch.key, ch.value);
+                  applied.push({ action: 'update', key: ch.key, value: ch.value });
+              }
+          } else if (ch.action === 'delete' && ch.scope && ch.key) {
+              const mem = getVisibleMemories().find(m => m.scope === ch.scope && m.key === ch.key);
+              if (mem) { applied.push({ action: 'delete', key: mem.key }); deleteMemory(mem.id); }
+          } else {
+              if (ch.action && !['add', 'edit', 'update', 'delete'].includes(ch.action)) {
+                  _dbgAdd('MEM_AI_ACTION_UNKNOWN', { action: ch.action });
+              } else if (ch.scope && !VALID_MEMORY_SCOPES.includes(ch.scope)) {
+                  _dbgAdd('MEM_SCOPE_INVALID', { scope: ch.scope });
+              }
+          }
+      }
+      if (applied.length) {
+          if (s.memoryNotify && typeof document !== 'undefined') showMemoryToast(applied);
+          if (typeof document !== 'undefined' && document.getElementById('scp-sp-pane-memory')?.style.display !== 'none') renderMemoryList();
+      }
+  }
+
+  function showMemoryToast(applied) {
+      const existing = document.querySelector('.scp-memory-toast');
+      if (existing) existing.remove();
+      const toast = document.createElement('div');
+      toast.className = 'scp-memory-toast';
+      const icons = { add: '✦', update: '✎', delete: '✕' };
+      const lines = applied.slice(0, 3).map(a => `${icons[a.action] || '·'} ${escHtml(a.key)}: ${escHtml((a.value || '(deleted)').slice(0, 60))}`).join("\n");
+      const linesHtml = lines.split("\n").join("<br>");
+      toast.innerHTML = `<span class="scp-memory-toast-icon"><i class="fa-solid fa-brain"></i></span><div class="scp-memory-toast-body"><div class="scp-memory-toast-title">Memory Updated (${applied.length})</div><div class="scp-memory-toast-text">${linesHtml}</div></div>`;
+      document.body.appendChild(toast);
+      toast.style.cursor = 'pointer';
+      toast.addEventListener('click', () => {
+          _dbgAdd('MEM_TOAST_DISMISS', { reason: 'click' });
+          toast.remove();
+      });
+      setTimeout(() => {
+          toast.style.animation = 'scp-toast-out 0.25s ease forwards';
+          setTimeout(() => {
+              _dbgAdd('MEM_TOAST_DISMISS', { reason: 'timeout' });
+              toast.remove();
+          }, 260);
+      }, 12000);
+  }
+
+  let _memoryScopeFilter = 'all';
+
+  function renderMemoryList() {
+      const listEl = document.getElementById('scp-sp-memory-list');
+      const emptyEl = document.getElementById('scp-sp-memory-empty');
+      if (!listEl) return;
+
+      const allMemsRaw = Object.values(getMemories()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      listEl.innerHTML = '';
+
+      if (!allMemsRaw.length) {
+          if (emptyEl) emptyEl.style.display = '';
+          return;
+      }
+      if (emptyEl) emptyEl.style.display = 'none';
+
+      // Scope filter pills bar
+      const filterBar = document.createElement('div');
+      filterBar.className = 'scp-mem-scope-filters';
+      const filterOpts = [
+          { id: 'all', label: 'All' },
+          { id: 'global', label: 'Global' },
+          { id: 'canon', label: 'Canon' },
+          { id: 'character', label: 'Character' },
+          { id: 'chat', label: 'Chat' },
+          { id: 'session', label: 'Session' },
+      ];
+      for (const opt of filterOpts) {
+          const cnt = opt.id === 'all' ? allMemsRaw.length : allMemsRaw.filter(m => (m.scope || 'global') === opt.id).length;
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = `scp-prop-pill${_memoryScopeFilter === opt.id ? ' active' : ''}`;
+          btn.textContent = `${opt.label} (${cnt})`;
+          btn.addEventListener('click', () => {
+              _memoryScopeFilter = opt.id;
+              renderMemoryList();
+          });
+          filterBar.appendChild(btn);
+      }
+      listEl.appendChild(filterBar);
+
+      const allMems = _memoryScopeFilter === 'all'
+          ? allMemsRaw
+          : allMemsRaw.filter(m => (m.scope || 'global') === _memoryScopeFilter);
+
+      if (!allMems.length) {
+          const noMatch = document.createElement('div');
+          noMatch.className = 'scp-sp-empty';
+          noMatch.textContent = `No ${_memoryScopeFilter} memories stored.`;
+          listEl.appendChild(noMatch);
+          return;
+      }
+
+      const tree = { global: [], canon: [], characters: {} };
+
+      allMems.forEach(m => {
+          if (m.scope === 'global' || !m.scope) {
+              tree.global.push(m);
+          } else if (m.scope === 'canon') {
+              tree.canon.push(m);
+          } else {
+              const charId = m.charId || 'unknown';
+              if (!tree.characters[charId]) {
+                  tree.characters[charId] = { name: m.charName || charId, memories: [], chats: {} };
+              }
+              const charNode = tree.characters[charId];
+
+              if (m.scope === 'character') {
+                  charNode.memories.push(m);
+              } else {
+                  const chatId = m.chatId || 'unknown';
+                  if (!charNode.chats[chatId]) {
+                      charNode.chats[chatId] = { name: m.chatName || chatId, memories: [], sessions: {} };
+                  }
+                  const chatNode = charNode.chats[chatId];
+
+                  if (m.scope === 'chat') {
+                      chatNode.memories.push(m);
+                  } else if (m.scope === 'session') {
+                      const sessionId = m.sessionId || 'unknown';
+                      if (!chatNode.sessions[sessionId]) {
+                          chatNode.sessions[sessionId] = { name: m.sessionName || sessionId, memories: [] };
+                      }
+                      chatNode.sessions[sessionId].memories.push(m);
+                  }
+              }
+          }
+      });
+
+      const createMemEl = (mem) => {
+          const item = document.createElement('div');
+          item.className = 'scp-memory-item';
+          if (mem.disabled) item.style.opacity = '0.5';
+          item.dataset.id = mem.id;
+
+          const isNew = (Date.now() - (mem.createdAt || 0)) < 5000;
+          if (isNew) {
+              const dot = document.createElement('div');
+              dot.className = 'scp-memory-new-badge';
+              item.appendChild(dot);
+          }
+
+          const timeStr = mem.updatedAt
+              ? `Updated ${new Date(mem.updatedAt).toLocaleString()}`
+              : `Added ${new Date(mem.createdAt || 0).toLocaleString()}`;
+
+          let linkedHtml = '';
+          if (mem.scope === 'canon' && mem.linkedEntities) {
+              const badges = [
+                  ...(mem.linkedEntities.characters || []).map(c => `<span class="scp-mem-entity-tag">🎭 ${escHtml(String(c).replace(/\.[^/.]+$/, ''))}</span>`),
+                  ...(mem.linkedEntities.lorebooks || []).map(b => `<span class="scp-mem-entity-tag">📚 ${escHtml(b)}</span>`),
+              ];
+              if (badges.length) {
+                  linkedHtml = `<div class="scp-mem-entity-tags">${badges.join('')}</div>`;
+              }
+          }
+
+          item.innerHTML += `
+            <div class="scp-memory-item-body">
+                <div class="scp-memory-item-key">${escHtml(mem.key)}</div>
+                <div class="scp-memory-item-val-ph"></div>
+                ${linkedHtml}
+                <div class="scp-memory-item-meta">${escHtml(timeStr)}</div>
+            </div>
+            <div class="scp-memory-item-actions">
+                <button class="scp-memory-item-toggle" title="${mem.disabled ? 'Enable Memory' : 'Disable Memory'}">
+                    <i class="fa-solid ${mem.disabled ? 'fa-toggle-off' : 'fa-toggle-on'}"></i>
+                </button>
+                <button class="scp-memory-item-edit" title="Edit"><i class="fa-solid fa-pen"></i></button>
+                <button class="scp-memory-item-del" title="Delete"><i class="fa-solid fa-trash"></i></button>
+            </div>
+        `;
+          const valEl = document.createElement('div');
+          valEl.className = 'scp-memory-item-val';
+          const isLong = mem.value.length > 120;
+          valEl.textContent = isLong ? mem.value.slice(0, 120) + '…' : mem.value;
+          if (isLong) {
+              valEl.style.cursor = 'pointer';
+              valEl.title = 'Click to expand';
+              let expanded = false;
+              valEl.addEventListener('click', e => {
+                  e.stopPropagation();
+                  expanded = !expanded;
+                  valEl.textContent = expanded ? mem.value : mem.value.slice(0, 120) + '…';
+                  valEl.title = expanded ? 'Click to collapse' : 'Click to expand';
+              });
+          }
+          item.querySelector('.scp-memory-item-val-ph').replaceWith(valEl);
+
+          item.querySelector('.scp-memory-item-toggle').addEventListener('click', e => {
+              e.stopPropagation();
+              mem.disabled = !mem.disabled;
+              _dbgAdd('MEM_TOGGLE_DISABLE', { id: mem.id, disabled: mem.disabled });
+              saveSettings();
+              renderMemoryList();
+          });
+
+          item.querySelector('.scp-memory-item-edit').addEventListener('click', async e => {
+              e.stopPropagation();
+              await editMemoryDialog(mem.id);
+          });
+
+          item.querySelector('.scp-memory-item-del').addEventListener('click', async e => {
+              e.stopPropagation();
+              const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Memory', message: `Delete memory "${mem.key}"?` });
+              if (!ok) return;
+              deleteMemory(mem.id);
+              renderMemoryList();
+          });
+          return item;
+      };
+
+      const buildDetails = (title, icon, contentEls, open = false) => {
+          if (!contentEls || contentEls.length === 0) return null;
+          const det = document.createElement('details');
+          det.className = 'scp-mem-tree-details';
+          if (open) det.open = true;
+          const sum = document.createElement('summary');
+          sum.className = 'scp-mem-tree-summary';
+          sum.innerHTML = `<i class="fa-solid fa-${icon}"></i> ${escHtml(title)}`;
+          const content = document.createElement('div');
+          content.className = 'scp-mem-tree-content';
+          contentEls.forEach(el => content.appendChild(el));
+          det.appendChild(sum);
+          det.appendChild(content);
+          return det;
+      };
+
+      if (tree.global.length > 0) {
+          const globDet = buildDetails('Global', 'globe', tree.global.map(createMemEl), true);
+          if (globDet) listEl.appendChild(globDet);
+      }
+
+      if (tree.canon.length > 0) {
+          const canonDet = buildDetails('Canon / Shared Worlds', 'layer-group', tree.canon.map(createMemEl), true);
+          if (canonDet) listEl.appendChild(canonDet);
+      }
+
+      const charKeys = Object.keys(tree.characters);
+      if (charKeys.length > 0) {
+          const charContent = [];
+
+          charKeys.forEach(charId => {
+              const cNode = tree.characters[charId];
+              const nodeContent = [];
+
+              cNode.memories.forEach(m => nodeContent.push(createMemEl(m)));
+
+              const chatKeys = Object.keys(cNode.chats);
+              if (chatKeys.length > 0) {
+                  const chatsWrapper = [];
+                  chatKeys.forEach(chatId => {
+                      const chatNode = cNode.chats[chatId];
+                      const chatContent = [];
+                      chatNode.memories.forEach(m => chatContent.push(createMemEl(m)));
+
+                      const sessKeys = Object.keys(chatNode.sessions);
+                      if (sessKeys.length > 0) {
+                          const sessWrapper = [];
+                          sessKeys.forEach(sessId => {
+                              const sNode = chatNode.sessions[sessId];
+                              const sEls = sNode.memories.map(createMemEl);
+                              const sDet = buildDetails(sNode.name, 'bolt', sEls);
+                              if (sDet) sessWrapper.push(sDet);
+                          });
+                          if (sessWrapper.length > 0) {
+                              const sMainDet = buildDetails('Sessions', 'layer-group', sessWrapper);
+                              if (sMainDet) chatContent.push(sMainDet);
+                          }
+                      }
+
+                      const cDet = buildDetails(chatNode.name, 'comments', chatContent);
+                      if (cDet) chatsWrapper.push(cDet);
+                  });
+
+                  if (chatsWrapper.length > 0) {
+                      const cMainDet = buildDetails('Chats', 'folder', chatsWrapper);
+                      if (cMainDet) nodeContent.push(cMainDet);
+                  }
+              }
+
+              const charDet = buildDetails(cNode.name, 'user', nodeContent, true);
+              if (charDet) charContent.push(charDet);
+          });
+
+          const charsMainDet = buildDetails('Characters', 'users', charContent, true);
+          if (charsMainDet) listEl.appendChild(charsMainDet);
+      }
+  }
+
+  async function editMemoryDialog(id) {
+      const mem = id ? getMemories()[id] : null;
+      const isNew = !id;
+      const activeSets = getActiveCanonEntitySets();
+      const initialChars = mem?.linkedEntities?.characters || [...activeSets.characters];
+      const initialBooks = mem?.linkedEntities?.lorebooks || [...activeSets.lorebooks];
+
+      const result = await new Promise(resolve => {
+          const overlay = document.createElement('div');
+          overlay.className = 'scp-dialog-overlay';
+
+          const scopeOptions = [
+              { val: 'global', text: 'Global (All chats & sessions)' },
+              { val: 'canon', text: 'Canon (Shared across linked characters & lorebooks)' },
+              { val: 'character', text: 'Character (All chats with this character)' },
+              { val: 'chat', text: 'Chat (Only this specific chat)' },
+              { val: 'session', text: 'Session (Only this Copilot session)' },
+          ];
+          const currentScope = mem?.scope || 'character';
+
+          const scopeHtml = scopeOptions.map(o => `<option value="${o.val}" ${currentScope === o.val ? 'selected' : ''}>${o.text}</option>`).join('');
+
+          overlay.innerHTML = `<div class="scp-dialog-box">
+<div class="scp-dialog-title">${isNew ? 'Add Memory' : 'Edit Memory'}</div>
+<div class="scp-dialog-msg">Category / Key:</div>
+<input type="text" class="scp-dialog-input" id="scp-mem-key-inp" placeholder="e.g. Preferences, World Rules, Timeline..." value="${escHtml(mem?.key || '')}">
+<div class="scp-dialog-msg" style="margin-top:4px">Value:</div>
+<textarea class="scp-dialog-input" id="scp-mem-val-inp" rows="3" placeholder="What to remember..." style="height:auto;resize:vertical;margin-bottom:10px;">${escHtml(mem?.value || '')}</textarea>
+<div class="scp-dialog-msg" style="margin-top:4px">Scope:</div>
+<select class="scp-dialog-input" id="scp-mem-scope-inp" style="margin-bottom:10px;">
+${scopeHtml}
+</select>
+<div id="scp-mem-canon-wrap" style="display:${currentScope === 'canon' ? 'block' : 'none'};margin-bottom:14px;">
+  <div class="scp-dialog-msg" style="margin-top:4px">Linked Characters (comma-separated names/avatars):</div>
+  <input type="text" class="scp-dialog-input" id="scp-mem-canon-chars" placeholder="e.g. Alice, Bob" value="${escHtml(initialChars.join(', '))}">
+  <div class="scp-dialog-msg" style="margin-top:6px">Linked Lorebooks (comma-separated names):</div>
+  <input type="text" class="scp-dialog-input" id="scp-mem-canon-books" placeholder="e.g. Guild Codex, WorldLore" value="${escHtml(initialBooks.join(', '))}">
+</div>
+<div class="scp-dialog-btns">
+<button class="scp-dialog-btn scp-dialog-cancel">Cancel</button>
+<button class="scp-dialog-btn scp-dialog-ok">${isNew ? 'Add' : 'Save'}</button>
+</div></div>`;
+          document.body.appendChild(overlay);
+          const keyInp = overlay.querySelector('#scp-mem-key-inp');
+          const valInp = overlay.querySelector('#scp-mem-val-inp');
+          const scopeInp = overlay.querySelector('#scp-mem-scope-inp');
+          const canonWrap = overlay.querySelector('#scp-mem-canon-wrap');
+          const canonCharsInp = overlay.querySelector('#scp-mem-canon-chars');
+          const canonBooksInp = overlay.querySelector('#scp-mem-canon-books');
+          const okBtn = overlay.querySelector('.scp-dialog-ok');
+          const cancelBtn = overlay.querySelector('.scp-dialog-cancel');
+          scopeInp.addEventListener('change', () => {
+              canonWrap.style.display = scopeInp.value === 'canon' ? 'block' : 'none';
+          });
+          const close = val => { overlay.classList.remove('visible'); setTimeout(() => overlay.remove(), 150); resolve(val); };
+          keyInp.focus();
+          okBtn.addEventListener('click', () => {
+              const chars = canonCharsInp.value.split(',').map(s => s.trim()).filter(Boolean);
+              const books = canonBooksInp.value.split(',').map(s => s.trim()).filter(Boolean);
+              close({
+                  key: keyInp.value,
+                  value: valInp.value,
+                  scope: scopeInp.value,
+                  linkedEntities: { characters: chars, lorebooks: books },
+              });
+          });
+          cancelBtn.addEventListener('click', () => close(null));
+          overlay.addEventListener('click', e => { if (e.target === overlay) close(null); });
+          keyInp.addEventListener('keydown', e => { if (e.key === 'Tab') { e.preventDefault(); valInp.focus(); } });
+          requestAnimationFrame(() => overlay.classList.add('visible'));
+      });
+
+      if (!result?.key?.trim() || !result?.value?.trim()) return;
+
+      _dbgAdd(isNew ? 'MEM_CREATE_MANUAL' : 'MEM_EDIT_MANUAL', { key: result.key, scope: result.scope });
+
+      if (isNew) {
+          addMemory(result.key, result.value, result.scope, { linkedEntities: result.linkedEntities });
+      } else {
+          const m = getMemories()[id];
+          updateMemory(id, result.key, result.value, result.scope === 'canon' ? { linkedEntities: result.linkedEntities } : null);
+          const scopeChanged = m.scope !== result.scope;
+          m.scope = result.scope;
+          if (result.scope === 'canon') {
+              m.linkedEntities = _normalizeLinkedEntities(result.linkedEntities);
+          }
+          if (scopeChanged) {
+              const { charId, chatId } = getBindingKey();
+              const ctx = SillyTavern.getContext();
+              if (!m.charId && result.scope !== 'global') {
+                  m.charId = charId;
+                  const ch = ctx.characters?.find(c => c?.avatar === charId) || ctx.characters?.[ctx.characterId];
+                  m.charName = ch?.name || charId;
+              }
+              if (!m.chatId && (result.scope === 'chat' || result.scope === 'session')) {
+                  m.chatId = chatId;
+                  m.chatName = chatId;
+              }
+              if (!m.sessionId && result.scope === 'session') {
+                  const sess = getCurrentSession();
+                  m.sessionId = sess?.id;
+                  m.sessionName = sess?.name;
+              }
+          }
+          saveSettings();
+      }
+      renderMemoryList();
+  }
+
+  function setupMemorySettingsUI() {
+      const s = getSettings();
+      
+      const bindCheck = (id, key) => {
+          const el = document.getElementById(id); if (!el) return;
+          const newEl = el.cloneNode(true); 
+          el.parentNode.replaceChild(newEl, el);
+          newEl.checked = !!s[key];
+          newEl.addEventListener('change', () => {
+              getSettings()[key] = newEl.checked;
+              saveSettings();
+              
+              const stMap = {
+                  'memoryEnabled': 'scp-memory-enabled',
+                  'memoryInject': 'scp-memory-inject'
+              };
+              if (stMap[key]) {
+                  const stEl = document.getElementById(stMap[key]);
+                  if (stEl) stEl.checked = newEl.checked;
+              }
+          });
+      };
+      
+      bindCheck('scp-sp-memory-enabled', 'memoryEnabled');
+      bindCheck('scp-sp-memory-inject', 'memoryInject');
+      bindCheck('scp-sp-memory-notify', 'memoryNotify');
+
+      const promptEl = document.getElementById('scp-sp-memory-prompt');
+      if (promptEl) {
+          promptEl.value = s.memoryManagePrompt || DEFAULT_MEMORY_PROMPT;
+          const newPromptEl = promptEl.cloneNode(true);
+          promptEl.parentNode.replaceChild(newPromptEl, promptEl);
+          newPromptEl.addEventListener('input', () => {
+              getSettings().memoryManagePrompt = newPromptEl.value;
+              saveSettings();
+              const stEl = document.getElementById('scp-memory-prompt');
+              if (stEl) stEl.value = newPromptEl.value;
+          });
+      }
+
+      const resetBtn = document.getElementById('scp-sp-reset-memory-prompt');
+      if (resetBtn) {
+          const newResetBtn = resetBtn.cloneNode(true);
+          resetBtn.parentNode.replaceChild(newResetBtn, resetBtn);
+          newResetBtn.addEventListener('click', async () => {
+              const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Prompt', message: 'Reset memory prompt to default?' });
+              if (!ok) return;
+              getSettings().memoryManagePrompt = '';
+              saveSettings();
+              const el = document.getElementById('scp-sp-memory-prompt'); if (el) el.value = DEFAULT_MEMORY_PROMPT;
+              const stEl = document.getElementById('scp-memory-prompt'); if (stEl) stEl.value = DEFAULT_MEMORY_PROMPT;
+              toastr.success('Prompt reset.', EXT_DISPLAY);
+          });
+      }
+
+      const addBtn = document.getElementById('scp-sp-memory-add-btn');
+      if (addBtn) {
+          const newAddBtn = addBtn.cloneNode(true);
+          addBtn.parentNode.replaceChild(newAddBtn, addBtn);
+          newAddBtn.addEventListener('click', async () => {
+              await editMemoryDialog(null);
+          });
+      }
+      
+      const clearBtn = document.getElementById('scp-sp-memory-clear-all');
+      if (clearBtn) {
+          const newClearBtn = clearBtn.cloneNode(true);
+          clearBtn.parentNode.replaceChild(newClearBtn, clearBtn);
+          newClearBtn.addEventListener('click', async () => {
+              const count = Object.keys(getMemories()).length;
+              if (!count) { toastr.info('No memories to clear.', EXT_DISPLAY); return; }
+              const ok = await showCustomDialog({ type: 'confirm', title: 'Clear All Memories', message: `Delete all ${count} stored memories? This cannot be undone.`, delayConfirm: 2 });
+              if (!ok) return;
+              clearAllMemories();
+              renderMemoryList();
+              toastr.success('All memories cleared.', EXT_DISPLAY);
+          });
+      }
+
+      renderMemoryList();
+      updateMemoryDot();
+  }
+
+  var featureMemory = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    addMemory: addMemory,
+    buildMemoryAIInstructions: buildMemoryAIInstructions,
+    buildMemoryContextBlock: buildMemoryContextBlock,
+    clearAllMemories: clearAllMemories,
+    deleteMemory: deleteMemory,
+    editMemoryDialog: editMemoryDialog,
+    genMemoryId: genMemoryId,
+    getActiveCanonEntitySets: getActiveCanonEntitySets,
+    getMemories: getMemories,
+    getVisibleMemories: getVisibleMemories,
+    parseMemoryBlockFromText: parseMemoryBlockFromText,
+    processMemoryUpdates: processMemoryUpdates,
+    renderMemoryList: renderMemoryList,
+    setupMemorySettingsUI: setupMemorySettingsUI,
+    showMemoryToast: showMemoryToast,
+    stripMemoryBlock: stripMemoryBlock,
+    updateMemory: updateMemory,
+    updateMemoryDot: updateMemoryDot
+  });
+
+  // Always available while the Copilot session has an attached preset, even with tools off:
+  // large presets are only outlined in context, so this is how the model reads exact text.
+  const READ_PRESET_TOOL = {
+      id: 'read_preset',
+      name: 'read_preset',
+      label: 'Read Attached Preset',
+      icon: 'fa-sliders',
+      description: 'Return the exact full text of prompts and/or regex scripts from the preset attached in this session. Use before editing a prompt whose text is only previewed. For a whole-preset review, pass {"all": true} once.',
+      schema: {
+          type: 'object',
+          properties: {
+              all: { type: 'boolean', description: 'Return every enabled prompt with text, in order (one call for a whole-preset review)' },
+              include_disabled: { type: 'boolean', description: 'With all: also include disabled prompts' },
+              prompts: { type: 'array', items: { type: 'string' }, description: 'Prompt ids (or exact names) to read' },
+              regex: { type: 'array', items: { type: 'string' }, description: 'Regex script names (or ids) to read' },
+          },
+      },
+  };
+
+  const GET_CARD_CRAFT_GUIDE_TOOL = {
+      id: 'get_card_craft_guide',
+      name: 'get_card_craft_guide',
+      label: 'Get Card Craft Guide',
+      icon: 'fa-book-bookmark',
+      description: 'Load the user\'s Card Craft Guide before creating, reviewing, or heavily rewriting a character card.',
+      schema: { type: 'object', properties: {} },
+  };
+
+  function _sessionHasPreset() {
+      try { return !!getSessionPreset(getCurrentSession()); } catch (_) { return false; }
+  }
+
+  function getEnabledTools() {
+      const s = getSettings();
+      const eff = getEffectiveSettings();
+      const tools = s.toolsEnabled ? TOOL_DEFINITIONS.filter(t => s[t.settingKey] !== false) : [];
+      if (_sessionHasPreset()) tools.push(READ_PRESET_TOOL);
+      if (getEffectiveCardGuideMode(eff) === 'on_demand') tools.push(GET_CARD_CRAFT_GUIDE_TOOL);
+      return tools;
+  }
+
+  async function executeTool(toolName, toolInput) {
+      const ctx = SillyTavern.getContext();
+      switch (toolName) {
+          case 'read_preset':
+              return readPresetItems(getSessionPreset(getCurrentSession()), toolInput || {});
+          case 'get_card_craft_guide':
+              return { guide: getCardCraftGuideText(getEffectiveSettings()) };
+          case 'search_chat': {
+              const msgs = ctx.chat || [];
+              let rawQueries = Array.isArray(toolInput.queries) ? toolInput.queries : (Array.isArray(toolInput.query) ? toolInput.query : [toolInput.query || '']);
+              const parsedQueries = rawQueries.map(q => {
+                  const s = String(q);
+                  const regexMatch = s.match(/^\/(.+)\/([gimsuy]*)$/);
+                  if (regexMatch) {
+                      try { return { type: 'regex', re: new RegExp(regexMatch[1], regexMatch[2]) }; } catch(_) {}
+                  }
+                  return { type: 'text', lq: s.toLowerCase() };
+              });
+              const role = toolInput.role || 'all';
+              const fromIdx = toolInput.from_index ?? 0;
+              const toIdx = toolInput.to_index ?? msgs.length - 1;
+              const maxResults = Math.min(toolInput.max_results ?? 10, 50);
+              const includeContent = toolInput.include_content !== false;
+              
+              const results = [];
+              for (let i = Math.max(0, fromIdx); i <= Math.min(msgs.length - 1, toIdx); i++) {
+                  const m = msgs[i];
+                  if (role === 'user' && !m.is_user) continue;
+                  if (role === 'assistant' && m.is_user) continue;
+                  const text = m.mes || '';
+                  
+                  let matched = false;
+                  for (const pq of parsedQueries) {
+                      if (pq.type === 'regex' && pq.re) {
+                          pq.re.lastIndex = 0;
+                          if (pq.re.test(text)) { matched = true; break; }
+                      } else {
+                          if (text.toLowerCase().includes(pq.lq)) { matched = true; break; }
+                          const tokens = pq.lq.split(/\s+/).filter(Boolean);
+                          if (tokens.length > 1 && tokens.every(t => text.toLowerCase().includes(t))) { matched = true; break; }
+                      }
+                  }
+                  
+                  if (matched) {
+                      const entry = { index: i, role: m.is_user ? 'user' : 'assistant', name: m.name || (m.is_user ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')) };
+                      if (includeContent) entry.content = text.length > 500 ? text.slice(0, 500) + '...[truncated]' : text;
+                      results.push(entry);
+                      if (results.length >= maxResults) break;
+                  }
+              }
+              return { found: results.length, results, note: `Use 'index' values in chat-changes proposals. Total messages searched: ${Math.min(msgs.length - 1, toIdx) - Math.max(0, fromIdx) + 1}` };
+          }
+          case 'list_lorebooks':
+          case 'get_lorebooks': {
+              const activeSet = new Set(getActiveLorebookNames());
+              const wsBooks = getWorkspaceLorebookNames();
+              const combined = [...new Set([...activeSet, ...wsBooks])];
+              const books = [];
+              for (const name of combined) {
+                  const data = await fetchWorldInfoBook(name).catch(() => null);
+                  const entries = data ? wiEntriesToArray(data) : [];
+                  let enabledCount = 0, disabledCount = 0, constantCount = 0, outletCount = 0;
+                  for (const e of entries) {
+                      if (e.disable) disabledCount++;
+                      else enabledCount++;
+                      if (e.constant && !e.disable) constantCount++;
+                      if (isEntryOutlet(e)) outletCount++;
+                  }
+                  books.push({
+                      name,
+                      displayName: getDisplayName(name),
+                      source: activeSet.has(name) ? getBookSourceType(name) : 'workspace',
+                      inWorkspace: wsBooks.includes(name),
+                      entryCount: entries.length,
+                      enabledCount,
+                      disabledCount,
+                      constantCount,
+                      outletCount,
+                  });
+              }
+              return {
+                  books,
+                  total: books.length,
+                  note: 'Use list_all_lorebooks to discover unbound installed books, or list_lorebook_entries / search_lorebook_entries to inspect entries.',
+              };
+          }
+          case 'list_all_lorebooks': {
+              let diskNames = getWorldNames();
+              if (!diskNames.length) {
+                  try {
+                      const res = await fetch('/api/worldinfo/list', {
+                          method: 'POST',
+                          headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+                          body: '{}',
+                      });
+                      if (res.ok) {
+                          const listData = await res.json();
+                          if (Array.isArray(listData)) diskNames = listData;
+                      }
+                  } catch (_) {}
+              }
+              const activeSet = new Set(getActiveLorebookNames());
+              const wsSet = new Set(getWorkspaceLorebookNames());
+              const allNames = [...new Set([...diskNames, ...activeSet, ...wsSet])].sort((a, b) => String(a).localeCompare(String(b)));
+
+              // Map bound characters for each lorebook
+              const boundByBook = new Map();
+              for (const c of getAllCharacters()) {
+                  if (!c?.name) continue;
+                  const { primary, extra } = getCharacterBoundLorebooks(c);
+                  if (primary) {
+                      if (!boundByBook.has(primary)) boundByBook.set(primary, []);
+                      boundByBook.get(primary).push(`${c.name} (primary)`);
+                  }
+                  for (const ex of extra) {
+                      if (!boundByBook.has(ex)) boundByBook.set(ex, []);
+                      boundByBook.get(ex).push(`${c.name} (extra)`);
+                  }
+              }
+
+              const lq = String(toolInput?.query || '').trim().toLowerCase();
+              const filtered = allNames.filter(n => !lq || String(n).toLowerCase().includes(lq) || getDisplayName(n).toLowerCase().includes(lq));
+              const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
+              const limit = Math.min(200, Math.max(1, Math.floor(Number(toolInput?.limit) || 50)));
+              const page = filtered.slice(offset, offset + limit);
+
+              return {
+                  total: filtered.length,
+                  offset,
+                  limit,
+                  hasMore: offset + page.length < filtered.length,
+                  books: page.map(name => ({
+                      name,
+                      displayName: getDisplayName(name),
+                      isActive: activeSet.has(name),
+                      inWorkspace: wsSet.has(name),
+                      boundCharacters: boundByBook.get(name) || [],
+                  })),
+              };
+          }
+          case 'list_lorebook_entries': {
+              const knownBooks = [...new Set([...getActiveLorebookNames(), ...getWorkspaceLorebookNames(), ...getWorldNames()])];
+              const requested = String(toolInput?.book_name || '').trim();
+              const bookName = knownBooks.find(n => n === requested || getDisplayName(n) === requested)
+                  || knownBooks.find(n => n.toLowerCase() === requested.toLowerCase() || getDisplayName(n).toLowerCase() === requested.toLowerCase())
+                  || requested;
+              if (!bookName) return { error: 'book_name is required. Call list_lorebooks or list_all_lorebooks first.' };
+              const data = await fetchWorldInfoBook(bookName).catch(() => null);
+              if (!data) return { error: `Lorebook "${requested}" not found.` };
+
+              const allEntries = wiEntriesToArray(data);
+              const filter = String(toolInput?.filter || 'all').toLowerCase();
+              let filtered = allEntries.filter(e => {
+                  if (filter === 'enabled') return !e.disable;
+                  if (filter === 'disabled') return !!e.disable;
+                  if (filter === 'constant') return !!e.constant;
+                  if (filter === 'outlet') return isEntryOutlet(e);
+                  return true;
+              });
+
+              const sort = String(toolInput?.sort || 'order').toLowerCase();
+              if (sort === 'uid') {
+                  filtered = [...filtered].sort((a, b) => Number(a.uid) - Number(b.uid));
+              } else if (sort === 'name') {
+                  filtered = [...filtered].sort((a, b) => String(a.comment || '').localeCompare(String(b.comment || '')));
+              } else {
+                  filtered = [...filtered].sort((a, b) => (Number(a.order ?? 100) - Number(b.order ?? 100)) || (Number(a.uid) - Number(b.uid)));
+              }
+
+              const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
+              const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 50)));
+              const previewChars = Math.min(300, Math.max(0, Math.floor(toolInput?.preview_chars ?? 100)));
+              const page = filtered.slice(offset, offset + limit);
+
+              return {
+                  bookName,
+                  displayName: getDisplayName(bookName),
+                  total: allEntries.length,
+                  filteredTotal: filtered.length,
+                  offset,
+                  limit,
+                  hasMore: offset + page.length < filtered.length,
+                  entries: page.map(e => {
+                      const content = String(e.content || '');
+                      const outlet = isEntryOutlet(e);
+                      return {
+                          uid: e.uid,
+                          name: e.comment || `Entry #${e.uid}`,
+                          keys: Array.isArray(e.key) ? e.key : [],
+                          secondaryKeys: Array.isArray(e.keysecondary) ? e.keysecondary : [],
+                          enabled: !e.disable,
+                          constant: !!e.constant,
+                          outlet,
+                          outletName: outlet ? (getEntryOutletName(e) || null) : null,
+                          order: e.order ?? 100,
+                          position: e.position ?? 0,
+                          depth: e.depth ?? 4,
+                          probability: e.probability ?? 100,
+                          preview: previewChars > 0
+                              ? (content.length > previewChars ? content.slice(0, previewChars) + '…' : content)
+                              : '',
+                          charCount: content.length,
+                      };
+                  }),
+              };
+          }
+          case 'search_lorebook_entries':
+          case 'search_lorebook_entry': {
+              const targetBook = toolInput?.book_name ? String(toolInput.book_name).trim() : '';
+              const scopeBooks = [...new Set([...getActiveLorebookNames(), ...getWorkspaceLorebookNames()])];
+              const allKnown = [...new Set([...scopeBooks, ...getWorldNames()])];
+
+              let booksToSearch = scopeBooks;
+              if (targetBook) {
+                  const matched = allKnown.filter(b => b.toLowerCase().includes(targetBook.toLowerCase()) || getDisplayName(b).toLowerCase().includes(targetBook.toLowerCase()));
+                  booksToSearch = matched.length ? matched : [targetBook];
+              }
+
+              const rawQueries = Array.isArray(toolInput?.queries)
+                  ? toolInput.queries
+                  : (Array.isArray(toolInput?.query) ? toolInput.query : [toolInput?.query || '']);
+              const parsedQueries = rawQueries
+                  .map(q => String(q || '').trim())
+                  .filter(Boolean)
+                  .map(s => {
+                      const regexMatch = s.match(/^\/(.+)\/([gimsuy]*)$/);
+                      if (regexMatch) {
+                          try { return { type: 'regex', re: new RegExp(regexMatch[1], regexMatch[2]) }; } catch (_) {}
+                      }
+                      return { type: 'text', lq: s.toLowerCase() };
+                  });
+
+              const searchIn = toolInput?.search_in || 'all';
+              const filter = String(toolInput?.filter || 'all').toLowerCase();
+              const onlyConstant = !!toolInput?.only_constant || filter === 'constant';
+              const onlyOutlet = !!toolInput?.only_outlet || filter === 'outlet';
+              const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
+              const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 25)));
+              const snippetChars = Math.min(400, Math.max(40, Math.floor(Number(toolInput?.snippet_chars) || 160)));
+
+              const matches = [];
+              for (const bookName of booksToSearch) {
+                  const data = await fetchWorldInfoBook(bookName).catch(() => null);
+                  if (!data) continue;
+                  for (const entry of wiEntriesToArray(data)) {
+                      const entryOutlet = isEntryOutlet(entry);
+                      if (onlyConstant && !entry.constant) continue;
+                      if (onlyOutlet && !entryOutlet) continue;
+                      if (filter === 'enabled' && entry.disable) continue;
+                      if (filter === 'disabled' && !entry.disable) continue;
+
+                      const name = String(entry.comment || '');
+                      const keys = (Array.isArray(entry.key) ? entry.key : []).join(' ');
+                      const secKeys = (Array.isArray(entry.keysecondary) ? entry.keysecondary : []).join(' ');
+                      const allKeys = secKeys ? `${keys} ${secKeys}` : keys;
+                      const text = String(entry.content || '');
+
+                      let matched = parsedQueries.length === 0;
+                      for (const pq of parsedQueries) {
+                          if (pq.type === 'regex' && pq.re) {
+                              pq.re.lastIndex = 0;
+                              if (searchIn === 'all') matched = pq.re.test(name) || pq.re.test(allKeys) || pq.re.test(text);
+                              else if (searchIn === 'name') matched = pq.re.test(name);
+                              else if (searchIn === 'keys') matched = pq.re.test(allKeys);
+                              else if (searchIn === 'content') matched = pq.re.test(text);
+                          } else {
+                              const lq = pq.lq;
+                              if (searchIn === 'all') matched = name.toLowerCase().includes(lq) || allKeys.toLowerCase().includes(lq) || text.toLowerCase().includes(lq);
+                              else if (searchIn === 'name') matched = name.toLowerCase().includes(lq);
+                              else if (searchIn === 'keys') matched = allKeys.toLowerCase().includes(lq);
+                              else if (searchIn === 'content') matched = text.toLowerCase().includes(lq);
+                          }
+                          if (matched) break;
+                      }
+
+                      if (matched) {
+                          matches.push({
+                              book: getDisplayName(bookName),
+                              worldName: bookName,
+                              uid: entry.uid,
+                              name: name || `Entry #${entry.uid}`,
+                              keys: Array.isArray(entry.key) ? entry.key : [],
+                              enabled: !entry.disable,
+                              disabled: !!entry.disable,
+                              constant: !!entry.constant,
+                              is_constant: !!entry.constant,
+                              outlet: entryOutlet,
+                              is_outlet: entryOutlet,
+                              outlet_name: entryOutlet ? (getEntryOutletName(entry) || null) : null,
+                              order: entry.order ?? 100,
+                              position: entry.position ?? 0,
+                              depth: entry.depth ?? 4,
+                              probability: entry.probability ?? 100,
+                              content_preview: text.length > snippetChars ? text.slice(0, snippetChars) + '…' : text,
+                              charCount: text.length,
+                          });
+                      }
+                  }
+              }
+
+              const page = matches.slice(offset, offset + limit);
+              return {
+                  found: page.length,
+                  totalMatches: matches.length,
+                  offset,
+                  limit,
+                  hasMore: offset + page.length < matches.length,
+                  results: page,
+              };
+          }
+          case 'get_lorebook_entries': {
+              const knownBooks = [...new Set([...getActiveLorebookNames(), ...getWorkspaceLorebookNames(), ...getWorldNames()])];
+              const requested = String(toolInput?.book_name || '').trim();
+              const bookName = knownBooks.find(n => n === requested || getDisplayName(n) === requested)
+                  || knownBooks.find(n => n.toLowerCase() === requested.toLowerCase() || getDisplayName(n).toLowerCase() === requested.toLowerCase())
+                  || requested;
+              if (!bookName) return { error: 'book_name is required.' };
+              const rawUids = Array.isArray(toolInput?.uids) ? toolInput.uids : (toolInput?.uid !== undefined ? [toolInput.uid] : []);
+              if (!rawUids.length) return { error: 'uids array is required (max 20).' };
+              const cappedUids = rawUids.slice(0, 20);
+              const data = await fetchWorldInfoBook(bookName).catch(() => null);
+              if (!data) return { error: `Lorebook "${requested}" not found.` };
+
+              const allEntries = wiEntriesToArray(data);
+              const byUid = new Map(allEntries.map(e => [String(e.uid), e]));
+              const entries = [];
+              const notFound = [];
+              for (const u of cappedUids) {
+                  const e = byUid.get(String(u));
+                  if (!e) { notFound.push(u); continue; }
+                  const outlet = isEntryOutlet(e);
+                  entries.push({
+                      uid: e.uid,
+                      name: e.comment || `Entry #${e.uid}`,
+                      keys: Array.isArray(e.key) ? e.key : [],
+                      secondaryKeys: Array.isArray(e.keysecondary) ? e.keysecondary : [],
+                      content: e.content || '',
+                      enabled: !e.disable,
+                      disable: !!e.disable,
+                      constant: !!e.constant,
+                      selective: e.selective !== false,
+                      selectiveLogic: e.selectiveLogic ?? 0,
+                      order: e.order ?? 100,
+                      position: e.position ?? 0,
+                      depth: e.depth ?? 4,
+                      role: e.role ?? null,
+                      probability: e.probability ?? 100,
+                      useProbability: e.useProbability !== false,
+                      sticky: e.sticky ?? 0,
+                      cooldown: e.cooldown ?? 0,
+                      delay: e.delay ?? 0,
+                      group: e.group || '',
+                      outlet,
+                      outletName: outlet ? (getEntryOutletName(e) || null) : null,
+                  });
+              }
+              return {
+                  bookName,
+                  displayName: getDisplayName(bookName),
+                  entries,
+                  notFound,
+                  truncated: rawUids.length > 20,
+              };
+          }
+          case 'ask_user': {
+              return { __ask_user: true, question: toolInput.question, context: toolInput.context };
+          }
+          case 'list_all_characters': {
+              const allChars = getAllCharacters().filter(c => c && c.avatar);
+              const wsIds = new Set(getWorkspaceCharacterEntities().map(e => e.id));
+              const lq = String(toolInput?.query || '').trim().toLowerCase();
+              const tagFilter = String(toolInput?.tag || '').trim().toLowerCase();
+
+              const filtered = allChars.filter(c => {
+                  const tags = getTagsForCharacter(c);
+                  if (tagFilter && !tags.some(t => t.toLowerCase() === tagFilter || t.toLowerCase().includes(tagFilter))) {
+                      return false;
+                  }
+                  if (lq) {
+                      const d = c.data || {};
+                      const hay = [
+                          c.name || '',
+                          c.avatar || '',
+                          tags.join(' '),
+                          String(d.description || c.description || '').slice(0, 800),
+                          String(d.creator_notes || c.creatorcomment || '').slice(0, 400),
+                      ].join(' ').toLowerCase();
+                      if (!hay.includes(lq)) return false;
+                  }
+                  return true;
+              });
+
+              const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
+              const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 30)));
+              const page = filtered.slice(offset, offset + limit);
+
+              return {
+                  total: filtered.length,
+                  offset,
+                  limit,
+                  hasMore: offset + page.length < filtered.length,
+                  characters: page.map(c => {
+                      const d = c.data || {};
+                      const tags = getTagsForCharacter(c);
+                      const { primary, extra } = getCharacterBoundLorebooks(c);
+                      const descLen = String(d.description || c.description || '').length;
+                      const persLen = String(d.personality || c.personality || '').length;
+                      const scenLen = String(d.scenario || c.scenario || '').length;
+                      const fmLen = String(d.first_mes || c.first_mes || '').length;
+                      return {
+                          name: c.name || '',
+                          avatar: c.avatar,
+                          tags,
+                          inWorkspace: wsIds.has(c.avatar),
+                          primaryLorebook: primary,
+                          extraLorebooks: extra,
+                          approxTokens: Math.ceil((descLen + persLen + scenLen + fmLen) / 3.5),
+                          fieldChars: { description: descLen, personality: persLen, scenario: scenLen, first_mes: fmLen },
+                      };
+                  }),
+              };
+          }
+          case 'get_card_fields':
+          case 'get_char_info': {
+              let charCtx = null;
+              if (toolInput?.character) {
+                  charCtx = resolveCharacterByName(toolInput.character, null, { allowGlobal: true });
+                  if (!charCtx) {
+                      return { error: `Character "${toolInput.character}" not found. Call list_all_characters to see installed cards.` };
+                  }
+              }
+              if (!charCtx) {
+                  charCtx = ctx.characters?.[ctx.characterId] || getWorkspaceCharacterEntities()[0]?.char || null;
+              }
+              if (!charCtx) return { error: 'No active or workspace character specified.' };
+
+              const requestedFields = Array.isArray(toolInput?.fields) && toolInput.fields.length
+                  ? toolInput.fields
+                  : ['description', 'personality', 'scenario'];
+              const { primary, extra } = getCharacterBoundLorebooks(charCtx);
+              const result = {
+                  name: charCtx.name || '',
+                  avatar: charCtx.avatar || '',
+                  bound_lorebooks: { primary, extra },
+              };
+              const d = charCtx.data || {};
+              for (const f of requestedFields) {
+                  if (f === 'tags') result.tags = getTagsForCharacter(charCtx);
+                  else if (f === 'lorebooks') result.lorebooks = { primary, extra };
+                  else if (f === 'alternate_greetings') {
+                      const arr = Array.isArray(d.alternate_greetings) ? d.alternate_greetings : [];
+                      result.alternate_greetings = arr.map((text, idx) => ({ index: idx + 1, text }));
+                  } else if (f === 'authors_note') {
+                      result.authors_note = getCharFieldValue(charCtx, 'authors_note');
+                  } else if (f === 'creator_notes') {
+                      result.creator_notes = d.creator_notes || charCtx.creator_notes || charCtx.creatorcomment || '';
+                  } else if (f === 'creator') {
+                      result.creator = d.creator || charCtx.creator || '';
+                  } else if (f === 'character_version') {
+                      result.character_version = d.character_version || charCtx.character_version || '';
+                  } else if (f === 'depth_prompt') {
+                      result.depth_prompt = d.extensions?.depth_prompt || null;
+                  } else {
+                      result[f] = d[f] ?? charCtx[f] ?? '';
+                  }
+              }
+              return result;
+          }
+          case 'get_chat_stats': {
+              const msgs = ctx.chat || [];
+              const userMsgs = msgs.filter(m => m.is_user);
+              const asMsgs = msgs.filter(m => !m.is_user);
+              const totalChars = msgs.reduce((s, m) => s + (m.mes || '').length, 0);
+              return {
+                  total_messages: msgs.length,
+                  user_messages: userMsgs.length,
+                  assistant_messages: asMsgs.length,
+                  approx_tokens: Math.ceil(totalChars / 3.5),
+                  first_message_index: 0,
+                  last_message_index: msgs.length - 1,
+                  char_name: ctx.name2 || 'Character',
+                  user_name: ctx.name1 || 'User',
+              };
+          }
+          case 'get_recent_messages': {
+              const msgs = ctx.chat || [];
+              const count = Math.min(toolInput.count ?? 10, 50);
+              const fromEnd = toolInput.from_end !== false;
+              const role = toolInput.role || 'all';
+              let filtered = msgs.map((m, i) => ({ ...m, _idx: i }));
+              if (role === 'user') filtered = filtered.filter(m => m.is_user);
+              if (role === 'assistant') filtered = filtered.filter(m => !m.is_user);
+              if (fromEnd) filtered = filtered.slice(-count);
+              else filtered = filtered.slice(0, count);
+              return {
+                  messages: filtered.map(m => ({
+                      index: m._idx,
+                      role: m.is_user ? 'user' : 'assistant',
+                      name: m.name || (m.is_user ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')),
+                      content: (m.mes || '').length > 600 ? m.mes.slice(0, 600) + '...[truncated]' : (m.mes || ''),
+                  })),
+                  note: 'Use "index" values in chat-changes proposals for precise targeting.',
+              };
+          }
+          case 'list_personas': {
+              return listPersonas();
+          }
+          case 'get_persona': {
+              return getPersona(toolInput?.persona || toolInput?.name || toolInput?.avatarId || null);
+          }
+          default: return { error: `Unknown tool: ${toolName}` };
+      }
+  }
+
+  function parseToolCallsFromText(text) {
+      const results = [];
+      const re = /```tool_call\n?([\s\S]*?)(?:```|$)/gi;
+      let m;
+      while ((m = re.exec(text)) !== null) {
+          const rawBlock = m[1].trim();
+          if (!rawBlock) continue;
+
+          let extracted = [];
+
+          try {
+              const parsed = JSON.parse(rawBlock);
+              if (Array.isArray(parsed)) {
+                  extracted = parsed.filter(p => p && p.name).map(p => ({ name: p.name, input: p.input || {} }));
+              } else if (parsed && parsed.name) {
+                  extracted.push({ name: parsed.name, input: parsed.input || {} });
+              }
+          } catch (_) {}
+
+          if (!extracted.length) {
+              try {
+                  const fixedRaw = '[' + rawBlock.replace(/}\s*{/g, '},{') + ']';
+                  const parsed = JSON.parse(fixedRaw);
+                  if (Array.isArray(parsed)) {
+                      extracted = parsed.filter(p => p && p.name).map(p => ({ name: p.name, input: p.input || {} }));
+                  }
+              } catch (_) {}
+          }
+
+          if (!extracted.length) {
+              const lines = rawBlock.split('\n');
+              for (const line of lines) {
+                  if (!line.trim()) continue;
+                  try {
+                      const parsed = JSON.parse(line.trim());
+                      if (parsed && parsed.name) {
+                          extracted.push({ name: parsed.name, input: parsed.input || {} });
+                      }
+                  } catch (_) {}
+              }
+          }
+
+          if (!extracted.length) {
+              const nameMatch = rawBlock.match(/"name"\s*:\s*"([^"]+)"/);
+              if (nameMatch) {
+                  extracted.push({ name: nameMatch[1], input: {} });
+              } else {
+                  extracted.push({ name: 'parsing...', input: {} });
+              }
+          }
+
+          results.push(...extracted);
+      }
+      return results;
+  }
+
+  // ─── Lenient parsing for running tools ───────────────────────────────────────
+  // Models do not always use the exact ```tool_call format. Gemini tends to write ```tool_code
+  // with a Python-style call, Hermes/Qwen-style models use <tool_call> tags, and some put JSON
+  // with "arguments" in a ```json block. These are only accepted for known tool names.
+
+  const KNOWN_TOOL_NAMES = () => new Set([
+      ...TOOL_DEFINITIONS.map(t => t.name),
+      'get_lorebooks',
+      'search_lorebook_entry',
+      'get_char_info',
+      READ_PRESET_TOOL.name,
+      GET_CARD_CRAFT_GUIDE_TOOL.name,
+  ]);
+
+  function _normalizeCall(obj, known) {
+      if (!obj || typeof obj !== 'object') return null;
+      const fn = obj.function && typeof obj.function === 'object' ? obj.function : obj;
+      const name = fn.name || obj.tool || obj.tool_name;
+      if (!name || !known.has(name)) return null;
+      let input = fn.input ?? fn.arguments ?? fn.parameters ?? fn.args ?? obj.input ?? {};
+      if (typeof input === 'string') { try { input = JSON.parse(input); } catch (_) { input = {}; } }
+      return { name, input: input && typeof input === 'object' ? input : {} };
+  }
+
+  // Python-ish value: True/False/None, quotes, numbers, lists, dicts.
+  function _pyValue(raw) {
+      const v = raw.trim()
+          .replace(/\bTrue\b/g, 'true').replace(/\bFalse\b/g, 'false').replace(/\bNone\b/g, 'null')
+          .replace(/'([^'\\]*(?:\\.[^'\\]*)*)'/g, (_, x) => JSON.stringify(x));
+      return JSON.parse(v);
+  }
+
+  function _splitTopLevel(str) {
+      const parts = [];
+      let depth = 0, quote = null, cur = '';
+      for (let i = 0; i < str.length; i++) {
+          const ch = str[i];
+          if (quote) { cur += ch; if (ch === '\\') { cur += str[++i] ?? ''; } else if (ch === quote) quote = null; continue; }
+          if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+          if ('([{'.includes(ch)) depth++;
+          if (')]}'.includes(ch)) depth--;
+          if (ch === ',' && depth === 0) { parts.push(cur); cur = ''; continue; }
+          cur += ch;
+      }
+      if (cur.trim()) parts.push(cur);
+      return parts;
+  }
+
+  function _parsePythonCall(src, known) {
+      // First call to a known tool name, e.g. inside print(default_api.read_preset(all=True)).
+      let name = null, argStart = -1;
+      for (const m of src.matchAll(/(\w+)\s*\(/g)) {
+          if (known.has(m[1])) { name = m[1]; argStart = m.index + m[0].length; break; }
+      }
+      if (!name) return null;
+      let depth = 1, i = argStart, quote = null;
+      for (; i < src.length && depth > 0; i++) {
+          const ch = src[i];
+          if (quote) { if (ch === '\\') i++; else if (ch === quote) quote = null; continue; }
+          if (ch === '"' || ch === "'") quote = ch;
+          else if (ch === '(') depth++;
+          else if (ch === ')') depth--;
+      }
+      const args = src.slice(argStart, depth === 0 ? i - 1 : i);
+      const input = {};
+      for (const part of _splitTopLevel(args)) {
+          const kv = part.match(/^\s*(\w+)\s*=\s*([\s\S]+)$/);
+          if (!kv) continue;
+          try { input[kv[1]] = _pyValue(kv[2]); } catch (_) { input[kv[1]] = kv[2].trim().replace(/^['"]|['"]$/g, ''); }
+      }
+      return { name, input };
+  }
+
+  function _parseCallBody(body, known) {
+      const raw = body.trim();
+      if (!raw) return [];
+      try {
+          const parsed = JSON.parse(raw);
+          return (Array.isArray(parsed) ? parsed : [parsed]).map(x => _normalizeCall(x, known)).filter(Boolean);
+      } catch (_) { /* not JSON */ }
+      const py = _parsePythonCall(raw, known);
+      return py ? [py] : [];
+  }
+
+  // Tool calls to run for a reply: the standard format first, then common variants.
+  function parseToolCallsLenient(text) {
+      if (typeof text !== 'string' || !text) return [];
+      const known = KNOWN_TOOL_NAMES();
+      const strict = parseToolCallsFromText(text).filter(c => c.name !== 'parsing...');
+      if (strict.length) return strict;
+      const calls = [];
+      const fence = /```(?:tool_code|tool_use|tool_calls?|function_call|tool|python|json)[^\n]*\n([\s\S]*?)```/gi;
+      for (const m of text.matchAll(fence)) calls.push(..._parseCallBody(m[1], known));
+      const tags = /<(tool_call|function_call|tool_use)>([\s\S]*?)<\/\1>/gi;
+      for (const m of text.matchAll(tags)) calls.push(..._parseCallBody(m[2], known));
+      return calls;
+  }
+
+  // Whether a reply looks like it meant to call a tool (for diagnostics when nothing parsed).
+  function mentionsToolCall(text) {
+      if (typeof text !== 'string' || !text) return false;
+      if (/```tool|<tool_call>|<function_call>/i.test(text)) return true;
+      return [...KNOWN_TOOL_NAMES()].some(n => text.includes(n));
+  }
+
+  function stripToolCallsFromText(text) {
+      return text.replace(/```tool_call[\s\S]*?```/gi, '').trim();
+  }
+
+  function buildToolCallsSystemBlock() {
+      const tools = getEnabledTools();
+      if (!tools.length) return '';
+      const s = getSettings();
+
+      const fmtType = (prop) => {
+          if (!prop) return 'any';
+          if (Array.isArray(prop.enum)) return prop.enum.map(v => JSON.stringify(v)).join('|');
+          if (prop.type === 'array') return `${prop.items?.type || 'any'}[]`;
+          return prop.type || 'any';
+      };
+
+      const formatSignature = (schema) => {
+          const props = schema?.properties;
+          if (!props || Object.keys(props).length === 0) return '()';
+          const req = new Set(schema?.required || []);
+          const parts = Object.entries(props).map(([k, p]) => `${k}${req.has(k) ? '' : '?'}: ${fmtType(p)}`);
+          return `(${parts.join(', ')})`;
+      };
+
+      const toolsList = tools.map(t =>
+          `- **${t.name}**${formatSignature(t.schema)} — ${t.description}`
+      ).join('\n');
+
+      let prompt = s.toolsSystemPrompt || DEFAULT_TOOLS_PROMPT;
+      if (!prompt.includes('{{tools_list}}')) {
+          prompt += '\n\nTools available:\n{{tools_list}}';
+      }
+      if (!prompt.includes('{{tool_call_format}}')) {
+          prompt = prompt.replace('Format requirement:', 'Format requirement:\n{{tool_call_format}}');
+      }
+
+      const finalPrompt = prompt
+          .replace('{{tools_list}}', toolsList)
+          .replace('{{tool_call_format}}', TOOL_CALL_FORMAT_BLOCK);
+
+      return '\n\n' + _ensureWrapped(finalPrompt, 'tool_calls_system');
+  }
+
+  // System prompt assembly, main-chat context slicing, message history assembly, and token estimation.
+
+
+  let _personaInstrHook = null;
+  function registerPersonaPromptBuilder(fn) {
+      _personaInstrHook = fn;
+  }
+
+  async function buildSystemContent(settings, preset = null, session = null) {
+      const sess = session || getActiveSession(false);
+      let sysPromptRaw = (typeof settings.systemPrompt === 'string' && settings.systemPrompt.trim()) ? settings.systemPrompt : DEFAULT_SYSTEM_PROMPT;
+      const parts = [_ensureWrapped(sysPromptRaw, 'system_prompt')];
+      const charInfo = getCharInfo();
+      const ctx = SillyTavern.getContext();
+
+      if (settings.includeSystemPrompt) {
+          const sp = ctx.systemPrompt || ctx.system_prompt || '';
+          if (sp) parts.push(`\n\n<st_system_prompt>\n${sp}\n</st_system_prompt>`);
+      }
+
+      if (settings.includeActivePreset) {
+          const presetBlock = buildActivePresetBlock();
+          if (presetBlock) parts.push(presetBlock);
+      }
+
+      if (preset) parts.push(buildPresetContextBlock(preset));
+
+      if (ctx.groupId && ctx.groups) {
+          const group = ctx.groups.find(g => g.id === ctx.groupId);
+          if (group && Array.isArray(group.members)) {
+              const memberNames = group.members.map(m => {
+                  const c = ctx.characters.find(char => char.avatar === m);
+                  return c ? c.name : m;
+              }).filter(Boolean);
+              if (memberNames.length > 0) {
+                  parts.push(`\n<chat_group_members>\nThis is a group chat. Members: ${memberNames.join(', ')}\n</chat_group_members>`);
+              }
+          }
+      }
+
+      const memoryBlock = buildMemoryContextBlock(settings);
+      if (memoryBlock) parts.push(memoryBlock);
+
+      const lbBlock = await buildLorebookContextBlock(settings);
+      if (lbBlock) parts.push(lbBlock);
+
+      const wsBlocks = await buildWorkspaceContextBlocks(sess, settings);
+      if (wsBlocks.extraLoreXml) parts.push(wsBlocks.extraLoreXml);
+
+      {
+          const editXml = wsBlocks.charactersXml;
+          if (ctx.groupId) {
+              if (editXml) parts.push(`\n\n<character_information>\n${editXml}\n</character_information>`);
+          } else if (charInfo || ctx.name2 || editXml) {
+              let inner = (charInfo || ctx.name2)
+                  ? `Name: ${charInfo ? charInfo.name : ctx.name2}\n`
+                  : '';
+              if (editXml) inner += (inner ? '\n' : '') + editXml;
+              if (inner.trim()) parts.push(`\n\n<character_information>\n${inner}\n</character_information>`);
+          }
+      }
+
+      if (wsBlocks.workspaceIndexXml) {
+          parts.push(wsBlocks.workspaceIndexXml);
+      }
+
+      {
+          const userName = ctx.name1 || 'User';
+          let inner = `Name: ${userName}`;
+
+          if (settings.includeUserPersonality) {
+              let hasEvolutia = false;
+              if (settings.useAspectEvolutia) {
+                  const aeUserFields = _getAspectEvolutiaPersonaFields();
+                  if (aeUserFields && aeUserFields.length) {
+                      const aeContent = aeUserFields.map(f => `<evolutia_user_field name="${escHtml(f.name)}">\n${f.content}\n</evolutia_user_field>`).join('\n\n');
+                      inner += `\n${aeContent}`;
+                      hasEvolutia = true;
+                  }
+              }
+              if (!hasEvolutia) {
+                  const personaContent = getUserPersona();
+                  if (personaContent) inner += `\n${personaContent}`;
+              }
+          }
+          parts.push(`\n\n<user_persona>\n${inner}\n</user_persona>`);
+      }
+
+      if (wsBlocks.extraPersonaXml) {
+          parts.push(wsBlocks.extraPersonaXml);
+      }
+
+      const aiInstructions = buildLBAIInstructions(settings).trim();
+      const charEditDirective = buildCharEditAIInstructions(settings).trim();
+      const cardGuide = buildCardGuideInstructions(settings).trim();
+      const chatEditDirective = buildChatEditAIInstructions(settings).trim();
+      const personaDirective = typeof _personaInstrHook === 'function' ? (_personaInstrHook(settings) || '').trim() : '';
+      const memoryAIInstr = buildMemoryAIInstructions(settings).trim();
+      const toolsBlock = buildToolCallsSystemBlock().trim();
+      const presetDirective = preset ? buildPresetEditAIInstructions(preset) : '';
+
+      const modules = [memoryAIInstr, aiInstructions, charEditDirective, cardGuide, personaDirective, chatEditDirective, presetDirective, toolsBlock].filter(Boolean);
+      if (modules.length > 0) {
+          const reminder = `\n\n[Reminder: changes are only applied through the structured blocks described above. Describing a change in plain text does not apply it.]`;
+          parts.push(`\n\n<modules>\n${modules.join('\n\n')}${reminder}\n</modules>`);
+      }
+
+      return parts.join('\n');
+  }
+
+  function _buildAiContextForHistoryMsg(msg) {
+      try {
+          const swipe = msg.swipes?.[msg.swipeIndex || 0];
+          const lines = swipe?.historyLines || msg.appliedLines || [];
+          const charName = swipe?._charName || msg._charName || null;
+
+          const entries = lines.map(line => {
+              const plain = line.replace(/\*\*/g, '').replace(/`/g, '');
+              const statusMatch = plain.match(/^[✓✕·]\s+(ACCEPTED|REJECTED|DISMISSED[^:]*)/);
+              const status = statusMatch ? statusMatch[1] : 'UNKNOWN';
+              const restMatch = plain.match(/(?:ACCEPTED|REJECTED|DISMISSED[^:]*): (.+)/);
+              const detail = restMatch ? restMatch[1].trim() : plain;
+              return { status, detail };
+          });
+
+          const ctg = msg.isPresetEditHistory
+              ? 'preset_changes'
+              : msg.isPersonaEditHistory
+                  ? 'persona_changes'
+                  : msg.isCharEditHistory
+                      ? 'character_card_changes'
+                      : (msg.isChatEditHistory ? 'chat_messages_edits' : 'lorebook_changes');
+          const obj = { type: 'system_notification', category: ctg, entries };
+          if (charName) obj.character = charName;
+
+          return `${JSON.stringify(obj)}\n\n[System Note: \`${ctg}\` block deleted to save tokens. DO NOT regenerate it. Proceed with user's next request.]`;
+      } catch (_) {
+          return msg.content || '';
+      }
+  }
+
+  function getMainChatSlice(depth, session = null) {
+      const ctx = SillyTavern.getContext();
+      if (!ctx.chat) return [];
+
+      const _incHidden = getEffectiveSettings().includeHiddenMessages;
+      const extractData = (m, i) => ({
+          role: m.is_user ? 'user' : 'assistant',
+          name: m.is_user ? (ctx.name1 || 'User') : (m.name || getCharInfo()?.name || 'Character'),
+          content: typeof m.mes === 'string' ? m.mes : '',
+          chatIndex: i,
+          is_hidden: (!_incHidden && (!!m.is_system || !!m.is_hidden || !!(m.extra && m.extra.is_hidden))) || !!(m.extra?.sc_ghosted)
+      });
+
+      try {
+          const sess = session || getActiveSession(false);
+          const picked = sess?.pickedChatIndices;
+          if (picked && picked.length > 0) {
+              return picked
+                  .filter(i => i >= 0 && i < ctx.chat.length)
+                  .map(i => extractData(ctx.chat[i], i));
+          }
+      } catch (_) {}
+
+      if (depth === 0) return [];
+      const start = Math.max(0, ctx.chat.length - depth);
+      return ctx.chat.slice(start).map((m, i) => extractData(m, start + i));
+  }
+
+  async function assembleMessages(session, settings, pendingUserText, pendingAtts = null) {
+      // A preset in the pending attachments (Raw Context preview) is shown as if already attached.
+      const pendingPreset = pendingAtts?.find(a => a.presetPayload)?.presetPayload;
+      const preset = pendingPreset ? { ...pendingPreset, version: 1 } : getSessionPreset(session);
+      const messages = [{ role: 'system', content: await buildSystemContent(settings, preset, session) }];
+      const depth = Math.max(0, parseInt(settings.contextDepth) || 0);
+      const hasPicked = !!(session?.pickedChatIndices && session.pickedChatIndices.length > 0);
+
+      if (depth > 0 || hasPicked) {
+          const slice = getMainChatSlice(depth, session);
+          if (slice.length) {
+              const chatTotal = SillyTavern.getContext().chat?.length ?? 0;
+              const processedSlice = await Promise.all(slice.map(async m => ({
+                  ...m, content: await applyRegexIfEnabled(m.content, m.role === 'user', chatTotal - m.chatIndex - 1),
+              })));
+              const ctx = SillyTavern.getContext();
+              const visibleSlice = processedSlice.filter(m => !m.is_hidden);
+
+              if (settings.includeAlternateSwipes && visibleSlice.length > 0) {
+                  let lastAstMsg = null;
+                  for (let i = visibleSlice.length - 1; i >= 0; i--) {
+                      if (visibleSlice[i].role === 'assistant') {
+                          lastAstMsg = visibleSlice[i];
+                          break;
+                      }
+                  }
+                  if (lastAstMsg) {
+                      const stChatMsg = ctx.chat[lastAstMsg.chatIndex];
+                      if (stChatMsg && Array.isArray(stChatMsg.swipes) && stChatMsg.swipes.length > 1) {
+                          let swipesXml = '<alternate_swipes>\n';
+                          const activeSwipeId = stChatMsg.swipe_id ?? 0;
+                          stChatMsg.swipes.forEach((sw, idx) => {
+                              if (idx === activeSwipeId) return;
+                              const text = typeof sw === 'string' ? sw : (sw.mes || '');
+                              if (text) swipesXml += `<swipe index="${idx}">\n${text}\n</swipe>\n`;
+                          });
+                          swipesXml += '</alternate_swipes>\n';
+                          lastAstMsg.content = swipesXml + lastAstMsg.content;
+                      }
+                  }
+              }
+
+              const block = visibleSlice.map(m => {
+                  return `<msg index="${m.chatIndex}" role="${m.role === 'user' ? 'user' : 'assistant'}">\n${m.content}\n</msg>`;
+              }).join('\n\n');
+
+              let summaryText = '';
+              if (settings.includeSummaryception !== false) {
+                  const scSummary = _getSummaryceptionSummary();
+                  if (scSummary) summaryText = `\n<summary_context>\n${scSummary}\n</summary_context>\n\n`;
+              }
+
+              const ctxAttr = hasPicked ? `picked_messages="${visibleSlice.length}"` : `last_messages="${visibleSlice.length}"`;
+              messages.push({
+                  role: 'user',
+                  content: `<roleplay_context ${ctxAttr}>\n${summaryText}${block}\n\n</roleplay_context>`,
+              });
+              messages.push({ role: 'assistant', content: 'Understood. I have reviewed the current roleplay context. How can I help?' });
+          }
+      }
+      const limit = Math.max(1, parseInt(settings.localHistoryLimit) || 50);
+      for (const m of (session?.messages || []).slice(-limit)) {
+          let content = m.content;
+
+          const currentSwipe = m.swipes?.[m.swipeIndex || 0];
+          const hasAttachedHistory = currentSwipe?.historyLines?.length > 0;
+
+          if (m.isLBHistory || m.isCharEditHistory || m.isChatEditHistory || m.isPersonaEditHistory) {
+              content = _buildAiContextForHistoryMsg(m);
+              messages.push({ role: 'user', content: _mergeContent(content, m.attachments) });
+          } else {
+              const finalContent = _mergeContent(content, m.attachments);
+              let apiRole = m.role;
+              if (apiRole === 'system') apiRole = 'user';
+
+              const outMsg = { role: apiRole, content: finalContent };
+              if (apiRole === 'assistant' && m.signature) outMsg.signature = m.signature;
+              messages.push(outMsg);
+
+              if (hasAttachedHistory) {
+                  let cat = 'system_action_results';
+                  const firstLine = currentSwipe.historyLines[0] || '';
+                  if (firstLine.includes('preset')) cat = 'preset_changes';
+                  else if (firstLine.includes('Persona')) cat = 'persona_changes';
+                  else if (firstLine.includes('Character') || firstLine.includes('Tags') || firstLine.includes('Description') || firstLine.includes('Personality')) cat = 'character_card_changes';
+                  else if (firstLine.includes('message')) cat = 'chat_messages_edits';
+                  else cat = 'lorebook_changes';
+
+                  const dummy = {
+                      appliedLines: currentSwipe.historyLines,
+                      isCharEditHistory: cat === 'character_card_changes',
+                      isChatEditHistory: cat === 'chat_messages_edits',
+                      isPresetEditHistory: cat === 'preset_changes',
+                      isPersonaEditHistory: cat === 'persona_changes',
+                  };
+                  const historyContext = _buildAiContextForHistoryMsg(dummy);
+
+                  messages.push({ role: 'user', content: historyContext });
+              }
+          }
+      }
+      if (pendingUserText !== null && pendingUserText !== undefined) {
+          const finalContent = _mergeContent(pendingUserText, pendingAtts);
+          if (finalContent || (Array.isArray(finalContent) && finalContent.length)) {
+              messages.push({ role: 'user', content: finalContent });
+          }
+      }
+
+      // Expand {{outlet::...}} in Copilot's own text, but never inside attached files or preset
+      // text, which must reach the model exactly as written.
+      const expand = t => expandOutletsAsync(t);
+      for (let m of messages) {
+          if (typeof m.content === 'string') {
+              m.content = await transformOutsideVerbatim(m.content, expand);
+          } else if (Array.isArray(m.content)) {
+              for (let part of m.content) {
+                  if (part.type === 'text') {
+                      part.text = await transformOutsideVerbatim(part.text, expand);
+                  }
+              }
+          }
+      }
+
+      return messages;
+  }
+
+  function formatPayloadAsText(messages) {
+      return messages.map(m => {
+          const label = m.role === 'system' ? '■ SYSTEM' : m.role === 'user' ? '▶ USER' : '◀ ASSISTANT';
+          let c = m.content;
+          if (Array.isArray(c)) {
+              c = c.map(part => {
+                  if (part.type === 'text') return part.text;
+                  if (part.type === 'image_url') return `[Image Base64 Attached]`;
+                  return `[Unknown Block]`;
+              }).join('\n');
+          }
+          return `${label}\n${'─'.repeat(50)}\n${c}`;
+      }).join('\n\n');
+  }
+
+  async function estimateTokens(text) {
+      if (!text) return 0;
+      let str = text;
+      if (Array.isArray(text)) {
+          str = text.map(t => t.type === 'text' ? t.text : '').join('\n');
+      }
+
+      if (state.tokenCountCache.has(str)) return state.tokenCountCache.get(str);
+      if (state.tokenCountPromises.has(str)) return state.tokenCountPromises.get(str);
+
+      const promise = (async () => {
+          const ctx = SillyTavern.getContext();
+
+          try {
+              if (typeof ctx.getTokenCountAsync === 'function') return await ctx.getTokenCountAsync(str);
+              if (typeof window.getTokenCountAsync === 'function') return await window.getTokenCountAsync(str);
+          } catch (_) {}
+
+          await new Promise(resolve => setTimeout(resolve, 0));
+
+          try {
+              if (typeof ctx.getTokenCount === 'function') return ctx.getTokenCount(str);
+              if (typeof window.getTokenCount === 'function') return window.getTokenCount(str);
+          } catch (_) {}
+
+          try {
+              const res = await fetch('/api/tokencount', {
+                  method: 'POST',
+                  headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ text: str })
+              });
+              if (res.ok) {
+                  const data = await res.json();
+                  if (typeof data.length === 'number') return data.length;
+                  if (typeof data.count === 'number') return data.count;
+                  if (typeof data === 'number') return data;
+              }
+          } catch (_) {}
+
+          return Math.ceil(str.length / 3.5);
+      })();
+
+      state.tokenCountPromises.set(str, promise);
+      try {
+          const count = await promise;
+          if (state.tokenCountCache.size > 500) {
+              const keysToDel = Array.from(state.tokenCountCache.keys()).slice(0, 100);
+              keysToDel.forEach(k => state.tokenCountCache.delete(k));
+          }
+          state.tokenCountCache.set(str, count);
+          return count;
+      } finally {
+          state.tokenCountPromises.delete(str);
+      }
+  }
+
+  async function getPayloadTokenBreakdown(session = null, settings = null, pendingUserText = '', pendingAtts = null) {
+      if (typeof settings === 'string') {
+          pendingUserText = settings;
+          settings = null;
+      }
+      const sess = session || getActiveSession(false);
+      const eff = (settings && typeof settings === 'object') ? settings : getEffectiveSettings();
+      const pendingPreset = pendingAtts?.find(a => a.presetPayload)?.presetPayload;
+      const preset = pendingPreset ? { ...pendingPreset, version: 1 } : getSessionPreset(sess);
+
+      const sysRaw = (typeof eff.systemPrompt === 'string' && eff.systemPrompt.trim()) ? eff.systemPrompt : DEFAULT_SYSTEM_PROMPT;
+      const modules = [
+          buildMemoryAIInstructions(eff),
+          buildLBAIInstructions(eff),
+          buildCharEditAIInstructions(eff),
+          buildCardGuideInstructions(eff),
+          typeof _personaInstrHook === 'function' ? (_personaInstrHook(eff) || '') : '',
+          buildChatEditAIInstructions(eff),
+          preset ? buildPresetEditAIInstructions(preset) : '',
+          buildToolCallsSystemBlock(),
+      ].filter(Boolean).join('\n\n');
+
+      const systemBaseText = [
+          sysRaw,
+          eff.includeSystemPrompt ? (SillyTavern.getContext().systemPrompt || '') : '',
+          eff.includeActivePreset ? buildActivePresetBlock() : '',
+          preset ? buildPresetContextBlock(preset) : '',
+          eff.includeUserPersonality ? getUserPersona() : '',
+          modules,
+      ].filter(Boolean).join('\n');
+
+      const memoryText = buildMemoryContextBlock(eff);
+      const lbTriggeredText = await buildLorebookContextBlock(eff);
+
+      const depth = Math.max(0, parseInt(eff.contextDepth) || 0);
+      const hasPicked = !!(sess?.pickedChatIndices && sess.pickedChatIndices.length > 0);
+      let rpChatText = '';
+      if (depth > 0 || hasPicked) {
+          const slice = getMainChatSlice(depth, sess).filter(m => !m.is_hidden);
+          rpChatText = slice.map(m => m.content).join('\n');
+      }
+
+      const limit = Math.max(1, parseInt(eff.localHistoryLimit) || 50);
+      const historyText = (sess?.messages || []).slice(-limit).map(m => typeof m.content === 'string' ? m.content : '').join('\n');
+      const draftText = typeof pendingUserText === 'string' ? pendingUserText : '';
+
+      const baseBreakdown = await calculateTokenBreakdown(sess, eff, estimateTokens, {
+          systemBaseText,
+          rpChatText,
+          memoryText,
+          historyText,
+          draftText,
+      });
+
+      if (lbTriggeredText) {
+          const trigTk = await estimateTokens(lbTriggeredText);
+          baseBreakdown.categories.lorebooks += trigTk;
+          baseBreakdown.total += trigTk;
+      }
+
+      return baseBreakdown;
+  }
+
+  const SM = { msg:0, regen:1, sess:2, tokIn:3, tokOut:4, qp:5, lb:6, edit:7 };
+  const _STAT_N = 8;
+  const _STAT_META = [
+      { key:'msg',   label:'Messages',    color:'#7c6dfa', icon:'fa-message' },
+      { key:'regen', label:'Regens',      color:'#4caf7d', icon:'fa-rotate-right' },
+      { key:'sess',  label:'Sessions',    color:'#ffb432', icon:'fa-list' },
+      { key:'tokIn', label:'Tokens In',   color:'#5bc0eb', icon:'fa-arrow-right-to-bracket' },
+      { key:'tokOut',label:'Tokens Out',  color:'#f06292', icon:'fa-arrow-right-from-bracket' },
+      { key:'qp',    label:'QPrompts',    color:'#ff8a65', icon:'fa-bolt' },
+      { key:'lb',    label:'LB Changes',  color:'#ab47bc', icon:'fa-book-open' },
+      { key:'edit',  label:'Edits',       color:'#78909c', icon:'fa-pen-to-square' },
+  ];
+
+  function _ensureStats() {
+      const s = getSettings();
+      if (!s.stats) s.stats = { g:{}, c:{}, ch:{} };
+      if (!s.stats.g) s.stats.g = {};
+      if (!s.stats.c) s.stats.c = {};
+      if (!s.stats.ch) s.stats.ch = {};
+      return s.stats;
+  }
+
+  function _statDateKey() {
+      const d = new Date();
+      return `${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}`;
+  }
+
+  function _toDateKey(d) {
+      return `${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}`;
+  }
+
+  function recordStat(metricIdx, value = 1) {
+      try {
+          if (metricIdx < 0 || metricIdx >= _STAT_N || !value) return;
+          const st = _ensureStats();
+          const dk = _statDateKey();
+          const { charId, chatId } = getBindingKey();
+          const chk = `${charId}\x1f${chatId}`;
+          const inc = obj => {
+              if (!obj[dk]) obj[dk] = [0,0,0,0,0,0,0,0];
+              obj[dk][metricIdx] = (obj[dk][metricIdx] || 0) + value;
+          };
+          inc(st.g);
+          if (!st.c[charId]) st.c[charId] = {};
+          inc(st.c[charId]);
+          if (!st.ch[chk]) st.ch[chk] = {};
+          inc(st.ch[chk]);
+          saveSettings();
+      } catch(_) {}
+  }
+
+  function _statGetObj(scope) {
+      const st = _ensureStats();
+      const { charId, chatId } = getBindingKey();
+      if (scope === 'g') return st.g;
+      if (scope === 'ch') return st.ch[`${charId}\x1f${chatId}`] || {};
+      return st.c[charId] || {};
+  }
+
+  function getStatBuckets(scope, period) {
+      const obj = _statGetObj(scope);
+      const now = new Date();
+      const EMPTY = () => new Array(_STAT_N).fill(0);
+      const results = [];
+
+      if (period === 'day') {
+          for (let i = 29; i >= 0; i--) {
+              const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+              const v = obj[_toDateKey(d)];
+              const vals = v ? v.slice() : EMPTY();
+              while (vals.length < _STAT_N) vals.push(0);
+              const lbl = i === 0 ? 'Today' : `${d.getMonth()+1}/${d.getDate()}`;
+              results.push({ label: lbl, vals });
+          }
+      } else if (period === 'week') {
+          for (let w = 11; w >= 0; w--) {
+              const wEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate() - w * 7);
+              const wStart = new Date(wEnd.getFullYear(), wEnd.getMonth(), wEnd.getDate() - 6);
+              const agg = EMPTY();
+              for (let d = 0; d <= 6; d++) {
+                  const day = new Date(wStart.getFullYear(), wStart.getMonth(), wStart.getDate() + d);
+                  const v = obj[_toDateKey(day)];
+                  if (v) v.forEach((n, i) => { if (i < _STAT_N) agg[i] += (n || 0); });
+              }
+              results.push({ label: w === 0 ? 'This wk' : `${wStart.getMonth()+1}/${wStart.getDate()}`, vals: agg });
+          }
+      } else if (period === 'month') {
+          for (let m = 11; m >= 0; m--) {
+              const d = new Date(now.getFullYear(), now.getMonth() - m, 1);
+              const y = d.getFullYear(), mo = d.getMonth();
+              const agg = EMPTY();
+              const days = new Date(y, mo + 1, 0).getDate();
+              for (let day = 1; day <= days; day++) {
+                  const key = `${y}${String(mo+1).padStart(2,'0')}${String(day).padStart(2,'0')}`;
+                  const v = obj[key];
+                  if (v) v.forEach((n, i) => { if (i < _STAT_N) agg[i] += (n || 0); });
+              }
+              results.push({ label: d.toLocaleString('default', { month: 'short', year: m > 0 ? '2-digit' : undefined }), vals: agg });
+          }
+      } else {
+          const allKeys = Object.keys(obj);
+          const yearsSet = new Set(allKeys.map(k => k.slice(0,4)));
+          yearsSet.add(String(now.getFullYear()));
+          const years = [...yearsSet].sort();
+          for (const y of years) {
+              const agg = EMPTY();
+              allKeys.forEach(k => {
+                  if (k.startsWith(y)) {
+                      const v = obj[k];
+                      if (v) v.forEach((n, i) => { if (i < _STAT_N) agg[i] += (n || 0); });
+                  }
+              });
+              results.push({ label: y, vals: agg });
+          }
+          if (!results.length) results.push({ label: String(now.getFullYear()), vals: EMPTY() });
+      }
+      return results;
+  }
+
+  function getStatTotals(scope) {
+      const obj = _statGetObj(scope);
+      const totals = new Array(_STAT_N).fill(0);
+      Object.values(obj).forEach(v => {
+          if (Array.isArray(v)) v.forEach((n, i) => { if (i < _STAT_N) totals[i] += (n || 0); });
+      });
+      return totals;
+  }
+
+  function _fmtNum(n) {
+      if (n >= 1e6) return (n / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
+      if (n >= 1e3) return (n / 1e3).toFixed(1).replace(/\.0$/, '') + 'K';
+      return String(n);
+  }
+
+  let _statsState = { scope: 'g', period: 'day', metric: 0 };
+
+  function renderStatsPane(container) {
+      if (!container) return;
+      container.innerHTML = '';
+
+      const s = _statsState;
+
+      const controls = document.createElement('div');
+      controls.className = 'scp-stats-controls';
+
+      const mkPillRow = (label, items, stateKey, onSelect) => {
+          const row = document.createElement('div');
+          row.className = 'scp-stats-pill-row';
+          const lbl = document.createElement('span');
+          lbl.className = 'scp-stats-pill-label';
+          lbl.textContent = label;
+          row.appendChild(lbl);
+          items.forEach(([val, txt]) => {
+              const btn = document.createElement('button');
+              btn.className = `scp-stats-pill${s[stateKey] === val ? ' active' : ''}`;
+              btn.textContent = txt;
+              btn.dataset[stateKey] = val;
+              btn.addEventListener('click', () => {
+                  if (_statsState[stateKey] === val) return;
+                  _statsState[stateKey] = val;
+                  container.querySelectorAll(`[data-${stateKey}]`).forEach(b => b.classList.toggle('active', b.dataset[stateKey] === val));
+                  onSelect(val);
+              });
+              row.appendChild(btn);
+          });
+          return row;
+      };
+
+      controls.appendChild(mkPillRow('Scope',
+          [['g','Global'],['c','Character'],['ch','Chat']],
+          'scope',
+          () => { refreshStatCards(container); refreshStatsChart(container); }
+      ));
+      controls.appendChild(mkPillRow('Period',
+          [['day','30 Days'],['week','12 Weeks'],['month','12 Mo'],['year','All Years']],
+          'period',
+          () => refreshStatsChart(container)
+      ));
+      container.appendChild(controls);
+
+      const cardsWrap = document.createElement('div');
+      cardsWrap.className = 'scp-stats-cards';
+      cardsWrap.id = 'scp-stats-cards';
+      container.appendChild(cardsWrap);
+
+      const chartWrap = document.createElement('div');
+      chartWrap.className = 'scp-stats-chart-wrap';
+      chartWrap.id = 'scp-stats-chart-wrap';
+      container.appendChild(chartWrap);
+
+      const danger = document.createElement('div');
+      danger.className = 'scp-sp-group scp-stats-danger';
+      danger.innerHTML = `<div class="scp-sp-group-title" style="color:var(--scp-danger)"><i class="fa-solid fa-triangle-exclamation"></i> Danger Zone</div>`;
+      const resetBtn = document.createElement('button');
+      resetBtn.className = 'scp-action-btn scp-sp-danger-btn';
+      resetBtn.innerHTML = '<i class="fa-solid fa-trash"></i><span>Reset Statistics</span>';
+      resetBtn.addEventListener('click', async () => {
+          const ok = await showCustomDialog({ type:'confirm', title:'Reset Statistics', message:'Delete ALL collected statistics permanently? This cannot be undone.', delayConfirm:3 });
+          if (!ok) return;
+          getSettings().stats = { g:{}, c:{}, ch:{} };
+          saveSettings();
+          renderStatsPane(container);
+          toastr.success('Statistics cleared.', EXT_DISPLAY);
+      });
+      danger.appendChild(resetBtn);
+      container.appendChild(danger);
+
+      refreshStatCards(container);
+      refreshStatsChart(container);
+  }
+
+  function refreshStatCards(container) {
+      const wrap = container.querySelector('#scp-stats-cards');
+      if (!wrap) return;
+      const totals = getStatTotals(_statsState.scope);
+      wrap.innerHTML = '';
+      _STAT_META.forEach((meta, idx) => {
+          const card = document.createElement('div');
+          card.className = `scp-stats-card${_statsState.metric === idx ? ' active' : ''}`;
+          card.style.setProperty('--scp-stat-color', meta.color);
+          card.innerHTML = `<div style="display:flex; justify-content:space-between; width:100%; align-items:center;"><span class="scp-stats-card-val">${_fmtNum(totals[idx])}</span><i class="fa-solid ${meta.icon}" style="color:${meta.color}; opacity:0.4; font-size:16px;"></i></div><span class="scp-stats-card-label">${meta.label}</span>`;
+          card.addEventListener('click', () => {
+              _statsState.metric = idx;
+              container.querySelectorAll('.scp-stats-card').forEach((c, i) => c.classList.toggle('active', i === idx));
+              refreshStatsChart(container);
+          });
+          wrap.appendChild(card);
+      });
+  }
+
+  function refreshStatsChart(container) {
+      const wrap = container.querySelector('#scp-stats-chart-wrap');
+      if (!wrap) return;
+      const buckets = getStatBuckets(_statsState.scope, _statsState.period);
+      renderSVGChart(wrap, buckets, _statsState.metric, _STAT_META[_statsState.metric]);
+  }
+
+  function renderSVGChart(container, buckets, metricIdx, meta) {
+      const W = 580, H = 170, PL = 38, PR = 12, PT = 14, PB = 30;
+      const cW = W - PL - PR, cH = H - PT - PB;
+      const vals = buckets.map(b => b.vals[metricIdx] || 0);
+      const maxVal = Math.max(...vals, 1);
+
+      const px = i => PL + (buckets.length < 2 ? cW / 2 : i / (buckets.length - 1) * cW);
+      const py = v => PT + cH - (v / maxVal) * cH;
+
+      const points = buckets.map((_, i) => [px(i), py(vals[i])]);
+
+      const buildLinePath = (pts) => pts.map((p, i) => `${i===0?'M':'L'}${p[0].toFixed(2)},${p[1].toFixed(2)}`).join(' ');
+      const buildAreaPath = (pts) => buildLinePath(pts) + ` L${pts[pts.length-1][0].toFixed(2)},${(PT+cH).toFixed(2)} L${PL},${(PT+cH).toFixed(2)} Z`;
+
+      const yTicks = [0, 0.5, 1].map(f => ({ y: py(maxVal*f), lbl: _fmtNum(Math.round(maxVal*f)) }));
+      const xStep = Math.max(1, Math.ceil(buckets.length / 9));
+      const gradId = `scpsg${metricIdx}`;
+
+      const xLabels = buckets.map((b, i) => {
+          if (i % xStep !== 0 && i !== buckets.length - 1) return '';
+          return `<text x="${px(i).toFixed(1)}" y="${H-3}" text-anchor="middle" class="scp-stats-axis-label">${escHtml(b.label)}</text>`;
+      }).join('');
+
+      const existing = container.querySelector('.scp-stats-chart-inner');
+      let prevLine = existing?.querySelector('.scp-stats-line-path');
+      let prevArea = existing?.querySelector('.scp-stats-area-path');
+
+      if (!existing) {
+          container.innerHTML = `
+<div class="scp-stats-chart-inner">
+<svg class="scp-stats-svg" viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid meet">
+<defs></defs>
+<path class="scp-stats-area-path" d="" fill="none"/>
+<path class="scp-stats-line-path" d="" fill="none" stroke="${meta.color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<g class="scp-stats-xlabels"></g>
+</svg>
+<div class="scp-stats-tooltip" id="scp-stats-tt" style="display:none"></div>
+</div>`;
+          prevLine = container.querySelector('.scp-stats-line-path');
+          prevArea = container.querySelector('.scp-stats-area-path');
+      }
+
+      const svgEl2 = container.querySelector('.scp-stats-svg');
+      const defs = svgEl2?.querySelector('defs');
+      if (defs) {
+          defs.innerHTML = `<linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="${meta.color}" stop-opacity="0.22"/>
+            <stop offset="100%" stop-color="${meta.color}" stop-opacity="0.01"/>
+        </linearGradient>`;
+          prevArea.setAttribute('fill', `url(#${gradId})`);
+      }
+      prevLine.style.stroke = meta.color;
+
+      const parsePoints = (pathStr) => {
+          const matches = pathStr.match(/[ML]([\d.]+),([\d.]+)/g) || [];
+          return matches.map(m => { const [x, y] = m.slice(1).split(',').map(Number); return [x, y]; });
+      };
+      
+      let oldPts = parsePoints(prevLine.getAttribute('d') || '');
+      if (oldPts.length === 0) {
+          oldPts = points.map(p => [p[0], PT + cH]);
+      }
+      
+      const newPts = points;
+
+      const oldDotEls = container.querySelectorAll('.scp-stats-dot');
+      oldDotEls.forEach(d => d.remove());
+
+      const dotGroup = container.querySelector('.scp-stats-xlabels');
+      points.forEach((p, i) => {
+          if (vals[i] <= 0) return;
+          const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+          circle.setAttribute('class', 'scp-stats-dot');
+          circle.setAttribute('cx', p[0].toFixed(2));
+          const startY = oldPts[i] ? oldPts[i][1] : (PT + cH);
+          circle.setAttribute('cy', startY.toString()); 
+          circle.setAttribute('r', '3');
+          circle.setAttribute('fill', meta.color);
+          circle.setAttribute('data-i', i);
+          circle.style.opacity = '0';
+          if (dotGroup) svgEl2.insertBefore(circle, dotGroup);
+          else svgEl2.appendChild(circle);
+      });
+
+      const DURATION = 480;
+      const start = performance.now();
+      const lerp = (a, b, t) => a + (b - a) * t;
+      const ease = t => t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t;
+      
+      const dotEls = Array.from(container.querySelectorAll('.scp-stats-dot'));
+      const animFrame = (now) => {
+          const t = ease(Math.min(1, (now - start) / DURATION));
+          const interpolated = newPts.map((np, i) => {
+              const op = oldPts[i] || [np[0], PT + cH];
+              return [lerp(op[0], np[0], t), lerp(op[1], np[1], t)];
+          });
+          
+          prevLine.setAttribute('d', buildLinePath(interpolated));
+          prevArea.setAttribute('d', buildAreaPath(interpolated));
+          
+          dotEls.forEach((d) => {
+              const idx = parseInt(d.getAttribute('data-i') || '0');
+              d.setAttribute('cy', interpolated[idx][1].toFixed(2));
+              if (t > 0.8 && !d.style.transition) {
+                  d.style.transition = 'opacity 0.15s ease-out';
+                  d.style.opacity = '1';
+              }
+          });
+          
+          if (t < 1) requestAnimationFrame(animFrame);
+          else dotEls.forEach(d => d.style.opacity = '1');
+      };
+      requestAnimationFrame(animFrame);
+
+      const labelsEl = container.querySelector('.scp-stats-xlabels');
+      if (labelsEl) labelsEl.innerHTML = xLabels;
+      
+      if (svgEl2) {
+          svgEl2.querySelectorAll('line[x1]').forEach(l => l.remove());
+          svgEl2.querySelectorAll('text.scp-stats-axis-label').forEach(t => t.remove());
+          yTicks.forEach(({ y, lbl }) => {
+              const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+              line.setAttribute('x1', PL); line.setAttribute('y1', y.toFixed(1));
+              line.setAttribute('x2', W - PR); line.setAttribute('y2', y.toFixed(1));
+              line.setAttribute('stroke', 'rgba(255,255,255,0.06)'); line.setAttribute('stroke-width', '1');
+              const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+              text.setAttribute('x', PL - 4); text.setAttribute('y', (y + 4).toFixed(1));
+              text.setAttribute('text-anchor', 'end'); text.setAttribute('class', 'scp-stats-axis-label');
+              text.textContent = lbl;
+              svgEl2.insertBefore(line, svgEl2.firstChild);
+              svgEl2.insertBefore(text, svgEl2.firstChild);
+          });
+      }
+
+      const tt = container.querySelector('#scp-stats-tt');
+      if (!svgEl2 || !tt) return;
+
+      let hlDot = svgEl2.querySelector('.scp-stats-hl-dot');
+      if (!hlDot) {
+          hlDot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+          hlDot.setAttribute('class', 'scp-stats-hl-dot');
+          hlDot.setAttribute('r', '5');
+          hlDot.setAttribute('stroke', 'var(--scp-bg)');
+          hlDot.setAttribute('stroke-width', '2');
+          hlDot.style.display = 'none';
+          hlDot.style.pointerEvents = 'none';
+          svgEl2.appendChild(hlDot);
+      }
+
+      svgEl2._chartState = { buckets, vals, px, py, meta, W, H, tt, hlDot, lastI: -1, rafTt: null };
+
+      if (!svgEl2._chartListenersBound) {
+          svgEl2._chartListenersBound = true;
+          svgEl2.addEventListener('pointermove', e => {
+              const cs = svgEl2._chartState;
+              if (!cs || cs.rafTt) return;
+              cs.rafTt = requestAnimationFrame(() => {
+                  cs.rafTt = null;
+                  const r = svgEl2.getBoundingClientRect();
+                  const svgX = (e.clientX - r.left) / r.width * cs.W;
+                  
+                  let closestIdx = 0;
+                  let minDist = Infinity;
+                  for (let i = 0; i < cs.buckets.length; i++) {
+                      const dist = Math.abs(cs.px(i) - svgX);
+                      if (dist < minDist) { minDist = dist; closestIdx = i; }
+                  }
+                  const idx = closestIdx;
+
+                  if (idx === cs.lastI) return;
+                  cs.lastI = idx;
+                  
+                  const val = cs.vals[idx];
+                  cs.tt.style.display = '';
+                  cs.tt.innerHTML = `<span class="scp-stats-tt-label">${escHtml(cs.buckets[idx].label)}</span><span class="scp-stats-tt-val" style="color:${cs.meta.color}">${_fmtNum(val)}</span>`;
+                  
+                  const dotPxX = cs.px(idx) / cs.W * r.width;
+                  const dotPxY = cs.py(val) / cs.H * r.height;
+                  const ttW = 90;
+                  let left = dotPxX - ttW / 2;
+                  left = Math.max(0, Math.min(left, r.width - ttW));
+                  
+                  cs.tt.style.left = `${left}px`;
+                  cs.tt.style.top = `${Math.max(0, dotPxY - 42)}px`;
+
+                  cs.hlDot.setAttribute('cx', cs.px(idx).toFixed(2));
+                  cs.hlDot.setAttribute('cy', cs.py(val).toFixed(2));
+                  cs.hlDot.setAttribute('fill', cs.meta.color);
+                  cs.hlDot.style.display = '';
+              });
+          });
+          
+          svgEl2.addEventListener('pointerleave', () => {
+              const cs = svgEl2._chartState;
+              if (!cs) return;
+              cs.tt.style.display = 'none';
+              if (cs.hlDot) cs.hlDot.style.display = 'none';
+              cs.lastI = -1;
+          });
+      }
+
+      if ('ontouchstart' in window || window.innerWidth <= 900) {
+          requestAnimationFrame(() => {
+              const inner = container.querySelector('.scp-stats-chart-inner');
+              if (inner) inner.scrollLeft = inner.scrollWidth;
+          });
+      }
+  }
+
+  var featureStats = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    SM: SM,
+    _ensureStats: _ensureStats,
+    _fmtNum: _fmtNum,
+    _statDateKey: _statDateKey,
+    _statGetObj: _statGetObj,
+    _toDateKey: _toDateKey,
+    getStatBuckets: getStatBuckets,
+    getStatTotals: getStatTotals,
+    recordStat: recordStat,
+    refreshStatCards: refreshStatCards,
+    refreshStatsChart: refreshStatsChart,
+    renderSVGChart: renderSVGChart,
+    renderStatsPane: renderStatsPane
+  });
+
+  // Composer UX: Context Pills Tray, @Mentions Autocomplete, /Slash Command Palette,
+  // Chat Depth / Thinking Quick Popovers, and Interactive Token Budget Breakdown Popover (v3.0).
+
+
+  let _autocompleteState = {
+      open: false,
+      mode: null, // 'mention' | 'slash'
+      triggerStart: -1,
+      items: [],
+      activeIndex: 0,
+  };
+
+  let _tokenPopoverOpen = false;
+  let _chatPopoverOpen = false;
+
+  function _slugCommand(qp) {
+      if (qp.command && String(qp.command).trim()) {
+          const c = String(qp.command).trim();
+          return c.startsWith('/') ? c : `/${c}`;
+      }
+      const slug = String(qp.label || 'prompt')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '') || 'prompt';
+      return `/${slug}`;
+  }
+
+  function _entityIcon(type) {
+      if (type === 'character') return '🎭';
+      if (type === 'lorebook') return '📚';
+      if (type === 'lorebook_entry') return '🔖';
+      if (type === 'persona') return '👤';
+      return '•';
+  }
+
+  function _cycleMode(cur) {
+      if (cur === 'index') return 'full';
+      if (cur === 'full') return 'muted';
+      return 'index';
+  }
+
+  function _modeLabel(mode) {
+      if (mode === 'full') return 'Full';
+      if (mode === 'muted') return 'Muted';
+      return 'Idx';
+  }
+
+  // ─── Context Pills Tray ───────────────────────────────────────────────────────
+
+  function renderContextPills() {
+      const tray = document.getElementById('scp-context-tray');
+      if (!tray) return;
+
+      const session = getActiveSession(false);
+      const settings = getSettings();
+      const items = getEffectiveWorkspaceItems(session);
+
+      tray.innerHTML = '';
+
+      // 1. [+ @ Context] button
+      const addBtn = document.createElement('button');
+      addBtn.type = 'button';
+      addBtn.className = 'scp-ctx-pill scp-ctx-pill-add';
+      addBtn.id = 'scp-ctx-add-btn';
+      addBtn.title = 'Attach characters, lorebooks, entries, or personas via @mention';
+      addBtn.innerHTML = `${I.atSign}<span>Context</span>`;
+      addBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const input = document.getElementById('scp-input');
+          if (!input) return;
+          const val = input.value;
+          const prefix = val && !/\s$/.test(val) ? `${val} @` : `${val}@`;
+          input.value = prefix;
+          input.focus();
+          input.setSelectionRange(prefix.length, prefix.length);
+          autoResize(input);
+          _evaluateComposerTriggers(input);
+      });
+      tray.appendChild(addBtn);
+
+      // 2. Active workspace entity pills
+      for (const item of items) {
+          const pill = document.createElement('div');
+          pill.className = `scp-ctx-pill scp-ctx-pill--${item.mode || 'index'}${item.isActiveChatEntity ? ' scp-ctx-pill--primary' : ''}`;
+          pill.dataset.type = item.type;
+          pill.dataset.id = item.id;
+          pill.title = `${item.label} (${item.mode === 'full' ? 'Tier 1: Full context' : item.mode === 'muted' ? 'Muted (0 tokens)' : 'Tier 2: Index manifest + tool discovery'}) — click to cycle Full / Idx / Muted`;
+
+          const mainBtn = document.createElement('button');
+          mainBtn.type = 'button';
+          mainBtn.className = 'scp-ctx-pill-main';
+          mainBtn.innerHTML = `<span class="scp-ctx-pill-ico">${_entityIcon(item.type)}</span><span class="scp-ctx-pill-lbl">${escHtml(item.label)}</span><span class="scp-ctx-pill-tier">${_modeLabel(item.mode)}</span>`;
+          mainBtn.addEventListener('click', (e) => {
+              e.stopPropagation();
+              const sess = getCurrentSession();
+              const nextMode = _cycleMode(item.mode);
+              const existsInWs = (sess.workspace?.items || []).some(w => w.type === item.type && w.id === item.id);
+              if (existsInWs) {
+                  setWorkspaceItemMode(sess, item.type, item.id, nextMode);
+              } else {
+                  attachWorkspaceItem(sess, { type: item.type, id: item.id, label: item.label, mode: nextMode, meta: item.meta || {} });
+              }
+              renderContextPills();
+              updateMsgCount(sess);
+              if (_tokenPopoverOpen) renderTokenBreakdownPopover();
+          });
+          pill.appendChild(mainBtn);
+
+          if (!item.isActiveChatEntity) {
+              const rmBtn = document.createElement('button');
+              rmBtn.type = 'button';
+              rmBtn.className = 'scp-ctx-pill-rm';
+              rmBtn.title = `Remove ${item.label} from session workspace`;
+              rmBtn.textContent = '×';
+              rmBtn.addEventListener('click', (e) => {
+                  e.stopPropagation();
+                  const sess = getCurrentSession();
+                  detachWorkspaceItem(sess, item.type, item.id);
+                  renderContextPills();
+                  updateMsgCount(sess);
+                  if (_tokenPopoverOpen) renderTokenBreakdownPopover();
+              });
+              pill.appendChild(rmBtn);
+          }
+
+          tray.appendChild(pill);
+      }
+
+      // 3. [💬 Chat: N / Picked: M] pill (opens Chat Depth & Picker popover)
+      const pickedCount = Array.isArray(session?.pickedChatIndices) ? session.pickedChatIndices.length : 0;
+      const chatPill = document.createElement('button');
+      chatPill.type = 'button';
+      chatPill.className = `scp-ctx-pill scp-ctx-pill-meta${pickedCount > 0 ? ' scp-ctx-pill--full' : ''}`;
+      chatPill.id = 'scp-chat-depth-pill';
+      chatPill.title = 'Adjust main chat history depth or pick specific messages';
+      chatPill.innerHTML = `<span>💬</span><span>${pickedCount > 0 ? `Picked: ${pickedCount}` : `Chat: ${settings.contextDepth ?? 15}`}</span>`;
+      chatPill.addEventListener('click', (e) => {
+          e.stopPropagation();
+          toggleChatContextPopover();
+      });
+      tray.appendChild(chatPill);
+
+      // 4. [🧠 Think: ...] pill (cycles or reflects reasoningEffort)
+      const effLabels = {
+          follow_st: 'ST',
+          off: 'Off',
+          min: 'Min',
+          low: 'Low',
+          medium: 'Med',
+          high: 'High',
+          max: 'Max',
+      };
+      const effOrder = ['follow_st', 'off', 'min', 'low', 'medium', 'high', 'max'];
+      const curEff = settings.reasoningEffort || 'follow_st';
+      const thinkPill = document.createElement('button');
+      thinkPill.type = 'button';
+      thinkPill.className = 'scp-ctx-pill scp-ctx-pill-meta';
+      thinkPill.id = 'scp-think-pill';
+      thinkPill.title = 'Click to cycle Thinking Effort (or change in Chat/Think popover)';
+      thinkPill.innerHTML = `<span>🧠</span><span>${effLabels[curEff] || curEff}</span>`;
+      thinkPill.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const idx = effOrder.indexOf(getSettings().reasoningEffort || 'follow_st');
+          const next = effOrder[(idx + 1) % effOrder.length];
+          getSettings().reasoningEffort = next;
+          saveSettings();
+          const sel = document.getElementById('scp-reasoning-effort-quick');
+          if (sel) {
+              sel.value = next;
+              sel.dispatchEvent(new Event('change'));
+          }
+          renderContextPills();
+      });
+      tray.appendChild(thinkPill);
+  }
+
+  // ─── Chat Depth / Picker Popover ──────────────────────────────────────────────
+
+  function toggleChatContextPopover(forceState = null) {
+      const pop = document.getElementById('scp-chat-ctx-popover');
+      if (!pop) return;
+      _chatPopoverOpen = forceState !== null ? !!forceState : !_chatPopoverOpen;
+      if (_chatPopoverOpen) {
+          closeTokenBreakdownPopover();
+          closeAutocomplete();
+          pop.style.display = 'flex';
+      } else {
+          pop.style.display = 'none';
+      }
+  }
+
+  // ─── Token Budget Breakdown Popover ───────────────────────────────────────────
+
+  function closeTokenBreakdownPopover() {
+      _tokenPopoverOpen = false;
+      const pop = document.getElementById('scp-token-popover');
+      if (pop) pop.style.display = 'none';
+  }
+
+  async function renderTokenBreakdownPopover() {
+      const pop = document.getElementById('scp-token-popover');
+      if (!pop) return;
+      pop.style.display = 'flex';
+      pop.innerHTML = '<div class="scp-tok-pop-loading">Calculating token breakdown…</div>';
+
+      try {
+          const session = getActiveSession(false);
+          const draftText = document.getElementById('scp-input')?.value || '';
+          const bd = await getPayloadTokenBreakdown(session, null, draftText);
+          const total = Math.max(1, bd.total || 0);
+
+          const cats = [
+              { key: 'system', label: 'System & Directives', tokens: bd.categories?.system || 0, color: '#8b7cf8' },
+              { key: 'characters', label: 'Character Cards', tokens: bd.categories?.characters || 0, color: '#4ade80' },
+              { key: 'lorebooks', label: 'Lorebooks & World Info', tokens: bd.categories?.lorebooks || 0, color: '#38bdf8' },
+              { key: 'memories', label: 'Persistent Memory', tokens: bd.categories?.memories || 0, color: '#f472b6' },
+              { key: 'rpChat', label: 'Main Chat History', tokens: bd.categories?.rpChat || 0, color: '#fbbf24' },
+              { key: 'history', label: 'Copilot Session', tokens: bd.categories?.history || 0, color: '#a78bfa' },
+              { key: 'draft', label: 'Current Input Draft', tokens: bd.categories?.draft || 0, color: '#94a3b8' },
+          ];
+
+          const barSegments = cats
+              .filter(c => c.tokens > 0)
+              .map(c => `<div class="scp-tok-bar-seg" style="width:${Math.max(2, (c.tokens / total) * 100).toFixed(1)}%;background:${c.color}" title="${escHtml(c.label)}: ~${c.tokens.toLocaleString()} tokens"></div>`)
+              .join('');
+
+          const catRows = cats.map(c => {
+              const pct = Math.round((c.tokens / total) * 100);
+              return `<div class="scp-tok-cat-row">
+                <span class="scp-tok-dot" style="background:${c.color}"></span>
+                <span class="scp-tok-cat-lbl">${escHtml(c.label)}</span>
+                <span class="scp-tok-cat-val">~${c.tokens.toLocaleString()}t <small>(${pct}%)</small></span>
+            </div>`;
+          }).join('');
+
+          pop.innerHTML = `
+            <div class="scp-tok-pop-hdr">
+                <span>Token Budget Breakdown</span>
+                <span class="scp-tok-pop-total">~${(bd.total || 0).toLocaleString()} tkns</span>
+                <button type="button" class="scp-hbtn scp-hbtn-close" id="scp-tok-pop-close">${I.x}</button>
+            </div>
+            <div class="scp-tok-bar">${barSegments || '<div class="scp-tok-bar-empty"></div>'}</div>
+            <div class="scp-tok-cats">${catRows}</div>
+            <div class="scp-tok-ws-hdr">Workspace Entities (click tier to adjust)</div>
+            <div class="scp-tok-ws-list" id="scp-tok-ws-list"></div>
+        `;
+
+          pop.querySelector('#scp-tok-pop-close')?.addEventListener('click', (e) => {
+              e.stopPropagation();
+              closeTokenBreakdownPopover();
+          });
+
+          const wsListEl = pop.querySelector('#scp-tok-ws-list');
+          if (wsListEl) {
+              const wsEntities = bd.entities || [];
+              if (!wsEntities.length) {
+                  wsListEl.innerHTML = '<div class="scp-tok-ws-empty">No workspace entities attached. Use @mentions to add characters or lorebooks.</div>';
+              } else {
+                  for (const ent of wsEntities) {
+                      const row = document.createElement('div');
+                      row.className = 'scp-tok-ws-row';
+                      row.innerHTML = `
+                        <span class="scp-tok-ws-name">${_entityIcon(ent.type)} ${escHtml(ent.label)}</span>
+                        <span class="scp-tok-ws-tkn">~${(ent.tokens || 0).toLocaleString()}t</span>
+                        <div class="scp-tok-tier-seg">
+                            <button type="button" data-mode="full" class="${ent.mode === 'full' ? 'active' : ''}">Full</button>
+                            <button type="button" data-mode="index" class="${ent.mode === 'index' ? 'active' : ''}">Idx</button>
+                            <button type="button" data-mode="muted" class="${ent.mode === 'muted' ? 'active' : ''}">Mute</button>
+                        </div>
+                    `;
+                      row.querySelectorAll('.scp-tok-tier-seg button').forEach(btn => {
+                          btn.addEventListener('click', (e) => {
+                              e.stopPropagation();
+                              const targetMode = btn.dataset.mode;
+                              const sess = getCurrentSession();
+                              const exists = (sess.workspace?.items || []).some(w => w.type === ent.type && w.id === ent.id);
+                              if (exists) setWorkspaceItemMode(sess, ent.type, ent.id, targetMode);
+                              else attachWorkspaceItem(sess, { type: ent.type, id: ent.id, label: ent.label, mode: targetMode, meta: ent.meta || {} });
+                              renderContextPills();
+                              updateMsgCount(sess);
+                              renderTokenBreakdownPopover();
+                          });
+                      });
+                      wsListEl.appendChild(row);
+                  }
+              }
+          }
+      } catch (err) {
+          pop.innerHTML = `<div class="scp-tok-pop-loading">Error estimating tokens: ${escHtml(err?.message || String(err))}</div>`;
+      }
+  }
+
+  function toggleTokenBreakdownPopover() {
+      if (_tokenPopoverOpen) {
+          closeTokenBreakdownPopover();
+      } else {
+          toggleChatContextPopover(false);
+          closeAutocomplete();
+          _tokenPopoverOpen = true;
+          renderTokenBreakdownPopover();
+      }
+  }
+
+  // ─── @Mentions & /Slash Command Autocomplete ──────────────────────────────────
+
+  function closeAutocomplete() {
+      _autocompleteState.open = false;
+      _autocompleteState.mode = null;
+      _autocompleteState.items = [];
+      const pop = document.getElementById('scp-composer-popover');
+      if (pop) {
+          pop.style.display = 'none';
+          pop.innerHTML = '';
+      }
+  }
+
+  function _renderAutocompletePopover() {
+      const pop = document.getElementById('scp-composer-popover');
+      if (!pop) return;
+      if (!_autocompleteState.open || !_autocompleteState.items.length) {
+          closeAutocomplete();
+          return;
+      }
+
+      pop.style.display = 'flex';
+      pop.innerHTML = '';
+
+      const hdr = document.createElement('div');
+      hdr.className = 'scp-ac-hdr';
+      hdr.textContent = _autocompleteState.mode === 'mention'
+          ? 'Attach to Workspace — Enter: Index (compact) · Shift+Enter: Full'
+          : 'Slash Commands (Quick Prompts) — Enter to insert';
+      pop.appendChild(hdr);
+
+      const list = document.createElement('div');
+      list.className = 'scp-ac-list';
+
+      _autocompleteState.items.forEach((item, idx) => {
+          const row = document.createElement('button');
+          row.type = 'button';
+          row.className = `scp-ac-item${idx === _autocompleteState.activeIndex ? ' active' : ''}`;
+          if (_autocompleteState.mode === 'mention') {
+              row.innerHTML = `
+                <span class="scp-ac-ico">${_entityIcon(item.type)}</span>
+                <span class="scp-ac-main">
+                    <span class="scp-ac-title">${escHtml(item.label)}</span>
+                    ${item.subtitle ? `<span class="scp-ac-sub">${escHtml(item.subtitle)}</span>` : ''}
+                </span>
+                <span class="scp-ac-badge">${escHtml(item.type === 'lorebook_entry' ? 'Entry' : item.type)}</span>
+            `;
+          } else {
+              row.innerHTML = `
+                <span class="scp-ac-ico">${escHtml(item.icon || '⚡')}</span>
+                <span class="scp-ac-main">
+                    <span class="scp-ac-title">${escHtml(item.command)} <small>${escHtml(item.label)}</small></span>
+                    <span class="scp-ac-sub">${escHtml(item.preview)}</span>
+                </span>
+            `;
+          }
+          row.addEventListener('mousedown', (e) => {
+              e.preventDefault(); // keep input focus
+              _selectAutocompleteItem(idx, e.shiftKey);
+          });
+          list.appendChild(row);
+      });
+
+      pop.appendChild(list);
+      const activeEl = list.children[_autocompleteState.activeIndex];
+      if (activeEl && typeof activeEl.scrollIntoView === 'function') {
+          activeEl.scrollIntoView({ block: 'nearest' });
+      }
+  }
+
+  function _selectAutocompleteItem(idx, fullMode = false) {
+      const input = document.getElementById('scp-input');
+      const item = _autocompleteState.items[idx];
+      if (!input || !item) return;
+
+      const val = input.value;
+      const caret = input.selectionStart ?? val.length;
+      const before = val.slice(0, _autocompleteState.triggerStart);
+      const after = val.slice(caret);
+
+      if (_autocompleteState.mode === 'mention') {
+          const sess = getCurrentSession();
+          const mode = fullMode ? 'full' : (item.defaultMode || 'index');
+          attachWorkspaceItem(sess, {
+              type: item.type,
+              id: item.id,
+              label: item.label,
+              mode,
+              meta: item.meta || {},
+          });
+          const insertText = `@${item.label} `;
+          input.value = `${before}${insertText}${after}`;
+          const nextPos = before.length + insertText.length;
+          input.setSelectionRange(nextPos, nextPos);
+          autoResize(input);
+          renderContextPills();
+          updateMsgCount(sess);
+          toastr.info(`Attached "${item.label}" (${mode === 'full' ? 'Full' : 'Index'}) to workspace.`, EXT_DISPLAY, { timeOut: 2200 });
+      } else if (_autocompleteState.mode === 'slash') {
+          const insertText = item.text || '';
+          input.value = `${before}${insertText}${after}`;
+          const nextPos = before.length + insertText.length;
+          input.setSelectionRange(nextPos, nextPos);
+          autoResize(input);
+          recordStat(SM.qp);
+          updateMsgCount(getActiveSession(false));
+      }
+
+      closeAutocomplete();
+      input.focus();
+  }
+
+  async function _evaluateComposerTriggers(input) {
+      const val = input.value || '';
+      const caret = input.selectionStart ?? val.length;
+      const beforeCaret = val.slice(0, caret);
+
+      // 1. Check /slash command at start of input
+      const slashMatch = beforeCaret.match(/^\/([^\s]*)$/);
+      if (slashMatch) {
+          const q = slashMatch[1].toLowerCase();
+          const prompts = getSettings().quickPrompts || [];
+          const matches = prompts
+              .map(qp => ({
+                  command: _slugCommand(qp),
+                  label: qp.label || '',
+                  icon: qp.icon || '⚡',
+                  text: qp.text || '',
+                  preview: String(qp.text || '').replace(/\s+/g, ' ').slice(0, 80),
+              }))
+              .filter(p => !q || p.command.toLowerCase().includes(q) || p.label.toLowerCase().includes(q));
+
+          if (matches.length > 0) {
+              _autocompleteState = {
+                  open: true,
+                  mode: 'slash',
+                  triggerStart: 0,
+                  query: q,
+                  items: matches,
+                  activeIndex: 0,
+              };
+              _renderAutocompletePopover();
+              return;
+          }
+          closeAutocomplete();
+          return;
+      }
+
+      // 2. Check @mention anywhere preceded by start or whitespace
+      const mentionMatch = beforeCaret.match(/(?:^|\s)@([^\s@]*)$/);
+      if (mentionMatch) {
+          const q = mentionMatch[1] || '';
+          const triggerStart = caret - q.length - 1;
+          const candidates = await getAtMentionCandidates(q);
+          if (candidates.length > 0) {
+              _autocompleteState = {
+                  open: true,
+                  mode: 'mention',
+                  triggerStart,
+                  query: q,
+                  items: candidates,
+                  activeIndex: 0,
+              };
+              _renderAutocompletePopover();
+              return;
+          }
+          closeAutocomplete();
+          return;
+      }
+
+      if (_autocompleteState.open) closeAutocomplete();
+  }
+
+  function isAutocompleteOpen() {
+      return _autocompleteState.open;
+  }
+
+  function handleComposerKeydown(e) {
+      if (!_autocompleteState.open) return false;
+      if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          _autocompleteState.activeIndex = (_autocompleteState.activeIndex + 1) % _autocompleteState.items.length;
+          _renderAutocompletePopover();
+          return true;
+      }
+      if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          _autocompleteState.activeIndex = (_autocompleteState.activeIndex - 1 + _autocompleteState.items.length) % _autocompleteState.items.length;
+          _renderAutocompletePopover();
+          return true;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+          e.preventDefault();
+          e.stopPropagation();
+          _selectAutocompleteItem(_autocompleteState.activeIndex, e.shiftKey);
+          return true;
+      }
+      if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeAutocomplete();
+          return true;
+      }
+      return false;
+  }
+
+  function setupComposerListeners() {
+      const input = document.getElementById('scp-input');
+      if (input && !input.dataset.scpComposerBound) {
+          input.dataset.scpComposerBound = '1';
+          input.addEventListener('input', () => {
+              _evaluateComposerTriggers(input);
+          });
+          input.addEventListener('keydown', (e) => {
+              handleComposerKeydown(e);
+          }, true); // capture phase so Enter selects autocomplete BEFORE sending!
+      }
+
+      const tokenEl = document.getElementById('scp-token-count');
+      if (tokenEl && !tokenEl.dataset.scpPopBound) {
+          tokenEl.dataset.scpPopBound = '1';
+          tokenEl.classList.add('scp-token-count--clickable');
+          tokenEl.title = 'Click for interactive Token Budget Breakdown & Tier controls';
+          tokenEl.addEventListener('click', (e) => {
+              e.stopPropagation();
+              toggleTokenBreakdownPopover();
+          });
+      }
+
+      document.addEventListener('click', (e) => {
+          if (_tokenPopoverOpen) {
+              const pop = document.getElementById('scp-token-popover');
+              const tok = document.getElementById('scp-token-count');
+              if (pop && !pop.contains(e.target) && e.target !== tok) {
+                  closeTokenBreakdownPopover();
+              }
+          }
+          if (_chatPopoverOpen) {
+              const pop = document.getElementById('scp-chat-ctx-popover');
+              const pill = document.getElementById('scp-chat-depth-pill');
+              if (pop && !pop.contains(e.target) && !pill?.contains(e.target)) {
+                  toggleChatContextPopover(false);
+              }
+          }
+          if (_autocompleteState.open) {
+              const pop = document.getElementById('scp-composer-popover');
+              const inp = document.getElementById('scp-input');
+              const addBtn = document.getElementById('scp-ctx-add-btn');
+              if (pop && !pop.contains(e.target) && e.target !== inp && !addBtn?.contains(e.target)) {
+                  closeAutocomplete();
+              }
+          }
+      });
+
+      renderContextPills();
+  }
+
+  function reconstructLBChangesBlock(pendingChanges) {
+      if (!pendingChanges.length) return '';
+      return '```lorebook-changes\n{"changes": ' + JSON.stringify(pendingChanges, null, 2) + '}\n```';
+  }
+
+  function openDiffModal(change, originalEntry) {
+      const originalContent = originalEntry?.content || '';
+      let newContent = change.content || '';
+      
+      if (change.action === 'patch' && originalEntry) {
+          let current = originalContent;
+          for (const patch of (change.patches || [])) {
+              const { result } = applySearchReplaceToField(current, patch.search || patch.anchor || '', patch.replace || '');
+              current = result;
+          }
+          newContent = current;
+      } else if (change.action === 'prepend' && originalEntry) {
+          newContent = (change.content || '') + originalContent;
+      } else if (change.action === 'append' && originalEntry) {
+          newContent = originalContent + (change.content || '');
+      }
+      
+      const entryName = change.name || originalEntry?.comment || `Entry #${change.uid || '?'}`;
+      const title = `Diff: "${entryName}" in ${change.worldName || '?'}`;
+      openTextDiffModal(title, originalContent, newContent);
+  }
+
+  function renderLBHistoryContent(msg, contentEl) {
+      contentEl.innerHTML = '';
+      const lines = msg.appliedLines || [];
+      const accepted = lines.filter(l => l.includes('ACCEPTED')).length;
+      const rejected = lines.filter(l => l.includes('REJECTED')).length;
+      const dismissed = lines.filter(l => l.includes('DISMISSED')).length;
+
+      const summaryParts = [];
+      if (accepted) summaryParts.push(`${accepted} applied`);
+      if (rejected) summaryParts.push(`${rejected} rejected`);
+      if (dismissed) summaryParts.push(`${dismissed} dismissed`);
+      const summaryStr = summaryParts.length ? summaryParts.join(', ') : `${lines.length} change${lines.length !== 1 ? 's' : ''}`;
+
+      const summaryRow = document.createElement('div');
+      summaryRow.style.cssText = 'font-size:12px;font-weight:600;color:var(--scp-text);margin-bottom:4px';
+      summaryRow.textContent = `System Notification: ${summaryStr}`;
+      contentEl.appendChild(summaryRow);
+
+      if (lines.length) {
+          const details = document.createElement('details');
+          details.className = 'scp-hist-details';
+          const summary = document.createElement('summary');
+          summary.className = 'scp-hist-summary';
+          summary.textContent = 'Show details';
+          details.appendChild(summary);
+
+          const detailsBody = document.createElement('div');
+          detailsBody.className = 'scp-hist-body';
+          for (const line of lines) {
+              const stripped = line.replace(/\*\*/g, '').replace(/`/g, '');
+              const isAccepted = stripped.includes('ACCEPTED');
+              const isRejected = stripped.includes('REJECTED') && !stripped.includes('DISMISSED');
+              const dot = document.createElement('div');
+              dot.className = 'scp-hist-item';
+              dot.style.cssText = `display:flex;align-items:baseline;gap:6px;padding:2px 0;font-size:11px;color:${isAccepted ? 'var(--scp-success)' : isRejected ? 'var(--scp-danger)' : 'var(--scp-text-muted)'}`;
+              const marker = document.createElement('span');
+              marker.style.cssText = `width:5px;height:5px;border-radius:50%;background:currentColor;flex-shrink:0;margin-top:5px;display:inline-block`;
+              const text = document.createElement('span');
+              const m2 = stripped.match(/(?:ACCEPTED|REJECTED|DISMISSED[^:]*): (.+)/);
+              text.textContent = m2 ? m2[1] : stripped;
+              dot.appendChild(marker);
+              dot.appendChild(text);
+              detailsBody.appendChild(dot);
+          }
+          details.appendChild(detailsBody);
+          contentEl.appendChild(details);
+      }
+  }
+
+  function appendLBHistoryEl(msg, afterMsgId = null) {
+      const c = document.getElementById('scp-messages');
+      if (!c) return;
+      c.querySelector('.scp-empty-state')?.remove();
+
+      const wrap = document.createElement('div');
+      wrap.className = 'scp-msg scp-msg-lb-history';
+      wrap.dataset.id = msg.id;
+
+      const avatar = document.createElement('div');
+      avatar.className = 'scp-msg-avatar scp-msg-avatar-lb';
+      
+      if (msg.isCharEditHistory) {
+          avatar.innerHTML = '<i class="fa-solid fa-user-pen" style="font-size:14px; padding-left:1px;"></i>';
+      } else if (msg.isPersonaEditHistory) {
+          avatar.innerHTML = '<i class="fa-solid fa-id-card" style="font-size:14px; padding-left:1px;"></i>';
+      } else if (msg.isChatEditHistory) {
+          avatar.innerHTML = '<i class="fa-solid fa-comments" style="font-size:14px; padding-left:1px;"></i>';
+      } else {
+          avatar.innerHTML = I.book;
+      }
+
+      const body = document.createElement('div');
+      body.className = 'scp-msg-body';
+
+      const contentEl = document.createElement('div');
+      contentEl.className = 'scp-msg-content scp-lb-history-content';
+      renderLBHistoryContent(msg, contentEl);
+
+      const meta = document.createElement('div');
+      meta.className = 'scp-msg-meta';
+      meta.textContent = new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+      const closeBtn = document.createElement('button');
+      closeBtn.className = 'scp-msg-btn scp-lb-history-close';
+      closeBtn.innerHTML = I.x;
+      closeBtn.title = 'Dismiss notification';
+      closeBtn.addEventListener('click', () => {
+          const session = getCurrentSession();
+          deleteMsg(session, msg.id);
+          wrap.remove();
+          updateMsgCount(session);
+      });
+
+      body.appendChild(contentEl);
+      body.appendChild(closeBtn);
+      body.appendChild(meta);
+      wrap.appendChild(avatar); wrap.appendChild(body);
+      
+      const anchor = afterMsgId
+          ? (c.querySelector(`.scp-lb-proposal-card[data-for="${afterMsgId}"]`) || c.querySelector(`.scp-msg[data-id="${afterMsgId}"]`))
+          : null;
+      if (anchor) anchor.after(wrap);
+      else c.appendChild(wrap);
+      updateMsgCount(getCurrentSession());
+      if (!anchor) scrollToBottom();
+  }
+
+  function logLBHistoryChanges(changes, statusStr, afterMsgId = null) {
+      if (!changes || !changes.length) return;
+      try {
+          const session = getCurrentSession();
+          const icons = {
+              create_book: '📚',
+              bind_character: '🔗',
+              unbind_character: '⛓️‍💥',
+              add: '✚',
+              edit: '✎',
+              update: '⚙',
+              bulk_update: '⚙',
+              patch: '✂',
+              prepend: '⬆',
+              append: '⬇',
+              delete: '✕',
+          };
+          const statusIcon = statusStr === 'Accepted' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
+          const actionText = statusStr === 'Accepted' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED (ignored)');
+
+          const newLines = changes.map(c => {
+              const act = (c.action || 'edit').toUpperCase();
+              if (c.action === 'create_book') {
+                  return `${statusIcon} **${actionText}**: 📚 CREATE_BOOK \`${escHtml(c.worldName || '?')}\``;
+              }
+              if (c.action === 'bind_character' || c.action === 'unbind_character') {
+                  return `${statusIcon} **${actionText}**: 🔗 ${act} \`${escHtml(c.worldName || '?')}\` (${escHtml(c.slot || 'primary')}) ↔ ${escHtml(c.character || '?')}`;
+              }
+              const label = c.action === 'bulk_update'
+                  ? `${(c.uids || []).length} entries`
+                  : `"${escHtml(c.name || c.originalName || `Entry #${c.uid ?? '?'}`)}"`;
+              return `${statusIcon} **${actionText}**: ${icons[c.action] || '·'} ${act} ${label} in \`${escHtml(c.worldName || '?')}\``;
+          });
+
+          if (afterMsgId && addHistoryToSwipe(afterMsgId, newLines)) return;
+
+          const histText = `**System Notification** — User interaction with proposed lorebook changes:\n${newLines.join('\n')}`;
+          const histMsg = addMessage(session, 'system', histText, { isLBHistory: true, appliedLines: [...newLines] });
+          appendLBHistoryEl(histMsg);
+      } catch (_) {}
+  }
+
+  async function applyLBChanges(changes, afterMsgId = null) {
+      const result = await applyLBChangesEngine(changes, { createMissingBook: true });
+      if (result.failed.length > 0) {
+          for (const f of result.failed.slice(0, 3)) {
+              toastr.warning(`[LB] ${f.error}`, EXT_DISPLAY, { timeOut: 8000 });
+          }
+      }
+      if (result.createdBooks?.length) {
+          for (const bn of result.createdBooks) {
+              try { attachToWorkspace({ type: 'lorebook', id: bn, label: bn, mode: 'index' }); } catch (_) {}
+          }
+      }
+      if (result.applied.length > 0) {
+          recordStat(SM.lb, result.applied.length);
+          logLBHistoryChanges(result.applied.map(a => a.change), 'Accepted', afterMsgId);
+      }
+      return result;
+  }
+
+  function _summarizeLBChange(c) {
+      const parts = [];
+      if (c.action === 'create_book') {
+          parts.push('New World Info file');
+          return parts.join(' · ');
+      }
+      if (c.action === 'bind_character' || c.action === 'unbind_character') {
+          parts.push(`Character: ${c.character || '?'}`);
+          parts.push(`slot: ${c.slot || 'primary'}`);
+          return parts.join(' · ');
+      }
+      if (c.worldName) parts.push(`in ${getDisplayName(c.worldName)}`);
+      if (c.action === 'bulk_update') {
+          parts.push(`UIDs: ${(c.uids || []).slice(0, 8).join(', ')}${(c.uids || []).length > 8 ? ` (+${c.uids.length - 8})` : ''}`);
+          const setKeys = Object.entries(c.set || {}).map(([k, v]) => `${k}=${JSON.stringify(v)}`);
+          if (setKeys.length) parts.push(setKeys.join(', '));
+      } else {
+          if (c.uid != null) parts.push(`uid #${c.uid}`);
+          if (Array.isArray(c.triggers) && c.triggers.length) parts.push(`keys: ${c.triggers.slice(0, 4).join(', ')}`);
+          if (c.constant) parts.push('constant');
+          if (c.disable) parts.push('disabled');
+          if (c.outlet || c.outlet_name) parts.push(`outlet: ${c.outlet_name || '(auto)'}`);
+          if (c.order !== undefined) parts.push(`order ${c.order}`);
+          if (c.position !== undefined) parts.push(`pos ${c.position}`);
+          if (c.depth !== undefined) parts.push(`depth ${c.depth}`);
+          if (c.probability !== undefined) parts.push(`prob ${c.probability}%`);
+      }
+      return parts.join(' · ');
+  }
+
+  function _previewLBChange(c) {
+      if (c.action === 'create_book') {
+          return `Create new standalone lorebook "${c.worldName}"`;
+      }
+      if (c.action === 'bind_character') {
+          return `Bind "${c.worldName}" to ${c.character} (${c.slot || 'primary'} slot)`;
+      }
+      if (c.action === 'unbind_character') {
+          return `Unbind "${c.worldName}" from ${c.character} (${c.slot || 'primary'} slot)`;
+      }
+      if (c.action === 'bulk_update') {
+          const setStr = Object.entries(c.set || {}).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join(', ');
+          return `Apply to ${(c.uids || []).length} entries: ${setStr}`;
+      }
+      if (c.action === 'patch' && Array.isArray(c.patches) && c.patches.length) {
+          const first = c.patches[0];
+          return `${c.patches.length} patch(es): "${(first.search || first.anchor || '').slice(0, 60)}" → "${(first.replace || '').slice(0, 60)}"`;
+      }
+      if (c.content) {
+          const s = String(c.content);
+          return s.length > 160 ? s.slice(0, 160) + '…' : s;
+      }
+      return '';
+  }
+
+  function renderProposalCard(changes, msgEl) {
+      if (!changes?.length) return;
+      const msgId = msgEl.dataset.id;
+      _dbgAdd('LB_PROPOSAL_CARD_RENDER', { msgId, changesCount: changes.length });
+
+      document.querySelector(`.scp-lb-proposal-card[data-for="${msgId}"]`)?.remove();
+
+      const actionLabels = {
+          create_book: '+ Book',
+          bind_character: '🔗 Bind',
+          unbind_character: 'Unbind',
+          add: '+ Add',
+          edit: '✎ Edit',
+          update: '⚙ Update',
+          bulk_update: '⚙ Bulk',
+          patch: '✂ Patch',
+          prepend: '⬆ Prepend',
+          append: '⬇ Append',
+          delete: '✕ Delete',
+      };
+
+      const items = changes.map((c, idx) => {
+          const copy = { ...c };
+          let title = copy.name || copy.originalName || `Entry #${copy.uid ?? '?'}`;
+          if (copy.action === 'bulk_update') title = `Bulk update (${(copy.uids || []).length} entries)`;
+          else if (copy.action === 'create_book') title = `Create Lorebook: ${copy.worldName}`;
+          else if (copy.action === 'bind_character') title = `Bind "${copy.worldName}" → ${copy.character}`;
+          else if (copy.action === 'unbind_character') title = `Unbind "${copy.worldName}" × ${copy.character}`;
+          return {
+              id: `lb_${idx}`,
+              action: copy.action || 'edit',
+              actionLabel: actionLabels[copy.action] || (copy.action || 'edit').toUpperCase(),
+              title,
+              subtitle: _summarizeLBChange(copy),
+              preview: _previewLBChange(copy),
+              selected: true,
+              hasDiff: ['edit', 'update', 'patch', 'prepend', 'append'].includes(copy.action),
+              data: copy,
+          };
+      });
+
+      const syncPendingToMessage = (remainingChanges) => {
+          const session = getCurrentSession();
+          const msg = session.messages.find(m => m.id === msgId);
+          if (!msg) return;
+          const stripped = stripLBChangesBlock(msg.content);
+          msg.content = remainingChanges.length === 0
+              ? stripped
+              : stripped + '\n\n' + reconstructLBChangesBlock(remainingChanges);
+          if (msg.swipes) msg.swipes[msg.swipeIndex || 0].content = msg.content;
+          saveSessionsToMetadata();
+      };
+
+      // Track remaining pending changes & transactional undo steps for 1-click Undo.
+      let pendingSet = new Set(items.map(it => it.id));
+
+      const card = createGroupedProposalCard({
+          cardClass: 'scp-lb-proposal-card',
+          msgId,
+          iconHtml: I.book,
+          title: 'Proposed Lorebook Changes',
+          items,
+          onDiff: async (item) => {
+              const c = item.data;
+              const { origEntry } = await resolveLBChangeTarget(c);
+              if (!origEntry) {
+                  toastr.warning('Could not find original entry to compare against.', EXT_DISPLAY);
+                  return;
+              }
+              openDiffModal(c, origEntry);
+          },
+          renderEditPanel: (item, container) => {
+              const c = item.data;
+              if (c.action === 'delete') {
+                  container.textContent = 'This item will delete the target entry (pre-write backup is saved for 1-click Undo).';
+                  return;
+              }
+              const mkRow = (labelText, el) => {
+                  const row = document.createElement('div');
+                  row.className = 'scp-lb-pe-row';
+                  const lbl = document.createElement('label');
+                  lbl.className = 'scp-lb-pe-label';
+                  lbl.textContent = labelText;
+                  row.append(lbl, el);
+                  return row;
+              };
+              if (c.action === 'create_book') {
+                  const bnInp = document.createElement('input');
+                  bnInp.type = 'text';
+                  bnInp.className = 'scp-lb-pe-input';
+                  bnInp.value = c.worldName || '';
+                  bnInp.addEventListener('input', () => { c.worldName = bnInp.value; });
+                  container.appendChild(mkRow('Book Name', bnInp));
+                  return;
+              }
+              if (c.action === 'bind_character' || c.action === 'unbind_character') {
+                  const bnInp = document.createElement('input');
+                  bnInp.type = 'text';
+                  bnInp.className = 'scp-lb-pe-input';
+                  bnInp.value = c.worldName || '';
+                  bnInp.addEventListener('input', () => { c.worldName = bnInp.value; });
+                  const chInp = document.createElement('input');
+                  chInp.type = 'text';
+                  chInp.className = 'scp-lb-pe-input';
+                  chInp.value = c.character || '';
+                  chInp.addEventListener('input', () => { c.character = chInp.value; });
+                  const slotSel = document.createElement('select');
+                  slotSel.className = 'scp-lb-pe-input';
+                  ['primary', 'extra'].forEach(s => {
+                      const o = document.createElement('option');
+                      o.value = s; o.textContent = s === 'primary' ? 'Primary Lorebook' : 'Additional Lorebook (Extra)';
+                      if ((c.slot || 'primary') === s) o.selected = true;
+                      slotSel.appendChild(o);
+                  });
+                  slotSel.addEventListener('change', () => { c.slot = slotSel.value; });
+                  container.append(mkRow('Lorebook', bnInp), mkRow('Character', chInp), mkRow('Slot', slotSel));
+                  return;
+              }
+
+              const activeBooks = getActiveLorebookNames();
+              const bookSelect = document.createElement('select');
+              bookSelect.className = 'scp-lb-pe-input';
+              const opts = [...new Set([c.worldName, ...activeBooks].filter(Boolean))];
+              for (const b of opts) {
+                  const o = document.createElement('option');
+                  o.value = b;
+                  o.textContent = getDisplayName(b);
+                  if (b === c.worldName) o.selected = true;
+                  bookSelect.appendChild(o);
+              }
+              bookSelect.addEventListener('change', () => { c.worldName = bookSelect.value; });
+              container.appendChild(mkRow('Lorebook', bookSelect));
+
+              if (c.action === 'bulk_update') {
+                  const uidsInp = document.createElement('input');
+                  uidsInp.type = 'text';
+                  uidsInp.className = 'scp-lb-pe-input';
+                  uidsInp.value = (c.uids || []).join(', ');
+                  uidsInp.addEventListener('input', () => {
+                      c.uids = uidsInp.value.split(',').map(s => Number(s.trim())).filter(Number.isFinite);
+                  });
+                  container.appendChild(mkRow('UIDs', uidsInp));
+
+                  const setTa = document.createElement('textarea');
+                  setTa.className = 'scp-lb-pe-textarea';
+                  setTa.rows = 3;
+                  setTa.value = JSON.stringify(c.set || {}, null, 2);
+                  setTa.addEventListener('input', () => {
+                      try { c.set = JSON.parse(setTa.value); } catch (_) {}
+                  });
+                  container.appendChild(mkRow('Fields (JSON)', setTa));
+                  return;
+              }
+
+              const nameInput = document.createElement('input');
+              nameInput.type = 'text';
+              nameInput.className = 'scp-lb-pe-input';
+              nameInput.value = c.name || '';
+              nameInput.addEventListener('input', () => { c.name = nameInput.value; });
+              container.appendChild(mkRow('Name', nameInput));
+
+              const trigInput = document.createElement('input');
+              trigInput.type = 'text';
+              trigInput.className = 'scp-lb-pe-input';
+              trigInput.value = Array.isArray(c.triggers) ? c.triggers.join(', ') : '';
+              trigInput.placeholder = c.triggers === null ? '(keep existing)' : 'comma-separated keywords';
+              trigInput.addEventListener('input', () => {
+                  const v = trigInput.value.trim();
+                  c.triggers = v === '' ? null : v.split(',').map(s => s.trim()).filter(Boolean);
+              });
+              container.appendChild(mkRow('Keys', trigInput));
+
+              if (c.action === 'patch') {
+                  (c.patches || []).forEach((patch) => {
+                      const searchTa = document.createElement('textarea');
+                      searchTa.className = 'scp-lb-pe-textarea';
+                      searchTa.rows = 2;
+                      searchTa.value = patch.search || patch.anchor || '';
+                      searchTa.addEventListener('input', () => { patch.search = searchTa.value; });
+                      const replaceTa = document.createElement('textarea');
+                      replaceTa.className = 'scp-lb-pe-textarea';
+                      replaceTa.rows = 3;
+                      replaceTa.value = patch.replace || '';
+                      replaceTa.addEventListener('input', () => { patch.replace = replaceTa.value; });
+                      container.appendChild(mkRow('Anchor', searchTa));
+                      container.appendChild(mkRow('Replace', replaceTa));
+                  });
+              } else {
+                  const contentTa = document.createElement('textarea');
+                  contentTa.className = 'scp-lb-pe-textarea';
+                  contentTa.rows = 4;
+                  contentTa.value = c.content || '';
+                  contentTa.addEventListener('input', () => { c.content = contentTa.value; });
+                  container.appendChild(mkRow('Content', contentTa));
+              }
+
+              // Compact row for Order / Depth / Position / Probability
+              const settingsRow = document.createElement('div');
+              settingsRow.style.cssText = 'display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:4px;';
+              const mkNum = (ph, key) => {
+                  const inp = document.createElement('input');
+                  inp.type = 'number';
+                  inp.className = 'scp-lb-pe-input';
+                  inp.placeholder = ph;
+                  if (c[key] !== undefined && c[key] !== null) inp.value = String(c[key]);
+                  inp.addEventListener('input', () => {
+                      if (inp.value === '') delete c[key];
+                      else c[key] = Number(inp.value);
+                  });
+                  return inp;
+              };
+              settingsRow.append(
+                  mkNum('Order', 'order'),
+                  mkNum('Depth', 'depth'),
+                  mkNum('Pos 0-7', 'position'),
+                  mkNum('Prob %', 'probability'),
+              );
+              container.appendChild(mkRow('Settings', settingsRow));
+
+              const flagsWrap = document.createElement('div');
+              flagsWrap.style.cssText = 'display:flex;gap:12px;flex-wrap:wrap;margin-top:4px;';
+              const mkCb = (lbl, checked, onChange) => {
+                  const w = document.createElement('label');
+                  w.className = 'scp-sp-check';
+                  const cb = document.createElement('input');
+                  cb.type = 'checkbox';
+                  cb.checked = !!checked;
+                  cb.addEventListener('change', () => onChange(cb.checked));
+                  w.append(cb, Object.assign(document.createElement('span'), { textContent: lbl }));
+                  return w;
+              };
+              flagsWrap.append(
+                  mkCb('Constant', c.constant, v => { c.constant = v; }),
+                  mkCb('Disabled', c.disable, v => { c.disable = v; }),
+                  mkCb('Outlet', c.outlet || !!c.outlet_name, v => { c.outlet = v; }),
+              );
+              container.appendChild(flagsWrap);
+          },
+          onApply: async (selectedItems) => {
+              const selectedChanges = selectedItems.map(it => it.data);
+              const res = await applyLBChanges(selectedChanges, msgId);
+
+              // Map results back to their exact card item instances.
+              const changeToItem = new Map(selectedItems.map(it => [it.data, it]));
+              const appliedItems = [];
+              const failedItems = [];
+              const appliedDataSet = new Set();
+
+              for (const a of res.applied) {
+                  const origItem = selectedItems.find(it => it.data === a.change)
+                      || selectedItems.find(it => it.data.action === a.change.action && it.data.name === a.change.name && it.data.worldName === a.change.worldName);
+                  if (origItem) {
+                      appliedItems.push({ item: origItem, summary: a.summary });
+                      appliedDataSet.add(origItem.id);
+                      pendingSet.delete(origItem.id);
+                  }
+              }
+              for (const f of res.failed) {
+                  const origItem = changeToItem.get(f.change)
+                      || selectedItems.find(it => !appliedDataSet.has(it.id) && it.data.worldName === f.bookName);
+                  if (origItem) failedItems.push({ item: origItem, error: f.error });
+              }
+
+              const remaining = items.filter(it => pendingSet.has(it.id)).map(it => it.data);
+              syncPendingToMessage(remaining);
+
+              const csId = res.undoSteps?.length
+                  ? createChangeset(`Lorebook batch (${appliedItems.length})`, res.undoSteps)
+                  : null;
+              if (appliedItems.length > 0) {
+                  toastr.success(`[LB] Applied ${appliedItems.length} change${appliedItems.length === 1 ? '' : 's'}.`, EXT_DISPLAY);
+              }
+
+              return {
+                  applied: appliedItems,
+                  failed: failedItems,
+                  backupId: csId,
+              };
+          },
+          onUndo: async (changesetId) => {
+              const res = await undoChangeset(changesetId);
+              if (res.ok) {
+                  toastr.info('[LB] Reverted lorebook changes from backup.', EXT_DISPLAY);
+              }
+              return res.ok;
+          },
+          onDismiss: () => {
+              const dismissed = items.filter(it => pendingSet.has(it.id)).map(it => it.data);
+              _dbgAdd('LB_PROPOSAL_ACTION', { action: 'dismissed', msgId, dismissedCount: dismissed.length });
+              if (dismissed.length > 0) logLBHistoryChanges(dismissed, 'Dismissed', msgId);
+              pendingSet.clear();
+              syncPendingToMessage([]);
+          },
+      });
+
+      card.style.margin = '8px 0 0 0';
+      const body = msgEl.querySelector('.scp-msg-body');
+      if (body) body.insertBefore(card, body.querySelector('.scp-swipe-bar'));
+      else msgEl.after(card);
+      bringWindowToFront();
+  }
+
+  async function openLorebookManager() {
+      const overlay = document.getElementById('scp-lb-overlay');
+      if (!overlay) return;
+      _dbgAdd('LB_UI_OPEN');
+      applyCustomTheme(getSettings().customTheme || THEME_PRESETS.default);
+      overlay.style.display = 'flex';
+      bringWindowToFront();
+      const s = getSettings();
+      if (document.getElementById('scp-lb-search')) document.getElementById('scp-lb-search').value = state.lbSearchQuery;
+      
+      // wiCache clear logic
+      Object.keys(wiCache).forEach(k => delete wiCache[k]);
+      
+      await buildLorebookContextBlock(s).catch(() => {});
+      await refreshLorebookList().catch(e => console.error(`[${EXT_DISPLAY}] LB list:`, e));
+      if (state.lbActiveBook) await renderEntryList(state.lbActiveBook, state.lbSearchQuery).catch(() => {});
+  }
+
+  function closeLorebookManager() {
+      document.getElementById('scp-lb-overlay').style.display = 'none';
+      _dbgAdd('LB_UI_CLOSE');
+  }
+
+  function _applyLBBookCheckState(item, name, s) {
+      const isSelected = s.lorebookSelectedBooks.includes(name);
+      const isExcluded = (s.lorebookExcludedBooks || []).includes(name);
+      const check = item.querySelector('.scp-lb-book-check');
+      if (!check) return;
+      check.classList.remove('checked', 'excluded');
+      if (isSelected) check.classList.add('checked');
+      else if (isExcluded) check.classList.add('excluded');
+      check.title = isSelected ? 'Selected: all entries included — click to exclude' : isExcluded ? 'Excluded: all entries blocked — click to reset' : 'Default — click to include all';
+      item.classList.toggle('selected', isSelected);
+      item.classList.toggle('lb-excluded', isExcluded);
+      const isForced = isSelected || isExcluded;
+      if (item.classList.contains('lb-book-open')) {
+          const entriesEl = document.getElementById('scp-lb-entries');
+          if (entriesEl) entriesEl.classList.toggle('lb-entries-dimmed', isForced);
+      }
+  }
+
+  let _lbScope = 'active'; // 'active' | 'all'
+  let _lbBookSearch = '';
+
+  function _getBookWorkspaceMode(bookName) {
+      const sess = getCurrentSession();
+      const ws = getEffectiveWorkspaceItems(sess);
+      const found = ws.find(it => it.type === 'lorebook' && it.id === bookName);
+      return found ? found.mode : null;
+  }
+
+  async function refreshLorebookList() {
+      const listEl = document.getElementById('scp-lb-book-list');
+      if (!listEl) return;
+      const ctx = SillyTavern.getContext();
+      if (typeof ctx.updateWorldInfoList === 'function') ctx.updateWorldInfoList().catch(() => {});
+
+      document.querySelectorAll('#scp-lb-scope-tabs .scp-mgr-scope-btn').forEach(btn => {
+          btn.classList.toggle('active', btn.dataset.scope === _lbScope);
+      });
+
+      const activeNamesArray = getActiveLorebookNames();
+      const activeSet = new Set(activeNamesArray);
+      const wsBooks = getEffectiveWorkspaceItems(getCurrentSession())
+          .filter(it => it.type === 'lorebook' && it.id)
+          .map(it => it.id);
+      const allBooks = _lbScope === 'all'
+          ? [...new Set([...activeNamesArray, ...wsBooks, ...getWorldNames()])]
+          : [...new Set([...activeNamesArray, ...wsBooks])];
+
+      const q = _lbBookSearch.trim().toLowerCase();
+      const visibleNames = q
+          ? allBooks.filter(n => getDisplayName(n).toLowerCase().includes(q) || n.toLowerCase().includes(q))
+          : allBooks;
+
+      const s = getSettings();
+      listEl.innerHTML = '';
+
+      if (!visibleNames.length) {
+          listEl.innerHTML = `<div class="scp-lb-loading">${q ? 'No lorebooks match that filter.' : (_lbScope === 'active' ? 'No active lorebooks found.<br><small style="opacity:.5">Switch to "All Books" or click + to create a new lorebook.</small>' : 'No lorebooks installed yet.<br><small style="opacity:.5">Click + above to create one.</small>')}</div>`;
+          return;
+      }
+
+      await Promise.all(visibleNames.slice(0, 40).map(name => fetchWorldInfoBook(name).catch(() => null)));
+
+      const ST_WorldInfo = getHostWorldInfoModule();
+      const ST_Utils = getHostUtilsModule();
+
+      const globalBooks = ST_WorldInfo?.selected_world_info || (ctx.worldInfoSettings?.globalSelect || []);
+      const chatMetadata = window.chat_metadata || ctx.chatMetadata || {};
+      const chatBook = chatMetadata.world_info || null;
+
+      const pu = window.power_user || ctx.powerUserSettings || {};
+      let personaBook = pu.persona_description_lorebook || null;
+      if (!personaBook) {
+          const personaId = getActivePersonaId();
+          if (personaId && pu.persona_descriptions?.[personaId]?.lorebook) {
+              personaBook = pu.persona_descriptions[personaId].lorebook;
+          }
+      }
+
+      const charBooks = new Set();
+      const chars = window.characters || ctx.characters || [];
+      const targetIndices = [];
+      if (ctx.groupId && Array.isArray(ctx.groups)) {
+          const grp = ctx.groups.find(g => g.id === ctx.groupId);
+          const members = new Set(grp?.members || []);
+          chars.forEach((c, idx) => { if (c && members.has(c.avatar)) targetIndices.push(idx); });
+      } else if (ctx.characterId !== undefined && ctx.characterId !== null && chars[ctx.characterId]) {
+          targetIndices.push(ctx.characterId);
+      }
+
+      for (const idx of targetIndices) {
+          const char = chars[idx];
+          if (!char) continue;
+          if (char.data?.extensions?.world) charBooks.add(char.data.extensions.world);
+          if (ST_WorldInfo?.world_info?.charLore && Array.isArray(ST_WorldInfo.world_info.charLore)) {
+              let fileName = char.avatar ? char.avatar.replace(/\.[^/.]+$/, '') : null;
+              if (ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
+                  fileName = ST_Utils.getCharaFilename(idx);
+              }
+              const charLore = ST_WorldInfo.world_info.charLore.find(e => e.name === fileName);
+              if (charLore && Array.isArray(charLore.extraBooks)) {
+                  charLore.extraBooks.forEach(b => charBooks.add(b));
+              }
+          }
+      }
+
+      const getSourceInfo = (name) => {
+          if (name === EMBEDDED_BOOK_KEY) return { cls: 'scp-lb-src-character', label: 'C', title: 'Embedded Character Lorebook' };
+          if (name === chatBook) return { cls: 'scp-lb-src-chat', label: 'Ch', title: 'Chat Lorebook' };
+          if (name === personaBook) return { cls: 'scp-lb-src-persona', label: 'P', title: 'Persona Lorebook' };
+          if (charBooks.has(name)) return { cls: 'scp-lb-src-character', label: 'C', title: 'Character Lorebook (Primary or Additional)' };
+          if (globalBooks.includes(name)) return { cls: 'scp-lb-src-global', label: 'G', title: 'Global Lorebook' };
+          return { cls: 'scp-lb-src-unbound', label: 'U', title: 'Unbound Installed Lorebook' };
+      };
+
+      const frag = document.createDocumentFragment();
+      for (const name of visibleNames) {
+          const displayName = getDisplayName(name);
+          const isSelected = s.lorebookSelectedBooks.includes(name);
+          const isExcluded = (s.lorebookExcludedBooks || []).includes(name);
+          const item = document.createElement('div');
+          item.className = `scp-lb-book-item${isSelected ? ' selected' : ''}${isExcluded ? ' lb-excluded' : ''}${state.lbActiveBook === name ? ' lb-book-open' : ''}`;
+          item.dataset.name = name;
+
+          const cached = wiCache[name];
+          const entryCount = cached ? Object.keys(cached.entries || {}).length : '…';
+
+          const srcInfo = getSourceInfo(name);
+          const checkState = isSelected ? 'checked' : isExcluded ? 'excluded' : '';
+          const wsMode = _getBookWorkspaceMode(name);
+
+          item.innerHTML = `
+            <div class="scp-lb-book-check${checkState ? ' ' + checkState : ''}" data-book="${escHtml(name)}"></div>
+            <div class="scp-lb-book-info">
+                <span class="scp-lb-book-name">${escHtml(displayName)}</span>
+                <span class="scp-lb-book-meta">${entryCount} entries</span>
+            </div>
+            <button type="button" class="scp-mgr-ws-pill${wsMode ? ` scp-mgr-ws-pill--${wsMode}` : ''}" title="${wsMode ? `In session workspace (${wsMode}) — click to cycle` : 'Attach lorebook to active session workspace'}">${wsMode === 'full' ? 'Full' : wsMode === 'index' ? 'Idx' : wsMode === 'muted' ? 'Mute' : '+ Sess'}</button>
+            <span class="scp-lb-src-badge ${srcInfo.cls}" title="${srcInfo.title}">${srcInfo.label}</span>`;
+
+          item.querySelector('.scp-lb-book-check').addEventListener('click', e => { e.stopPropagation(); toggleLorebookSelection(name); });
+          item.querySelector('.scp-mgr-ws-pill').addEventListener('click', e => {
+              e.stopPropagation();
+              const sess = getCurrentSession();
+              const cur = _getBookWorkspaceMode(name);
+              if (!cur) {
+                  attachWorkspaceItem(sess, { type: 'lorebook', id: name, label: displayName, mode: 'index' });
+              } else if (cur === 'index') {
+                  setWorkspaceItemMode(sess, 'lorebook', name, 'full');
+              } else if (cur === 'full') {
+                  if (activeSet.has(name)) setWorkspaceItemMode(sess, 'lorebook', name, 'index');
+                  else detachWorkspaceItem(sess, 'lorebook', name);
+              } else {
+                  setWorkspaceItemMode(sess, 'lorebook', name, 'index');
+              }
+              renderContextPills();
+              refreshLorebookList();
+          });
+          item.addEventListener('click', () => viewLorebookEntries(name));
+          frag.appendChild(item);
+      }
+
+      listEl.appendChild(frag);
+      updateLBFooterInfo();
+  }
+
+  async function toggleLorebookSelection(name) {
+      const s = getSettings();
+      const isSelected = s.lorebookSelectedBooks.includes(name);
+      const isExcluded = (s.lorebookExcludedBooks || []).includes(name);
+
+      if (!isSelected && !isExcluded) {
+          s.lorebookSelectedBooks.push(name);
+          s.lorebookExcludedBooks = (s.lorebookExcludedBooks || []).filter(b => b !== name);
+      } else if (isSelected) {
+          s.lorebookSelectedBooks = s.lorebookSelectedBooks.filter(b => b !== name);
+          if (!s.lorebookExcludedBooks) s.lorebookExcludedBooks = [];
+          s.lorebookExcludedBooks.push(name);
+      } else {
+          s.lorebookExcludedBooks = s.lorebookExcludedBooks.filter(b => b !== name);
+      }
+      saveSettings();
+      await buildLorebookContextBlock(s);
+      const item = document.querySelector(`.scp-lb-book-item[data-name="${CSS.escape(name)}"]`);
+      if (item) _applyLBBookCheckState(item, name, s);
+      updateLBFooterInfo();
+      updateMsgCount(getCurrentSession());
+      if (state.lbActiveBook) renderEntryList(state.lbActiveBook, state.lbSearchQuery);
+  }
+
+  async function viewLorebookEntries(name) {
+      state.lbActiveBook = name;
+      document.querySelectorAll('.scp-lb-book-item').forEach(el => el.classList.toggle('lb-book-open', el.dataset.name === name));
+      document.getElementById('scp-lb-main-actions').style.display = '';
+      document.getElementById('scp-lb-ctx-legend').style.display = '';
+      document.getElementById('scp-lb-entry-detail').style.display = 'none';
+      document.getElementById('scp-lb-entries').style.display = '';
+      const s = getSettings();
+      const isForced = s.lorebookSelectedBooks.includes(name) || (s.lorebookExcludedBooks || []).includes(name);
+      const entriesEl = document.getElementById('scp-lb-entries');
+      if (entriesEl) entriesEl.classList.toggle('lb-entries-dimmed', isForced);
+      await renderEntryList(name, state.lbSearchQuery);
+  }
+
+  async function renderEntryList(bookName, search = '') {
+      const container = document.getElementById('scp-lb-entries');
+      if (!container) return;
+      const data = await fetchWorldInfoBook(bookName);
+      if (!data) { container.innerHTML = '<div class="scp-lb-empty-state">Failed to load lorebook</div>'; return; }
+
+      const entries = wiEntriesToArray(data);
+      const s = getSettings();
+      const overrides = s.lorebookEntryOverrides || {};
+      (s.lorebookSelectedBooks || []).includes(bookName);
+      const activeEntryUids = new Set(
+          lastActiveEntries.filter(e => e.bookName === bookName).map(e => e.uid)
+      );
+      const lowerSearch = search.toLowerCase();
+      const filtered = search ? entries.filter(e => {
+          return (e.comment || '').toLowerCase().includes(lowerSearch)
+              || (e.content || '').toLowerCase().includes(lowerSearch)
+              || (e.key || []).join(' ').toLowerCase().includes(lowerSearch);
+      }) : entries;
+
+      const label = document.getElementById('scp-lb-entries-label');
+      if (label) label.textContent = `${getDisplayName(bookName)} — ${filtered.length}${filtered.length !== entries.length ? ` of ${entries.length}` : ''} entr${filtered.length !== 1 ? 'ies' : 'y'}`;
+
+      const frag = document.createDocumentFragment();
+      for (const entry of filtered) {
+          const overKey = getEntryOverrideKey(bookName, entry);
+          const override = overrides[overKey];
+          const isDisabled = !!entry.disable;
+          const isInCtx = activeEntryUids.has(entry.uid);
+          const row = document.createElement('div');
+          row.className = `scp-lb-entry-row${isDisabled ? ' lb-disabled' : ''}${isInCtx ? ' lb-in-ctx' : ''}`;
+          row.dataset.uid = entry.uid;
+
+          let indClass = '', btnText = '~';
+          if (override === true) { indClass = 'forced-on'; btnText = '✓'; }
+          else if (override === false) { indClass = 'forced-off'; btnText = '✕'; }
+          else if (entry.constant && !entry.disable) { indClass = 'forced-on'; btnText = '✓'; }
+          else if (isInCtx) { indClass = 'scp-lb-ind-in-ctx'; }
+
+          row.innerHTML = `
+            <div class="scp-lb-entry-indicator ${indClass}"></div>
+            <div class="scp-lb-entry-info">
+                <span class="scp-lb-entry-name">${escHtml(entry.comment || `#${entry.uid}`)}${isInCtx ? ' <span class="scp-lb-in-ctx-badge">in context</span>' : ''}</span>
+                <span class="scp-lb-entry-keys">${entry.key?.slice(0, 5).map(k => escHtml(k)).join(' · ') || '—'}</span>
+            </div>
+            <div class="scp-lb-entry-actions">
+                <button class="scp-lb-entry-toggle-btn ${indClass}">${btnText}</button>
+                <button class="scp-lb-entry-view-btn">${I.edit}</button>
+            </div>`;
+          row.querySelector('.scp-lb-entry-toggle-btn').addEventListener('click', e => { e.stopPropagation(); cycleEntryOverride(bookName, entry, row); });
+          row.querySelector('.scp-lb-entry-view-btn').addEventListener('click', e => { e.stopPropagation(); showEntryDetail(entry, bookName); });
+          row.addEventListener('click', () => showEntryDetail(entry, bookName));
+          frag.appendChild(row);
+      }
+      container.innerHTML = '';
+      container.appendChild(frag);
+  }
+
+  function cycleEntryOverride(bookName, entry, rowEl) {
+      const s = getSettings();
+      if (!s.lorebookEntryOverrides) s.lorebookEntryOverrides = {};
+      const key = getEntryOverrideKey(bookName, entry);
+      const current = s.lorebookEntryOverrides[key];
+      const isConstantEntry = !!entry.constant && !entry.disable;
+      let next;
+      if (current === undefined) next = isConstantEntry ? false : true;
+      else if (current === true) next = false;
+      else { delete s.lorebookEntryOverrides[key]; next = undefined; }
+      if (next !== undefined) s.lorebookEntryOverrides[key] = next;
+
+      saveSettings();
+
+      const ind = rowEl.querySelector('.scp-lb-entry-indicator');
+      const btn = rowEl.querySelector('.scp-lb-entry-toggle-btn');
+      if (next === true) {
+          ind.className = 'scp-lb-entry-indicator forced-on';
+          btn.textContent = '✓'; btn.className = 'scp-lb-entry-toggle-btn forced-on';
+          rowEl.classList.remove('lb-in-ctx');
+      } else if (next === false) {
+          ind.className = 'scp-lb-entry-indicator forced-off';
+          btn.textContent = '✕'; btn.className = 'scp-lb-entry-toggle-btn forced-off';
+          rowEl.classList.remove('lb-in-ctx');
+      } else {
+          const isInCtx = lastActiveEntries.some(e => e.bookName === bookName && e.uid === entry.uid);
+          ind.className = `scp-lb-entry-indicator${isConstantEntry ? ' forced-on' : (isInCtx ? ' scp-lb-ind-in-ctx' : '')}`;
+          btn.textContent = isConstantEntry ? '✓' : '~'; 
+          btn.className = `scp-lb-entry-toggle-btn${isConstantEntry ? ' forced-on' : ''}`;
+          rowEl.classList.toggle('lb-in-ctx', isInCtx);
+      }
+      updateMsgCount(getCurrentSession());
+  }
+
+  function showEntryDetail(entry, bookName) {
+      state.lbEntryDetailEntry = entry;
+      state.lbEntryDetailBook = bookName;
+      document.getElementById('scp-lb-entry-detail').style.display = 'flex';
+      document.getElementById('scp-lb-entries').style.display = 'none';
+
+      document.getElementById('scp-lb-detail-title').textContent = entry.comment || `Entry #${entry.uid}`;
+      document.getElementById('scp-lb-detail-name').value = entry.comment || '';
+      document.getElementById('scp-lb-detail-triggers').value = (entry.key || []).join(', ');
+      document.getElementById('scp-lb-detail-content').value = entry.content || '';
+
+      const lbStatus = document.getElementById('scp-lb-detail-lb-status');
+      if (lbStatus) {
+          const updateStatus = () => {
+              lbStatus.textContent = entry.disable ? 'Disabled' : 'Enabled';
+              lbStatus.className = `scp-lb-detail-status ${entry.disable ? 'status-disabled' : 'status-enabled'}`;
+          };
+          updateStatus();
+          lbStatus.onclick = async () => {
+              entry.disable = !entry.disable;
+              updateStatus();
+              const data = await fetchWorldInfoBook(bookName);
+              if (data?.entries[entry.uid] !== undefined) {
+                  data.entries[entry.uid].disable = entry.disable;
+                  await saveWorldInfoBook(bookName, data);
+                  toastr.success('Status updated', EXT_DISPLAY);
+                  renderEntryList(bookName, state.lbSearchQuery);
+              }
+          };
+      }
+
+      const s = getSettings();
+      const override = (s.lorebookEntryOverrides || {})[getEntryOverrideKey(bookName, entry)];
+      ['scp-lb-inj-default', 'scp-lb-inj-force-on', 'scp-lb-inj-force-off'].forEach(id => document.getElementById(id)?.classList.remove('active'));
+      if (override === true) document.getElementById('scp-lb-inj-force-on')?.classList.add('active');
+      else if (override === false) document.getElementById('scp-lb-inj-force-off')?.classList.add('active');
+      else document.getElementById('scp-lb-inj-default')?.classList.add('active');
+  }
+
+  async function saveEntryDetail() {
+      if (!state.lbEntryDetailEntry || !state.lbEntryDetailBook) return;
+      if (state.lbEntryDetailBook === EMBEDDED_BOOK_KEY) { toastr.warning('Cannot save embedded character book entries.', EXT_DISPLAY); return; }
+      const data = await fetchWorldInfoBook(state.lbEntryDetailBook);
+      if (!data) return;
+      const entry = data.entries[state.lbEntryDetailEntry.uid];
+      entry.comment = document.getElementById('scp-lb-detail-name')?.value || '';
+      entry.key = (document.getElementById('scp-lb-detail-triggers')?.value || '').split(',').map(t => t.trim()).filter(Boolean);
+      entry.content = document.getElementById('scp-lb-detail-content')?.value || '';
+      Object.assign(state.lbEntryDetailEntry, entry);
+      await saveWorldInfoBook(state.lbEntryDetailBook, data);
+
+      toastr.success('Entry saved', EXT_DISPLAY);
+      document.getElementById('scp-lb-detail-title').textContent = entry.comment || `Entry #${entry.uid}`;
+      renderEntryList(state.lbEntryDetailBook, state.lbSearchQuery);
+      updateMsgCount(getCurrentSession());
+  }
+
+  async function deleteEntryDetail() {
+      if (!state.lbEntryDetailEntry || !state.lbEntryDetailBook) return;
+      const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Entry', message: `Delete "${state.lbEntryDetailEntry.comment || 'this entry'}"?` });
+      if (!ok) return;
+      const data = await fetchWorldInfoBook(state.lbEntryDetailBook);
+      if (!data) return;
+      delete data.entries[state.lbEntryDetailEntry.uid];
+      await saveWorldInfoBook(state.lbEntryDetailBook, data);
+
+      toastr.success('Entry deleted', EXT_DISPLAY);
+      document.getElementById('scp-lb-entry-detail').style.display = 'none';
+      document.getElementById('scp-lb-entries').style.display = '';
+      renderEntryList(state.lbEntryDetailBook, state.lbSearchQuery);
+      updateMsgCount(getCurrentSession());
+  }
+
+  async function addNewEntry() {
+      if (!state.lbActiveBook) { toastr.warning('Select a lorebook first', EXT_DISPLAY); return; }
+      if (state.lbActiveBook === EMBEDDED_BOOK_KEY) { toastr.warning('Cannot add entries to embedded character books.', EXT_DISPLAY); return; }
+      const name = await showCustomDialog({ type: 'prompt', title: 'New Entry', message: 'Entry name:', placeholder: 'New Entry' });
+      if (name === null) return;
+      const data = await fetchWorldInfoBook(state.lbActiveBook);
+      if (!data) return;
+      const uids = Object.keys(data.entries).map(Number);
+      const newUid = uids.length ? Math.max(...uids) + 1 : 1;
+      const newEntry = {
+          uid: newUid, key: [], keysecondary: [], content: '',
+          comment: name.trim() || 'New Entry', disable: false, group: '',
+          selective: false, constant: false, position: 0, depth: 4, displayIndex: newUid
+      };
+
+      data.entries[newUid] = newEntry;
+      await saveWorldInfoBook(state.lbActiveBook, data);
+      toastr.success('Entry created', EXT_DISPLAY);
+      await renderEntryList(state.lbActiveBook, state.lbSearchQuery);
+      showEntryDetail(newEntry, state.lbActiveBook);
+      updateMsgCount(getCurrentSession());
+  }
+
+  function updateLBFooterInfo() {
+      const el = document.getElementById('scp-lb-footer-info');
+      if (!el) return;
+      
+      const activeNames = getActiveLorebookNames() || [];
+      const s = getSettings();
+      
+      const count = (s.lorebookSelectedBooks || []).filter(b => activeNames.includes(b)).length;
+      const excCount = (s.lorebookExcludedBooks || []).filter(b => activeNames.includes(b)).length;
+      
+      const kwOn = s.lorebookAutoKeyword;
+      const parts = [];
+      if (count) parts.push(`${count} book${count !== 1 ? 's' : ''} selected`);
+      if (excCount) parts.push(`${excCount} excluded`);
+      if (kwOn) parts.push('Auto-keywords ON');
+      el.textContent = parts.join(' · ');
+  }
+
+  function setupLorebookManagerListeners() {
+      document.getElementById('scp-lb-close')?.addEventListener('click', closeLorebookManager);
+
+      document.querySelectorAll('#scp-lb-scope-tabs .scp-mgr-scope-btn').forEach(btn => {
+          btn.addEventListener('click', () => {
+              _lbScope = btn.dataset.scope || 'active';
+              refreshLorebookList();
+          });
+      });
+
+      document.getElementById('scp-lb-book-search')?.addEventListener('input', e => {
+          _lbBookSearch = e.target.value || '';
+          refreshLorebookList();
+      });
+
+      document.getElementById('scp-lb-new-book')?.addEventListener('click', async () => {
+          const name = await showCustomDialog({
+              type: 'prompt',
+              title: 'Create New Lorebook',
+              message: 'Enter a name for the new World Info lorebook:',
+              placeholder: 'e.g. Guild Codex',
+          });
+          if (!name || !name.trim()) return;
+          try {
+              const res = await createWorldInfoBook(name.trim(), { entries: {}, extensions: {} });
+              delete wiCache[res.name];
+              attachToWorkspace({ type: 'lorebook', id: res.name, label: res.name, mode: 'index' });
+              renderContextPills();
+              _lbScope = 'all';
+              await refreshLorebookList();
+              await viewLorebookEntries(res.name);
+              toastr.success(`Lorebook "${res.name}" created and attached to session.`, EXT_DISPLAY);
+          } catch (err) {
+              toastr.error(`Failed to create lorebook: ${err?.message || err}`, EXT_DISPLAY);
+          }
+      });
+
+      document.getElementById('scp-lb-refresh')?.addEventListener('click', async () => {
+          Object.keys(wiCache).forEach(k => delete wiCache[k]);
+          await refreshLorebookList();
+          if (state.lbActiveBook) await renderEntryList(state.lbActiveBook, state.lbSearchQuery);
+      });
+
+      let _lbSearchTid = null;
+      document.getElementById('scp-lb-search')?.addEventListener('input', e => {
+          state.lbSearchQuery = e.target.value;
+          clearTimeout(_lbSearchTid);
+          _lbSearchTid = setTimeout(() => { if (state.lbActiveBook) renderEntryList(state.lbActiveBook, state.lbSearchQuery); }, 200);
+      });
+
+      document.getElementById('scp-lb-enable-all')?.addEventListener('click', () => {
+          if (!state.lbActiveBook || !wiCache[state.lbActiveBook]) return;
+          const s = getSettings();
+          Object.values(wiCache[state.lbActiveBook].entries).forEach(e => { s.lorebookEntryOverrides[getEntryOverrideKey(state.lbActiveBook, e)] = true; });
+          saveSettings(); renderEntryList(state.lbActiveBook, state.lbSearchQuery);
+          Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession()));
+      });
+      
+      document.getElementById('scp-lb-disable-all')?.addEventListener('click', () => {
+          if (!state.lbActiveBook || !wiCache[state.lbActiveBook]) return;
+          const s = getSettings();
+          Object.values(wiCache[state.lbActiveBook].entries).forEach(e => { s.lorebookEntryOverrides[getEntryOverrideKey(state.lbActiveBook, e)] = false; });
+          saveSettings(); renderEntryList(state.lbActiveBook, state.lbSearchQuery);
+          Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession()));
+      });
+      
+      document.getElementById('scp-lb-reset-overrides')?.addEventListener('click', async () => {
+          if (!state.lbActiveBook) return;
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Overrides', message: `Reset all copilot injection overrides for "${state.lbActiveBook}"?` });
+          if (!ok) return;
+          const s = getSettings();
+          if (wiCache[state.lbActiveBook]) Object.values(wiCache[state.lbActiveBook].entries).forEach(e => { delete s.lorebookEntryOverrides[getEntryOverrideKey(state.lbActiveBook, e)]; });
+          saveSettings(); renderEntryList(state.lbActiveBook, state.lbSearchQuery);
+          Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession()));
+      });
+
+      document.getElementById('scp-lb-add-entry')?.addEventListener('click', addNewEntry);
+      
+      document.getElementById('scp-lb-back')?.addEventListener('click', async () => {
+          document.getElementById('scp-lb-entry-detail').style.display = 'none';
+          document.getElementById('scp-lb-entries').style.display = '';
+          await buildLorebookContextBlock(getSettings());
+          if (state.lbActiveBook) await renderEntryList(state.lbActiveBook, state.lbSearchQuery);
+      });
+      
+      document.getElementById('scp-lb-detail-save')?.addEventListener('click', saveEntryDetail);
+      document.getElementById('scp-lb-detail-delete')?.addEventListener('click', deleteEntryDetail);
+      
+      document.getElementById('scp-lb-detail-copy')?.addEventListener('click', () => {
+          const c = document.getElementById('scp-lb-detail-content')?.value; if (c) copyText(c);
+      });
+      
+      ['scp-lb-inj-default', 'scp-lb-inj-force-on', 'scp-lb-inj-force-off'].forEach(id => {
+          document.getElementById(id)?.addEventListener('click', () => {
+              if (!state.lbEntryDetailEntry || !state.lbEntryDetailBook) return;
+              const val = document.getElementById(id)?.dataset.val;
+              const s = getSettings();
+              if (!s.lorebookEntryOverrides) s.lorebookEntryOverrides = {};
+              const key = getEntryOverrideKey(state.lbEntryDetailBook, state.lbEntryDetailEntry);
+              if (val === 'default') delete s.lorebookEntryOverrides[key];
+              else s.lorebookEntryOverrides[key] = val === 'true';
+              
+              saveSettings();
+              ['scp-lb-inj-default', 'scp-lb-inj-force-on', 'scp-lb-inj-force-off'].forEach(bid => document.getElementById(bid)?.classList.remove('active'));
+              document.getElementById(id)?.classList.add('active');
+              showEntryDetail(state.lbEntryDetailEntry, state.lbEntryDetailBook);
+              Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession()));
+          });
+      });
+
+      const ctx = SillyTavern.getContext();
+      const es = ctx.eventSource || window.eventSource;
+      const et = ctx.event_types || window.event_types || {};
+      es?.on?.(et.WORLDINFO_UPDATED || 'worldinfo_updated', (name) => {
+          const overlay = document.getElementById('scp-lb-overlay');
+          if (!overlay || overlay.style.display === 'none') return;
+          refreshLorebookList();
+          if (state.lbActiveBook && name === state.lbActiveBook) {
+              renderEntryList(state.lbActiveBook, state.lbSearchQuery);
+          }
+      });
+  }
+
+  var featureLorebookUi = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    _applyLBBookCheckState: _applyLBBookCheckState,
+    addNewEntry: addNewEntry,
+    appendLBHistoryEl: appendLBHistoryEl,
+    applyLBChanges: applyLBChanges,
+    closeLorebookManager: closeLorebookManager,
+    cycleEntryOverride: cycleEntryOverride,
+    deleteEntryDetail: deleteEntryDetail,
+    logLBHistoryChanges: logLBHistoryChanges,
+    openDiffModal: openDiffModal,
+    openLorebookManager: openLorebookManager,
+    reconstructLBChangesBlock: reconstructLBChangesBlock,
+    refreshLorebookList: refreshLorebookList,
+    renderEntryList: renderEntryList,
+    renderLBHistoryContent: renderLBHistoryContent,
+    renderProposalCard: renderProposalCard,
+    saveEntryDetail: saveEntryDetail,
+    setupLorebookManagerListeners: setupLorebookManagerListeners,
+    showEntryDetail: showEntryDetail,
+    toggleLorebookSelection: toggleLorebookSelection,
+    updateLBFooterInfo: updateLBFooterInfo,
+    viewLorebookEntries: viewLorebookEntries
+  });
+
+  function buildAltGreetingsPicker(container, isOverride = false) {
+      if (!container) return;
+      container.innerHTML = '';
+      
+      const s = getSettings();
+      if (!s.charEditFields) s.charEditFields = {};
+      if (Array.isArray(s.altGreetingIndices)) s.altGreetingIndices = {};
+      if (!s.altGreetingIndices) s.altGreetingIndices = {};
+      
+      const ctx = SillyTavern.getContext();
+      const char = ctx.characters?.[ctx.characterId];
+      const charId = char?.avatar || 'unknown';
+      const greetings = char?.data?.alternate_greetings || [];
+
+      let isEnabled = false;
+      if (isOverride) {
+          const sess = getCurrentSession();
+          if (sess && sess.overrides && sess.overrides.charField_alternate_greetings !== undefined) {
+              isEnabled = sess.overrides.charField_alternate_greetings;
+          } else {
+              isEnabled = !!s.charEditFields.alternate_greetings;
+          }
+      } else {
+          isEnabled = !!s.charEditFields.alternate_greetings;
+      }
+
+      if (!isEnabled) { container.style.display = 'none'; return; }
+
+      if (!greetings.length) {
+          container.innerHTML = '<div style="font-size:11px;color:var(--scp-text-muted);font-style:italic;padding:4px">No alternate greetings found for current character.</div>';
+          container.style.display = '';
+          return;
+      }
+
+      let targetArray = [];
+      if (isOverride) {
+          const sess = getCurrentSession();
+          if (sess?.overrides?.altGreetingIndices && sess.overrides.altGreetingIndices[charId]) {
+              targetArray = sess.overrides.altGreetingIndices[charId];
+          } else {
+              targetArray = s.altGreetingIndices[charId] || [];
+          }
+      } else {
+          targetArray = s.altGreetingIndices[charId] || [];
+      }
+
+      const label = document.createElement('div');
+      label.style.cssText = 'font-size:10px;text-transform:uppercase;letter-spacing:.05em;color:var(--scp-text-muted,#72728a);margin-bottom:5px';
+      label.textContent = 'Which greetings to include:';
+      container.appendChild(label);
+
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'display:flex;flex-direction:column;gap:3px;max-height:120px;overflow-y:auto;padding:4px;background:rgba(0,0,0,.15);border-radius:6px;border:1px solid rgba(255,255,255,.06)';
+
+      const allBtn = document.createElement('button');
+      allBtn.type = 'button';
+      allBtn.style.cssText = 'font-size:10px;cursor:pointer;background:none;border:1px solid rgba(255,255,255,.1);border-radius:4px;color:var(--scp-text-muted,#888);padding:2px 8px;align-self:flex-start;margin-bottom:3px;font-family:inherit';
+      allBtn.textContent = targetArray.length === greetings.length ? 'Deselect All' : 'Select All';
+      
+      allBtn.addEventListener('click', () => {
+          const isAll = targetArray.length === greetings.length;
+          const newArray = isAll ? [] : greetings.map((_, i) => i);
+          if (isOverride) {
+              const sess = getCurrentSession();
+              if (!sess.overrides) sess.overrides = {};
+              if (!sess.overrides.altGreetingIndices) sess.overrides.altGreetingIndices = {};
+              sess.overrides.altGreetingIndices[charId] = newArray;
+          } else {
+              getSettings().altGreetingIndices[charId] = newArray;
+          }
+          saveSettings(); buildAltGreetingsPicker(container, isOverride);
+      });
+      wrap.appendChild(allBtn);
+
+      greetings.forEach((greeting, idx) => {
+          const isSelected = targetArray.includes(idx);
+          const row = document.createElement('label');
+          row.style.cssText = 'display:flex;align-items:flex-start;gap:6px;cursor:pointer;padding:3px 4px;border-radius:4px;transition:background .12s';
+          
+          const cb = document.createElement('input');
+          cb.type = 'checkbox'; cb.checked = isSelected; cb.style.cssText = 'flex-shrink:0;margin-top:2px;accent-color:var(--scp-accent,#7c6dfa)';
+          cb.addEventListener('change', () => {
+              let currentArr = [...targetArray];
+              if (cb.checked) { if (!currentArr.includes(idx)) currentArr.push(idx); }
+              else currentArr = currentArr.filter(i => i !== idx);
+              currentArr.sort((a, b) => a - b);
+              
+              if (isOverride) {
+                  const sess = getCurrentSession();
+                  if (!sess.overrides) sess.overrides = {};
+                  if (!sess.overrides.altGreetingIndices) sess.overrides.altGreetingIndices = {};
+                  sess.overrides.altGreetingIndices[charId] = currentArr;
+              } else {
+                  getSettings().altGreetingIndices[charId] = currentArr;
+              }
+              
+              saveSettings();
+              allBtn.textContent = currentArr.length === greetings.length ? 'Deselect All' : 'Select All';
+              targetArray = currentArr;
+          });
+
+          const text = document.createElement('span');
+          text.style.cssText = 'font-size:11px;color:var(--scp-text,#e2e2e6);line-height:1.4;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical';
+          text.textContent = `#${idx + 1}: ${(greeting || '').slice(0, 80)}${greeting?.length > 80 ? '…' : ''}`;
+
+          row.appendChild(cb); row.appendChild(text); wrap.appendChild(row);
+      });
+      container.appendChild(wrap); container.style.display = '';
+  }
+
+  function refreshAltGreetingsPickers() {
+      buildAltGreetingsPicker(document.getElementById('scp-ce-alt-greetings-picker'), false);
+      buildAltGreetingsPicker(document.getElementById('scp-sp-ce-alt-greetings-picker'), false);
+      buildAltGreetingsPicker(document.getElementById('scp-sp-ov-ce-alt-greetings-picker'), true);
+  }
+
+  async function applyCharChangesDetailed(changes, char, afterMsgId = null) {
+      if (!char) {
+          toastr.error('[CharEdit] No active character.', EXT_DISPLAY);
+          return { applied: [], failed: changes.map(op => ({ op, error: 'No active character' })), backupId: null };
+      }
+      const res = await applyCardOpsEngine(char, changes);
+      if (res.applied.length > 0) {
+          logCharEditHistory(res.applied, 'Applied', afterMsgId, char.name);
+          toastr.success(`[CharEdit] ${res.applied.length} change(s) applied to ${char.name}.`, EXT_DISPLAY);
+      }
+      if (res.failed.length > 0) {
+          for (const f of res.failed.slice(0, 3)) {
+              toastr.warning(`[CharEdit] ${f.error}`, EXT_DISPLAY, { timeOut: 8000 });
+          }
+          toastr.warning(`[CharEdit] ${res.failed.length} change(s) failed and were kept as pending.`, EXT_DISPLAY, { timeOut: 8000 });
+      }
+      return res;
+  }
+
+  // Returns the changes that failed, so callers can keep them pending.
+  async function applyCharChanges(changes, char, afterMsgId = null) {
+      const res = await applyCharChangesDetailed(changes, char, afterMsgId);
+      return res.failed.map(f => f.op);
+  }
+
+  const CHAR_FIELD_LABELS = {
+      name: 'Name',
+      tags: 'Tags',
+      description: 'Description',
+      personality: 'Personality',
+      scenario: 'Scenario',
+      first_mes: 'First Message',
+      mes_example: 'Example Dialogue',
+      authors_note: "Author's Note",
+      user_persona: 'User Persona',
+      alternate_greetings: 'Alternate Greetings',
+      system_prompt: 'Main Prompt Override',
+      post_history_instructions: 'Post-History Instructions',
+      creator_notes: 'Creator Notes',
+      creator: 'Creator',
+      character_version: 'Version',
+      depth_prompt: 'Depth Prompt',
+  };
+
+  function _getCharFieldLabel(f) {
+      if (CHAR_FIELD_LABELS[f]) return CHAR_FIELD_LABELS[f];
+      if (f && f.startsWith('evolutia_char:')) return `Aspect (Char): ${f.split('evolutia_char:')[1]}`;
+      if (f && f.startsWith('evolutia_user:')) return `Aspect (User): ${f.split('evolutia_user:')[1]}`;
+      return f || '?';
+  }
+
+  function logCharEditHistory(changes, statusStr, afterMsgId = null, charName = null) {
+      if (!changes?.length) return;
+      try {
+          const session = getCurrentSession();
+          const icon = statusStr === 'Applied' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
+          const actionText = statusStr === 'Applied' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED (ignored)');
+
+          const newLines = changes.map(c => {
+              const patches = c.patches ? ` (${c.patches.length} patch${c.patches.length !== 1 ? 'es' : ''})` : '';
+              return `${icon} **${actionText}**: \`${escHtml(_getCharFieldLabel(c.field))}\` — ${escHtml(c.action || '?')}${c.index ? ` #${c.index}` : ''}${patches}`;
+          });
+
+          if (afterMsgId && addHistoryToSwipe(afterMsgId, newLines, charName)) return;
+
+          const histText = `**System Notification** — Character card edits${charName ? ` for **${escHtml(charName)}**` : ''}:\n${newLines.join('\n')}`;
+          const msg = addMessage(session, 'system', histText, { isCharEditHistory: true, isLBHistory: true, appliedLines: [...newLines], _charName: charName || null });
+          appendLBHistoryEl(msg);
+      } catch (_) {}
+  }
+
+  function logCharCreationHistory(creationData, statusStr, afterMsgId = null) {
+      try {
+          const session = getCurrentSession();
+          const icon = statusStr === 'Applied' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
+          const actionText = statusStr === 'Applied' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED (ignored)');
+          const newLines = [`${icon} **${actionText}**: Character Creation Proposal for "${escHtml(creationData.name || creationData.name_suggestion || 'New Character')}"`];
+
+          if (afterMsgId && addHistoryToSwipe(afterMsgId, newLines)) return;
+
+          const histText = `**System Notification** — Character card edits:\n${newLines.join('\n')}`;
+          const msg = addMessage(session, 'system', histText, { isCharEditHistory: true, isLBHistory: true, appliedLines: [...newLines] });
+          appendLBHistoryEl(msg);
+      } catch (_) {}
+  }
+
+  function _changeToStructuredOp(c) {
+      const base = c.char ? { char: c.char } : {};
+      if (c.field === 'alternate_greetings') {
+          if (c.action === 'append' || c.action === 'add_greeting') return { ...base, op: 'add_greeting', text: c.value ?? '' };
+          if (c.action === 'overwrite' || c.action === 'replace_greeting') return { ...base, op: 'replace_greeting', index: c.index || 1, text: c.value ?? '' };
+          if (c.action === 'replace' || c.action === 'patch_greeting') return { ...base, op: 'patch_greeting', index: c.index || 1, patches: (c.patches || []).map(p => ({ anchor: p.search || p.anchor, replace: p.replace ?? '' })) };
+          if (c.action === 'remove_greeting') return { ...base, op: 'remove_greeting', index: c.index };
+          if (c.action === 'reorder_greetings') return { ...base, op: 'reorder_greetings', order: c.order };
+      }
+      if (c.field === 'tags' && ['add_tags', 'remove_tags', 'set_tags'].includes(c.action)) {
+          return { ...base, op: c.action, tags: c.tags || [] };
+      }
+      if (c.action === 'rename_character') return { ...base, op: 'rename_character', name: c.value ?? '' };
+      if (c.action === 'replace') return { ...base, op: 'patch_field', field: c.field, ...(c.index ? { index: c.index } : {}), patches: (c.patches || []).map(p => ({ anchor: p.search || p.anchor, replace: p.replace ?? '' })) };
+      if (c.action === 'prepend') return { ...base, op: 'prepend_field', field: c.field, ...(c.index ? { index: c.index } : {}), value: c.value ?? '' };
+      if (c.action === 'append_text') return { ...base, op: 'append_field', field: c.field, ...(c.index ? { index: c.index } : {}), value: c.value ?? '' };
+      return { ...base, op: 'set_field', field: c.field, ...(c.index ? { index: c.index } : {}), value: c.value ?? '' };
+  }
+
+  function reconstructCharChangesBlock(pendingChanges) {
+      if (!pendingChanges.length) return '';
+      const ops = pendingChanges.map(_changeToStructuredOp);
+      return '```character-changes\n' + JSON.stringify({ ops }, null, 2) + '\n```';
+  }
+
+  function renderCharCreationCard(creationData, msgEl) {
+      document.querySelector(`.scp-char-creation-card[data-for="${msgEl.dataset.id}"]`)?.remove();
+
+      const editableData = {
+          name: creationData.name || creationData.name_suggestion || '',
+          description: creationData.description || '',
+          personality: creationData.personality || '',
+          scenario: creationData.scenario || '',
+          first_mes: creationData.first_mes || '',
+          mes_example: creationData.mes_example || '',
+          tags: Array.isArray(creationData.tags) ? creationData.tags.join(', ') : (creationData.tags || ''),
+          alternate_greetings: Array.isArray(creationData.alternate_greetings) ? [...creationData.alternate_greetings] : [],
+          system_prompt: creationData.system_prompt || '',
+          post_history_instructions: creationData.post_history_instructions || '',
+          creator_notes: creationData.creator_notes || '',
+          creator: creationData.creator || '',
+          character_version: creationData.character_version || '',
+      };
+
+      const FIELDS = [
+          { key: 'name',        label: 'Name',            multiline: false },
+          { key: 'tags',        label: 'Tags',             multiline: false, hint: 'comma-separated' },
+          { key: 'description', label: 'Description',      multiline: true, rows: 4 },
+          { key: 'personality', label: 'Personality',      multiline: true, rows: 3 },
+          { key: 'scenario',    label: 'Scenario',         multiline: true, rows: 3 },
+          { key: 'first_mes',   label: 'First Message',    multiline: true, rows: 3 },
+          { key: 'mes_example', label: 'Example Dialogue', multiline: true, rows: 3 },
+          { key: 'system_prompt', label: 'System Prompt Override', multiline: true, rows: 2 },
+          { key: 'post_history_instructions', label: 'Post-History Instructions', multiline: true, rows: 2 },
+          { key: 'creator_notes', label: 'Creator Notes',  multiline: true, rows: 2, hint: 'not sent to the roleplay AI' },
+          { key: 'creator',     label: 'Creator',          multiline: false },
+          { key: 'character_version', label: 'Version',    multiline: false },
+      ];
+
+      const card = document.createElement('div');
+      card.className = 'scp-lb-proposal-card scp-char-creation-card';
+      card.dataset.for = msgEl.dataset.id;
+
+      const stripAndRemove = () => {
+          const session = getCurrentSession();
+          const msg = session.messages.find(m => m.id === card.dataset.for);
+          if (msg) {
+              msg.content = stripCharCreationBlock(msg.content);
+              if (msg.swipes) msg.swipes[msg.swipeIndex || 0].content = msg.content;
+              saveSessionsToMetadata();
+          }
+          card.remove();
+      };
+
+      const header = document.createElement('div');
+      header.className = 'scp-lb-proposal-header';
+      const headerLeft = document.createElement('div');
+      headerLeft.style.cssText = 'display:flex;align-items:center;gap:8px;flex:1;min-width:0';
+      headerLeft.innerHTML = `<span class="scp-lb-proposal-icon" style="color:var(--scp-success);display:flex"><i class="fa-solid fa-user-plus"></i></span><span class="scp-lb-proposal-title">New Character Proposal</span>`;
+      const dismissBtn = document.createElement('button');
+      dismissBtn.className = 'scp-lb-proposal-dismiss'; dismissBtn.innerHTML = I.x; dismissBtn.title = 'Dismiss';
+      dismissBtn.addEventListener('click', () => {
+          logCharCreationHistory(editableData, 'Dismissed', card.dataset.for);
+          stripAndRemove();
+      });
+      header.appendChild(headerLeft); header.appendChild(dismissBtn);
+      card.appendChild(header);
+
+      const hint = document.createElement('div');
+      hint.style.cssText = 'font-size:11px;color:var(--scp-text-muted);padding:6px 2px 4px;font-style:italic';
+      hint.textContent = 'Review and edit the proposed V2 character card. Name is required.';
+      card.appendChild(hint);
+
+      const fieldsWrap = document.createElement('div');
+      fieldsWrap.style.cssText = 'display:flex;flex-direction:column;gap:8px;margin-top:4px';
+      const inputs = {};
+      for (const f of FIELDS) {
+          // Hide optional empty advanced fields unless populated or core
+          const isOptionalAdv = ['system_prompt', 'post_history_instructions', 'creator', 'character_version'].includes(f.key);
+          if (isOptionalAdv && !editableData[f.key]) continue;
+
+          const row = document.createElement('div');
+          row.className = 'scp-lb-pe-row';
+          const lbl = document.createElement('label');
+          lbl.className = 'scp-lb-pe-label';
+          lbl.textContent = f.label + (f.key === 'name' ? ' *' : '');
+          let inp;
+          if (f.multiline) {
+              inp = document.createElement('textarea');
+              inp.rows = f.rows || 3;
+              inp.className = 'scp-lb-pe-textarea';
+              inp.style.minHeight = `${(f.rows || 3) * 20}px`;
+          } else {
+              inp = document.createElement('input');
+              inp.type = 'text';
+              inp.className = 'scp-lb-pe-input';
+          }
+          inp.value = editableData[f.key];
+          inp.addEventListener('input', () => { editableData[f.key] = inp.value; });
+          inputs[f.key] = inp;
+          row.appendChild(lbl); row.appendChild(inp);
+          fieldsWrap.appendChild(row);
+      }
+
+      if (editableData.alternate_greetings.length) {
+          const agRow = document.createElement('div');
+          agRow.className = 'scp-lb-pe-row';
+          const lbl = document.createElement('label');
+          lbl.className = 'scp-lb-pe-label';
+          lbl.textContent = `Alternate Greetings (${editableData.alternate_greetings.length})`;
+          const agList = document.createElement('div');
+          agList.style.cssText = 'display:flex;flex-direction:column;gap:6px;width:100%';
+          editableData.alternate_greetings.forEach((g, idx) => {
+              const ta = document.createElement('textarea');
+              ta.rows = 2;
+              ta.className = 'scp-lb-pe-textarea';
+              ta.value = g;
+              ta.placeholder = `Alternate greeting #${idx + 1}`;
+              ta.addEventListener('input', () => { editableData.alternate_greetings[idx] = ta.value; });
+              agList.appendChild(ta);
+          });
+          agRow.append(lbl, agList);
+          fieldsWrap.appendChild(agRow);
+      }
+
+      card.appendChild(fieldsWrap);
+
+      const footer = document.createElement('div');
+      footer.className = 'scp-lb-proposal-footer';
+      footer.style.marginTop = '10px';
+
+      const createBtn = document.createElement('button');
+      createBtn.className = 'scp-lb-proposal-apply';
+      createBtn.innerHTML = '<i class="fa-solid fa-user-plus"></i> Create Character';
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.className = 'scp-lb-proposal-reject';
+      cancelBtn.textContent = 'Cancel';
+
+      createBtn.addEventListener('click', async () => {
+          if (!editableData.name?.trim()) {
+              toastr.warning('Character name is required.', EXT_DISPLAY);
+              inputs.name?.focus();
+              return;
+          }
+          createBtn.disabled = true;
+          createBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Creating…';
+          try {
+              await createCharacterAPI(editableData);
+              // Strip block ONLY after character creation succeeds so failures never lose the draft.
+              logCharCreationHistory(editableData, 'Applied', card.dataset.for);
+              toastr.success(`Character "${escHtml(editableData.name)}" created!`, EXT_DISPLAY);
+              stripAndRemove();
+          } catch (e) {
+              console.error('[ST-Copilot-Debug] Character creation UI error:', e);
+              toastr.error(`Failed: ${e.message}`, EXT_DISPLAY, { timeOut: 10000 });
+              createBtn.disabled = false;
+              createBtn.innerHTML = '<i class="fa-solid fa-user-plus"></i> Create Character';
+          }
+      });
+      cancelBtn.addEventListener('click', () => {
+          logCharCreationHistory(editableData, 'Rejected', card.dataset.for);
+          stripAndRemove();
+      });
+
+      footer.appendChild(createBtn); footer.appendChild(cancelBtn);
+      card.appendChild(footer);
+      card.style.margin = '8px 0 0 0';
+      const bodyEl = msgEl.querySelector('.scp-msg-body');
+      if (bodyEl) bodyEl.insertBefore(card, bodyEl.querySelector('.scp-swipe-bar'));
+      else msgEl.after(card);
+      bringWindowToFront();
+  }
+
+  function _syncAllCharCardsToMessage(msgId) {
+      const session = getCurrentSession();
+      const msg = session.messages.find(m => m.id === msgId);
+      if (!msg) return;
+      const cards = [...document.querySelectorAll(`.scp-char-proposal-card[data-for="${msgId}"]`)];
+      const pendingAll = [];
+      for (const c of cards) {
+          if (typeof c._getPendingChanges === 'function') {
+              pendingAll.push(...c._getPendingChanges());
+          }
+      }
+      const stripped = stripCharChangesBlock(msg.content);
+      msg.content = pendingAll.length ? stripped + '\n\n' + reconstructCharChangesBlock(pendingAll) : stripped;
+      if (msg.swipes) msg.swipes[msg.swipeIndex || 0].content = msg.content;
+      saveSessionsToMetadata();
+  }
+
+  function _computeCharChangePreview(c, char) {
+      if (c.action === 'remove_greeting') return `Remove alternate greeting #${c.index}`;
+      if (c.action === 'reorder_greetings') return `Reorder greetings to [${(c.order || []).join(', ')}]`;
+      if (c.action === 'add_tags') return `+ ${(c.tags || []).join(', ')}`;
+      if (c.action === 'remove_tags') return `− ${(c.tags || []).join(', ')}`;
+      if (c.action === 'set_tags') return (c.tags || []).join(', ');
+      if (c.action === 'replace' || c.action === 'patch_greeting') {
+          return (c.patches || []).map((p, i) => `Patch ${i + 1}: "${(p.search || '').slice(0, 60)}" → "${(p.replace || '').slice(0, 60)}"`).join('\n');
+      }
+      const val = String(c.value ?? '');
+      return val.length > 160 ? val.slice(0, 160) + '…' : val;
+  }
+
+  function _computeCharDiff(c, char) {
+      if (c.field === 'alternate_greetings') {
+          const arr = Array.isArray(char.data?.alternate_greetings) ? char.data.alternate_greetings : [];
+          if (c.action === 'append' || c.action === 'add_greeting') return { original: '', next: String(c.value ?? '') };
+          const idx = (c.index || 1) - 1;
+          const orig = arr[idx] || '';
+          if (c.action === 'remove_greeting') return { original: orig, next: '' };
+          if (c.action === 'overwrite' || c.action === 'replace_greeting') return { original: orig, next: String(c.value ?? '') };
+          if (c.action === 'prepend') return { original: orig, next: String(c.value ?? '') + (orig ? '\n\n' + orig : '') };
+          if (c.action === 'append_text') return { original: orig, next: (orig ? orig + '\n\n' : '') + String(c.value ?? '') };
+          let cur = orig;
+          for (const p of (c.patches || [])) cur = applySearchReplaceToField(cur, p.search || p.anchor || '', p.replace ?? '').result;
+          return { original: orig, next: cur };
+      }
+      const orig = String(getCharFieldValue(char, c.field) || '');
+      if (c.action === 'overwrite' || c.action === 'rename_character') return { original: orig, next: String(c.value ?? '') };
+      if (c.action === 'prepend') return { original: orig, next: String(c.value ?? '') + (orig ? '\n\n' + orig : '') };
+      if (c.action === 'append_text') return { original: orig, next: (orig ? orig + '\n\n' : '') + String(c.value ?? '') };
+      if (c.action === 'set_tags') return { original: orig, next: (c.tags || []).join(', ') };
+      if (c.action === 'add_tags') return { original: orig, next: [...new Set([...orig.split(',').map(s => s.trim()).filter(Boolean), ...(c.tags || [])])].join(', ') };
+      if (c.action === 'remove_tags') {
+          const rm = new Set((c.tags || []).map(t => t.toLowerCase()));
+          return { original: orig, next: orig.split(',').map(s => s.trim()).filter(s => s && !rm.has(s.toLowerCase())).join(', ') };
+      }
+      let cur = orig;
+      for (const p of (c.patches || [])) cur = applySearchReplaceToField(cur, p.search || p.anchor || '', p.replace ?? '').result;
+      return { original: orig, next: cur };
+  }
+
+  function _buildCharProposalCardForCharacter(changes, msgEl, char) {
+      const msgId = msgEl.dataset.id;
+      const actionBadges = {
+          overwrite: 'Set',
+          replace: 'Patch',
+          prepend: 'Prepend',
+          append_text: 'Append',
+          append: '+ Greeting',
+          add_greeting: '+ Greeting',
+          replace_greeting: 'Set Greeting',
+          patch_greeting: 'Patch Greeting',
+          remove_greeting: '− Greeting',
+          reorder_greetings: 'Reorder',
+          add_tags: '+ Tags',
+          remove_tags: '− Tags',
+          set_tags: 'Set Tags',
+          rename_character: 'Rename',
+      };
+
+      const items = changes.map((raw, idx) => {
+          const c = JSON.parse(JSON.stringify(raw));
+          c.char = char.name;
+          const label = _getCharFieldLabel(c.field) + (c.index ? ` #${c.index}` : '');
+          return {
+              id: `char_${char.avatar}_${idx}`,
+              action: c.action || 'edit',
+              actionLabel: actionBadges[c.action] || (c.action || 'edit'),
+              title: label,
+              subtitle: c.patches?.length ? `${c.patches.length} patch(es)` : '',
+              preview: _computeCharChangePreview(c),
+              selected: true,
+              hasDiff: c.action !== 'reorder_greetings',
+              data: c,
+          };
+      });
+
+      const pendingIds = new Set(items.map(it => it.id));
+
+      const card = createGroupedProposalCard({
+          cardClass: 'scp-char-proposal-card',
+          msgId,
+          iconHtml: '<i class="fa-solid fa-user-pen"></i>',
+          title: `Proposed Card Edits: ${char.name}`,
+          items,
+          onDiff: (item) => {
+              const { original, next } = _computeCharDiff(item.data, char);
+              openTextDiffModal(`Diff: ${item.title} (${char.name})`, original, next);
+          },
+          renderEditPanel: (item, container) => {
+              const c = item.data;
+              const mkRow = (lblText, el) => {
+                  const row = document.createElement('div');
+                  row.className = 'scp-lb-pe-row';
+                  const lbl = document.createElement('label');
+                  lbl.className = 'scp-lb-pe-label';
+                  lbl.textContent = lblText;
+                  row.append(lbl, el);
+                  return row;
+              };
+              if (c.action === 'remove_greeting' || c.action === 'reorder_greetings') {
+                  container.textContent = _computeCharChangePreview(c);
+                  return;
+              }
+              if (['add_tags', 'remove_tags', 'set_tags'].includes(c.action)) {
+                  const inp = document.createElement('input');
+                  inp.type = 'text';
+                  inp.className = 'scp-lb-pe-input';
+                  inp.value = (c.tags || []).join(', ');
+                  inp.addEventListener('input', () => {
+                      c.tags = inp.value.split(',').map(s => s.trim()).filter(Boolean);
+                  });
+                  container.appendChild(mkRow('Tags', inp));
+                  return;
+              }
+              if (c.action === 'replace' || c.action === 'patch_greeting') {
+                  (c.patches || []).forEach((p, pi) => {
+                      const sTa = document.createElement('textarea');
+                      sTa.className = 'scp-lb-pe-textarea'; sTa.rows = 2; sTa.value = p.search || '';
+                      sTa.addEventListener('input', () => { p.search = sTa.value; });
+                      const rTa = document.createElement('textarea');
+                      rTa.className = 'scp-lb-pe-textarea'; rTa.rows = 3; rTa.value = p.replace || '';
+                      rTa.addEventListener('input', () => { p.replace = rTa.value; });
+                      container.appendChild(mkRow(`Anchor ${pi + 1}`, sTa));
+                      container.appendChild(mkRow(`Replace ${pi + 1}`, rTa));
+                  });
+                  return;
+              }
+              const ta = document.createElement('textarea');
+              ta.className = 'scp-lb-pe-textarea';
+              ta.rows = 5;
+              ta.value = String(c.value ?? '');
+              ta.addEventListener('input', () => { c.value = ta.value; });
+              container.appendChild(mkRow('Value', ta));
+          },
+          onApply: async (selectedItems) => {
+              const ops = selectedItems.map(it => it.data);
+              const res = await applyCharChangesDetailed(ops, char, msgId);
+              const appliedSet = new Set(res.applied);
+              const appliedOut = [];
+              const failedOut = [];
+              for (const it of selectedItems) {
+                  if (appliedSet.has(it.data)) {
+                      appliedOut.push({ item: it, summary: it.title });
+                      pendingIds.delete(it.id);
+                  } else {
+                      const fRec = res.failed.find(f => f.op === it.data);
+                      failedOut.push({ item: it, error: fRec?.error || 'Failed to apply' });
+                  }
+              }
+              _syncAllCharCardsToMessage(msgId);
+              return {
+                  applied: appliedOut,
+                  failed: failedOut,
+                  backupId: res.backupId,
+              };
+          },
+          onUndo: async (backupId) => {
+              const ok = await undoCardEdit(char, backupId);
+              if (ok) toastr.info(`[CharEdit] Restored "${escHtml(char.name)}" from pre-edit backup.`, EXT_DISPLAY);
+              return ok;
+          },
+          onDismiss: () => {
+              const dismissed = items.filter(it => pendingIds.has(it.id)).map(it => it.data);
+              if (dismissed.length) logCharEditHistory(dismissed, 'Dismissed', msgId, char.name);
+              pendingIds.clear();
+              _syncAllCharCardsToMessage(msgId);
+          },
+      });
+
+      card._getPendingChanges = () => items.filter(it => pendingIds.has(it.id)).map(it => ({ ...it.data, char: char.name }));
+      card.style.margin = '8px 0 0 0';
+      return card;
+  }
+
+  function renderCharProposalCard(changes, msgEl) {
+      if (!changes?.length) return;
+      const msgId = msgEl.dataset.id;
+      document.querySelectorAll(`.scp-char-proposal-card[data-for="${msgId}"]`).forEach(c => c.remove());
+
+      const groups = groupChangesByCharacter(changes);
+      if (!groups.length) return;
+
+      const body = msgEl.querySelector('.scp-msg-body');
+      const swipeBar = body?.querySelector('.scp-swipe-bar');
+
+      groups.forEach(({ char, changes: charChanges }) => {
+          const card = _buildCharProposalCardForCharacter(charChanges, msgEl, char);
+          if (body) body.insertBefore(card, swipeBar);
+          else msgEl.after(card);
+      });
+      bringWindowToFront();
+  }
+
+  var featureCharacterUi = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    applyCharChanges: applyCharChanges,
+    applyCharChangesDetailed: applyCharChangesDetailed,
+    buildAltGreetingsPicker: buildAltGreetingsPicker,
+    logCharCreationHistory: logCharCreationHistory,
+    logCharEditHistory: logCharEditHistory,
+    reconstructCharChangesBlock: reconstructCharChangesBlock,
+    refreshAltGreetingsPickers: refreshAltGreetingsPickers,
+    renderCharCreationCard: renderCharCreationCard,
+    renderCharProposalCard: renderCharProposalCard
+  });
+
+  // Persona Proposal Card UI built on the shared createGroupedProposalCard component.
+
+
+  function reconstructPersonaChangesBlock(pending) {
+      if (!pending || !pending.length) return '';
+      return '```persona-changes\n' + JSON.stringify({ changes: pending }, null, 2) + '\n```';
+  }
+
+  function logPersonaEditHistory(changes, statusStr, afterMsgId = null) {
+      if (!changes?.length) return;
+      try {
+          const session = getCurrentSession();
+          const icon = statusStr === 'Applied' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
+          const actionText = statusStr === 'Applied' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED (ignored)');
+
+          const newLines = changes.map(c => {
+              if (c.action === 'create') {
+                  return `${icon} **${actionText}**: CREATE persona "${escHtml(c.name || 'New Persona')}"`;
+              }
+              const opsDesc = (c.ops || []).map(o => o.op || o.action).join(', ');
+              return `${icon} **${actionText}**: EDIT persona "${escHtml(c.persona || 'Active Persona')}" (${escHtml(opsDesc)})`;
+          });
+
+          if (afterMsgId && addHistoryToSwipe(afterMsgId, newLines)) return;
+
+          const histText = `**System Notification** — Persona changes:\n${newLines.join('\n')}`;
+          const msg = addMessage(session, 'system', histText, {
+              isPersonaEditHistory: true,
+              isLBHistory: true,
+              appliedLines: [...newLines],
+          });
+          appendLBHistoryEl(msg);
+      } catch (_) {}
+  }
+
+  function _describePersonaOp(op) {
+      const kind = String(op.op || op.action || '').toLowerCase();
+      if (kind === 'set_name') return `Rename → "${op.name ?? op.value ?? ''}"`;
+      if (kind === 'set_description' || kind === 'overwrite') return String(op.description ?? op.value ?? '').slice(0, 140);
+      if (kind === 'patch_description' || kind === 'replace') return `Patch description (${(op.patches || []).length || 1} patch)`;
+      if (kind === 'set_position') return `Position → ${op.position ?? op.value}`;
+      if (kind === 'set_depth') return `Depth → ${op.depth ?? op.value}`;
+      if (kind === 'set_role') return `Role → ${op.role ?? op.value}`;
+      if (kind === 'set_lorebook') return `Lorebook → ${op.lorebook ?? op.value ?? '(none)'}`;
+      if (kind === 'set_title') return `Title → ${op.title ?? op.value ?? ''}`;
+      if (kind === 'lock_to_chat') return 'Lock persona to current chat';
+      if (kind === 'unlock_from_chat') return 'Unlock persona from current chat';
+      if (kind === 'lock_to_character') return 'Lock persona to current character';
+      if (kind === 'unlock_from_character') return 'Unlock persona from current character';
+      return kind;
+  }
+
+  function renderPersonaProposalCard(changes, msgEl) {
+      if (!changes?.length) return;
+      const msgId = msgEl.dataset.id;
+      document.querySelectorAll(`.scp-persona-proposal-card[data-for="${msgId}"]`).forEach(c => c.remove());
+
+      const activeId = getActivePersonaId();
+      let modifiesActive = false;
+      let hasCreate = false;
+
+      const items = [];
+      changes.forEach((raw, idx) => {
+          const copy = JSON.parse(JSON.stringify(raw));
+          if (copy.action === 'create') {
+              hasCreate = true;
+              items.push({
+                  id: `persona_create_${idx}`,
+                  action: 'create',
+                  actionLabel: '+ Create',
+                  title: `New Persona: ${copy.name}`,
+                  subtitle: `pos: ${copy.position ?? 'in_prompt'} · depth: ${copy.depth ?? 2} · role: ${copy.role ?? 'system'}`,
+                  preview: copy.description ? (copy.description.length > 160 ? copy.description.slice(0, 160) + '…' : copy.description) : '(empty description)',
+                  selected: true,
+                  hasDiff: false,
+                  data: { kind: 'create', change: copy },
+              });
+          } else {
+              const resolvedId = resolvePersonaAvatarId(copy.persona);
+              if (resolvedId && activeId && resolvedId === activeId) modifiesActive = true;
+              const info = getPersona(copy.persona);
+              const displayTarget = !info.error ? info.name : (copy.persona || 'Active Persona');
+
+              (copy.ops || []).forEach((op, oi) => {
+                  const kind = String(op.op || op.action || 'edit').toLowerCase();
+                  items.push({
+                      id: `persona_edit_${idx}_${oi}`,
+                      action: 'edit',
+                      actionLabel: kind.replace(/_/g, ' '),
+                      title: `${displayTarget}: ${kind.replace(/_/g, ' ')}`,
+                      subtitle: resolvedId || copy.persona || 'active persona',
+                      preview: _describePersonaOp(op),
+                      selected: true,
+                      hasDiff: ['set_description', 'overwrite', 'patch_description', 'replace', 'prepend_description', 'append_description'].includes(kind),
+                      data: { kind: 'edit', persona: copy.persona, resolvedId, op },
+                  });
+              });
+          }
+      });
+
+      if (!items.length) return;
+
+      const pendingIds = new Set(items.map(it => it.id));
+
+      const syncPendingToMessage = () => {
+          const session = getCurrentSession();
+          const msg = session.messages.find(m => m.id === msgId);
+          if (!msg) return;
+          const remaining = [];
+          const editsByPersona = new Map();
+          for (const it of items) {
+              if (!pendingIds.has(it.id)) continue;
+              if (it.data.kind === 'create') {
+                  remaining.push(it.data.change);
+              } else {
+                  const key = it.data.persona || '__active__';
+                  if (!editsByPersona.has(key)) editsByPersona.set(key, { action: 'edit', persona: it.data.persona, ops: [] });
+                  editsByPersona.get(key).ops.push(it.data.op);
+              }
+          }
+          remaining.push(...editsByPersona.values());
+          const stripped = stripPersonaChangesBlock(msg.content);
+          msg.content = remaining.length ? stripped + '\n\n' + reconstructPersonaChangesBlock(remaining) : stripped;
+          if (msg.swipes) msg.swipes[msg.swipeIndex || 0].content = msg.content;
+          saveSessionsToMetadata();
+      };
+
+      // Opt-in checkbox for switching to newly created persona (unchecked by default for mid-chat safety)
+      let switchAfterCreate = false;
+      let headerExtraEl = null;
+      if (hasCreate) {
+          const lbl = document.createElement('label');
+          lbl.className = 'scp-sp-check';
+          lbl.style.cssText = 'font-size:11px;gap:5px;white-space:nowrap;';
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.checked = false;
+          cb.addEventListener('change', () => { switchAfterCreate = cb.checked; });
+          lbl.append(cb, Object.assign(document.createElement('span'), { textContent: 'Switch to new persona' }));
+          headerExtraEl = lbl;
+      }
+
+      const warningText = modifiesActive
+          ? 'Note: This edits your currently active persona mid-chat. Live prompt mirrors will update immediately (1-click Undo is available).'
+          : null;
+
+      let lastBackupsByAvatar = {};
+
+      const card = createGroupedProposalCard({
+          cardClass: 'scp-persona-proposal-card',
+          msgId,
+          iconHtml: '<i class="fa-solid fa-id-card"></i>',
+          title: 'Proposed Persona Changes',
+          headerExtraEl,
+          warningText,
+          items,
+          onDiff: (item) => {
+              if (item.data.kind !== 'edit') return;
+              const info = getPersona(item.data.persona);
+              const orig = info.error ? '' : (info.description || '');
+              const op = item.data.op;
+              const kind = String(op.op || op.action || '').toLowerCase();
+              let next = orig;
+              if (kind === 'set_description' || kind === 'overwrite') next = String(op.description ?? op.value ?? '');
+              else if (kind === 'prepend_description') next = String(op.value ?? op.text ?? '') + (orig ? '\n\n' + orig : '');
+              else if (kind === 'append_description') next = (orig ? orig + '\n\n' : '') + String(op.value ?? op.text ?? '');
+              else if (kind === 'patch_description' || kind === 'replace') {
+                  const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
+                  for (const p of patches) {
+                      next = applySearchReplaceToField(next, p.search || p.anchor || '', p.replace ?? '').result;
+                  }
+              }
+              openTextDiffModal(`Diff: Persona "${info.name || 'Active'}"`, orig, next);
+          },
+          renderEditPanel: (item, container) => {
+              const mkRow = (lblText, el) => {
+                  const row = document.createElement('div');
+                  row.className = 'scp-lb-pe-row';
+                  const lbl = document.createElement('label');
+                  lbl.className = 'scp-lb-pe-label';
+                  lbl.textContent = lblText;
+                  row.append(lbl, el);
+                  return row;
+              };
+              if (item.data.kind === 'create') {
+                  const c = item.data.change;
+                  const nameInp = document.createElement('input');
+                  nameInp.type = 'text'; nameInp.className = 'scp-lb-pe-input'; nameInp.value = c.name || '';
+                  nameInp.addEventListener('input', () => { c.name = nameInp.value; });
+                  const descTa = document.createElement('textarea');
+                  descTa.className = 'scp-lb-pe-textarea'; descTa.rows = 4; descTa.value = c.description || '';
+                  descTa.addEventListener('input', () => { c.description = descTa.value; });
+                  container.append(mkRow('Name', nameInp), mkRow('Description', descTa));
+                  return;
+              }
+              const op = item.data.op;
+              const kind = String(op.op || op.action || '').toLowerCase();
+              if (kind === 'set_description' || kind === 'overwrite') {
+                  const ta = document.createElement('textarea');
+                  ta.className = 'scp-lb-pe-textarea'; ta.rows = 4; ta.value = String(op.description ?? op.value ?? '');
+                  ta.addEventListener('input', () => { op.description = ta.value; op.value = ta.value; });
+                  container.appendChild(mkRow('Description', ta));
+              } else if (kind === 'set_name') {
+                  const inp = document.createElement('input');
+                  inp.type = 'text'; inp.className = 'scp-lb-pe-input'; inp.value = String(op.name ?? op.value ?? '');
+                  inp.addEventListener('input', () => { op.name = inp.value; });
+                  container.appendChild(mkRow('Name', inp));
+              } else {
+                  container.textContent = _describePersonaOp(op);
+              }
+          },
+          onApply: async (selectedItems) => {
+              const appliedOut = [];
+              const failedOut = [];
+              const historyChanges = [];
+
+              // Group edit ops by target persona so each persona gets ONE backup snapshot.
+              const editBuckets = new Map();
+              const createItems = [];
+              for (const it of selectedItems) {
+                  if (it.data.kind === 'create') createItems.push(it);
+                  else {
+                      const key = it.data.persona || '__active__';
+                      if (!editBuckets.has(key)) editBuckets.set(key, { persona: it.data.persona, items: [] });
+                      editBuckets.get(key).items.push(it);
+                  }
+              }
+
+              for (const it of createItems) {
+                  try {
+                      const c = it.data.change;
+                      await createPersona({ ...c, switchTo: switchAfterCreate });
+                      appliedOut.push({ item: it, summary: `Created "${c.name}"` });
+                      pendingIds.delete(it.id);
+                      historyChanges.push(c);
+                  } catch (err) {
+                      failedOut.push({ item: it, error: err.message });
+                  }
+              }
+
+              for (const { persona, items: bucketItems } of editBuckets.values()) {
+                  const ops = bucketItems.map(i => i.data.op);
+                  const res = await editPersona(persona, ops);
+                  const appliedOps = new Set(res.applied);
+                  const appliedThisBucket = [];
+                  for (const it of bucketItems) {
+                      if (appliedOps.has(it.data.op)) {
+                          appliedOut.push({ item: it, summary: it.title });
+                          pendingIds.delete(it.id);
+                          appliedThisBucket.push(it.data.op);
+                      } else {
+                          const fRec = res.failed.find(f => f.op === it.data.op);
+                          failedOut.push({ item: it, error: fRec?.error || 'Failed to apply' });
+                      }
+                  }
+                  if (appliedThisBucket.length) {
+                      historyChanges.push({ action: 'edit', persona, ops: appliedThisBucket });
+                  }
+                  if (res.backupId && res.avatarId) {
+                      lastBackupsByAvatar[res.avatarId] = res.backupId;
+                  }
+              }
+
+              if (historyChanges.length) {
+                  logPersonaEditHistory(historyChanges, 'Applied', msgId);
+                  toastr.success(`[Persona] Applied ${appliedOut.length} change${appliedOut.length === 1 ? '' : 's'}.`, EXT_DISPLAY);
+              }
+              syncPendingToMessage();
+
+              const bkKeys = Object.keys(lastBackupsByAvatar);
+              return {
+                  applied: appliedOut,
+                  failed: failedOut,
+                  backupId: bkKeys.length ? JSON.stringify(lastBackupsByAvatar) : null,
+              };
+          },
+          onUndo: async (backupToken) => {
+              let map = {};
+              try { map = JSON.parse(backupToken); } catch (_) { return false; }
+              let allOk = true;
+              for (const [avatarId, bId] of Object.entries(map)) {
+                  const ok = await undoPersonaEdit(avatarId, bId);
+                  if (!ok) allOk = false;
+              }
+              if (allOk) toastr.info('[Persona] Reverted persona changes from backup.', EXT_DISPLAY);
+              return allOk;
+          },
+          onDismiss: () => {
+              const dismissed = [];
+              for (const it of items) {
+                  if (!pendingIds.has(it.id)) continue;
+                  if (it.data.kind === 'create') dismissed.push(it.data.change);
+                  else dismissed.push({ action: 'edit', persona: it.data.persona, ops: [it.data.op] });
+              }
+              if (dismissed.length) logPersonaEditHistory(dismissed, 'Dismissed', msgId);
+              pendingIds.clear();
+              syncPendingToMessage();
+          },
+      });
+
+      card.style.margin = '8px 0 0 0';
+      const body = msgEl.querySelector('.scp-msg-body');
+      if (body) body.insertBefore(card, body.querySelector('.scp-swipe-bar'));
+      else msgEl.after(card);
+      bringWindowToFront();
   }
 
   // Proposal card for `preset-changes` blocks and the download of the edited preset.
@@ -11455,1219 +16245,6 @@ ${PRESET_CHANGES_FORMAT}
       bringWindowToFront();
   }
 
-  function genMemoryId() { 
-      return 'mem_' + Date.now() + '_' + Math.random().toString(36).slice(2,6); 
-  }
-
-  function getMemories() {
-      const s = getSettings();
-      if (!s.memories || typeof s.memories !== 'object') s.memories = {};
-      return s.memories;
-  }
-
-  function getVisibleMemories() {
-      const { charId, chatId } = getBindingKey();
-      const sessionId = getActiveSession(false)?.id || null;
-      const all = Object.values(getMemories());
-      
-      ({
-          totalStored: all.length});
-      
-      return all.filter(m => {
-          if (m.disabled) return false;
-          if (m.scope === 'global') return true;
-          if (m.scope === 'character') return m.charId === charId;
-          if (m.scope === 'chat') return m.charId === charId && m.chatId === chatId;
-          if (m.scope === 'session') return m.charId === charId && m.chatId === chatId && m.sessionId === sessionId;
-          return m.charId === charId; // fallback
-      });
-  }
-
-  function addMemory(key, value, scope = 'character') {
-      const { charId, chatId } = getBindingKey();
-      const ctx = SillyTavern.getContext();
-      let charName = charId || 'Unknown Character';
-      if (charId.startsWith('group:')) {
-          const gid = charId.slice(6);
-          charName = ctx.groups?.find(g => String(g.id) === gid)?.name || charId;
-      } else {
-          const ch = ctx.characters?.find(c => c?.avatar === charId) || ctx.characters?.[ctx.characterId];
-          if (ch?.name) charName = ch.name;
-      }
-      const chatName = chatId || 'Unknown Chat';
-      const sessionObj = getCurrentSession();
-      const sessionId = sessionObj?.id;
-      const sessionName = sessionObj?.name || sessionId || 'Unknown Session';
-      
-      const id = genMemoryId();
-      getMemories()[id] = {
-          id, key: key.trim(), value: value.trim(),
-          createdAt: Date.now(),
-          scope: ['global', 'character', 'chat', 'session'].includes(scope) ? scope : 'character',
-          charId, charName,
-          chatId, chatName,
-          sessionId, sessionName,
-          disabled: false
-      };
-      saveSettings();
-      updateMemoryDot();
-      return id;
-  }
-
-  function updateMemory(id, key, value) {
-      const mem = getMemories()[id];
-      if (!mem) return;
-      mem.key = key.trim();
-      mem.value = value.trim();
-      mem.updatedAt = Date.now();
-      saveSettings();
-  }
-
-  function deleteMemory(id) {
-      _dbgAdd('MEM_DELETE', { id });
-      delete getMemories()[id];
-      saveSettings();
-      updateMemoryDot();
-  }
-
-  function clearAllMemories() {
-      _dbgAdd('MEM_CLEAR_ALL');
-      getSettings().memories = {};
-      saveSettings();
-      updateMemoryDot();
-  }
-
-  function updateMemoryDot() {
-      const has = Object.keys(getMemories()).length > 0;
-      document.getElementById('scp-sp-memory-dot')?.style.setProperty('display', has ? '' : 'none');
-  }
-
-  function buildMemoryContextBlock(settings) {
-      const s = settings || getSettings();
-      if (!s.memoryEnabled || !s.memoryInject) return '';
-      const mems = getVisibleMemories();
-      if (!mems.length) return '';
-      
-      const lines = mems.map(m => `- [${m.scope.toUpperCase()}][${m.key}]: ${m.value}`).join('\n');
-      return `\n\n<persistent_memory>\nThese are facts about the user that you should remember and reference when relevant:\n${lines}\n</persistent_memory>`;
-  }
-
-  function buildMemoryAIInstructions(settings) {
-      const s = settings || getSettings();
-      if (!s.memoryEnabled) return '';
-      const rawPrompt = s.memoryManagePrompt || DEFAULT_MEMORY_PROMPT;
-      
-      const mems = getVisibleMemories();
-      let memsText = 'None';
-      if (mems.length > 0) {
-          const grouped = {};
-          for (const m of mems) {
-              if (!grouped[m.scope]) grouped[m.scope] = [];
-              grouped[m.scope].push(`"${m.key}"`);
-          }
-          memsText = Object.entries(grouped)
-              .map(([scope, keys]) => `- ${scope.toUpperCase()}: ${keys.join(', ')}`)
-              .join('\n');
-      }
-      
-      const finalPrompt = rawPrompt
-          .replace('{{memory_format}}', MEMORY_FORMAT_BLOCK)
-          .replace('{{current_memories}}', memsText);
-          
-      return '\n\n' + _ensureWrapped(finalPrompt, 'memory_system');
-  }
-
-  function parseMemoryBlockFromText(text) {
-      const re = new RegExp('```memory-update\\s*([\\s\\S]*?)```', 'i');
-      const m = text.match(re);
-      if (!m) return null;
-      try { return JSON.parse(m[1].trim()); } catch(_) {}
-      try { const fixed = m[1].trim().replace(/,\s*]/g, ']').replace(/,\s*}/g, '}'); return JSON.parse(fixed); } 
-      catch(_) { 
-          _dbgAdd('MEM_AI_UPDATE_BLOCK_FAILED', { raw: m[1] });
-          return null; 
-      }
-  }
-
-  function stripMemoryBlock(text) {
-      return text.replace(/```memory-update[\s\S]*?```/gi, '').trim();
-  }
-
-  function processMemoryUpdates(text, msgId) {
-      const s = getSettings();
-      if (!s.memoryEnabled) return;
-      const changes = parseMemoryBlockFromText(text);
-      if (!changes?.length) return;
-      const applied = [];
-      for (const ch of changes) {
-          if (ch.action === 'add' && ch.key && ch.value) {
-              const targetScope = ['global', 'character', 'chat', 'session'].includes(ch.scope) ? ch.scope : 'character';
-              const mem = getVisibleMemories().find(m => m.scope === targetScope && m.key === ch.key);
-              
-              if (mem) {
-                  const newVal = mem.value + '\n' + ch.value;
-                  updateMemory(mem.id, ch.key, newVal);
-                  applied.push({ action: 'update', key: ch.key, value: newVal });
-              } else {
-                  addMemory(ch.key, ch.value, ch.scope);
-                  applied.push({ action: 'add', key: ch.key, value: ch.value });
-              }
-          } else if ((ch.action === 'edit' || ch.action === 'update') && ch.scope && ch.key && ch.value) {
-              const mem = getVisibleMemories().find(m => m.scope === ch.scope && m.key === ch.key);
-              if (mem) {
-                  updateMemory(mem.id, ch.key, ch.value);
-                  applied.push({ action: 'update', key: ch.key, value: ch.value });
-              }
-          } else if (ch.action === 'delete' && ch.scope && ch.key) {
-              const mem = getVisibleMemories().find(m => m.scope === ch.scope && m.key === ch.key);
-              if (mem) { applied.push({ action: 'delete', key: mem.key }); deleteMemory(mem.id); }
-          } else {
-              if (ch.action && !['add', 'edit', 'update', 'delete'].includes(ch.action)) {
-                  _dbgAdd('MEM_AI_ACTION_UNKNOWN', { action: ch.action });
-              } else if (ch.scope && !['global', 'character', 'chat', 'session'].includes(ch.scope)) {
-                  _dbgAdd('MEM_SCOPE_INVALID', { scope: ch.scope });
-              }
-          }
-      }
-      if (applied.length) {
-          if (s.memoryNotify) showMemoryToast(applied);
-          if (document.getElementById('scp-sp-pane-memory')?.style.display !== 'none') renderMemoryList();
-      }
-  }
-
-  function showMemoryToast(applied) {
-      const existing = document.querySelector('.scp-memory-toast');
-      if (existing) existing.remove();
-      const toast = document.createElement('div');
-      toast.className = 'scp-memory-toast';
-      const icons = { add: '✦', update: '✎', delete: '✕' };
-      const lines = applied.slice(0, 3).map(a => `${icons[a.action] || '·'} ${escHtml(a.key)}: ${escHtml((a.value || '(deleted)').slice(0, 60))}`).join("\n");
-      const linesHtml = lines.split("\n").join("<br>");
-      toast.innerHTML = `<span class="scp-memory-toast-icon"><i class="fa-solid fa-brain"></i></span><div class="scp-memory-toast-body"><div class="scp-memory-toast-title">Memory Updated (${applied.length})</div><div class="scp-memory-toast-text">${linesHtml}</div></div>`;
-      document.body.appendChild(toast);
-      toast.style.cursor = 'pointer';
-      toast.addEventListener('click', () => {
-          _dbgAdd('MEM_TOAST_DISMISS', { reason: 'click' });
-          toast.remove();
-      });
-      setTimeout(() => {
-          toast.style.animation = 'scp-toast-out 0.25s ease forwards';
-          setTimeout(() => {
-              _dbgAdd('MEM_TOAST_DISMISS', { reason: 'timeout' });
-              toast.remove();
-          }, 260);
-      }, 12000);
-  }
-
-  function renderMemoryList() {
-      const listEl = document.getElementById('scp-sp-memory-list');
-      const emptyEl = document.getElementById('scp-sp-memory-empty');
-      if (!listEl) return;
-      
-      const allMems = Object.values(getMemories()).sort((a,b) => (b.createdAt||0) - (a.createdAt||0));
-      listEl.innerHTML = '';
-      
-      if (!allMems.length) {
-          if (emptyEl) emptyEl.style.display = '';
-          return;
-      }
-      if (emptyEl) emptyEl.style.display = 'none';
-
-      const tree = { global: [], characters: {} };
-
-      allMems.forEach(m => {
-          if (m.scope === 'global' || !m.scope) {
-              tree.global.push(m);
-          } else {
-              const charId = m.charId || 'unknown';
-              if (!tree.characters[charId]) {
-                  tree.characters[charId] = { name: m.charName || charId, memories: [], chats: {} };
-              }
-              const charNode = tree.characters[charId];
-
-              if (m.scope === 'character') {
-                  charNode.memories.push(m);
-              } else {
-                  const chatId = m.chatId || 'unknown';
-                  if (!charNode.chats[chatId]) {
-                      charNode.chats[chatId] = { name: m.chatName || chatId, memories: [], sessions: {} };
-                  }
-                  const chatNode = charNode.chats[chatId];
-
-                  if (m.scope === 'chat') {
-                      chatNode.memories.push(m);
-                  } else if (m.scope === 'session') {
-                      const sessionId = m.sessionId || 'unknown';
-                      if (!chatNode.sessions[sessionId]) {
-                          chatNode.sessions[sessionId] = { name: m.sessionName || sessionId, memories: [] };
-                      }
-                      chatNode.sessions[sessionId].memories.push(m);
-                  }
-              }
-          }
-      });
-
-      const createMemEl = (mem) => {
-          const item = document.createElement('div');
-          item.className = 'scp-memory-item';
-          if (mem.disabled) item.style.opacity = '0.5';
-          item.dataset.id = mem.id;
-          
-          const isNew = (Date.now() - (mem.createdAt || 0)) < 5000;
-          if (isNew) {
-              const dot = document.createElement('div');
-              dot.className = 'scp-memory-new-badge';
-              item.appendChild(dot);
-          }
-
-          const timeStr = mem.updatedAt
-              ? `Updated ${new Date(mem.updatedAt).toLocaleString()}`
-              : `Added ${new Date(mem.createdAt || 0).toLocaleString()}`;
-
-          item.innerHTML += `
-            <div class="scp-memory-item-body">
-                <div class="scp-memory-item-key">${escHtml(mem.key)}</div>
-                <div class="scp-memory-item-val-ph"></div>
-                <div class="scp-memory-item-meta">${escHtml(timeStr)}</div>
-            </div>
-            <div class="scp-memory-item-actions">
-                <button class="scp-memory-item-toggle" title="${mem.disabled ? 'Enable Memory' : 'Disable Memory'}">
-                    <i class="fa-solid ${mem.disabled ? 'fa-toggle-off' : 'fa-toggle-on'}"></i>
-                </button>
-                <button class="scp-memory-item-edit" title="Edit"><i class="fa-solid fa-pen"></i></button>
-                <button class="scp-memory-item-del" title="Delete"><i class="fa-solid fa-trash"></i></button>
-            </div>
-        `;
-          const valEl = document.createElement('div');
-          valEl.className = 'scp-memory-item-val';
-          const isLong = mem.value.length > 120;
-          valEl.textContent = isLong ? mem.value.slice(0, 120) + '…' : mem.value;
-          if (isLong) {
-              valEl.style.cursor = 'pointer';
-              valEl.title = 'Click to expand';
-              let expanded = false;
-              valEl.addEventListener('click', e => {
-                  e.stopPropagation();
-                  expanded = !expanded;
-                  valEl.textContent = expanded ? mem.value : mem.value.slice(0, 120) + '…';
-                  valEl.title = expanded ? 'Click to collapse' : 'Click to expand';
-              });
-          }
-          item.querySelector('.scp-memory-item-val-ph').replaceWith(valEl);
-          
-          item.querySelector('.scp-memory-item-toggle').addEventListener('click', e => {
-              e.stopPropagation();
-              mem.disabled = !mem.disabled;
-              _dbgAdd('MEM_TOGGLE_DISABLE', { id: mem.id, disabled: mem.disabled });
-              saveSettings();
-              renderMemoryList();
-          });
-
-          item.querySelector('.scp-memory-item-edit').addEventListener('click', async e => {
-              e.stopPropagation();
-              await editMemoryDialog(mem.id);
-          });
-          
-          item.querySelector('.scp-memory-item-del').addEventListener('click', async e => {
-              e.stopPropagation();
-              const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Memory', message: `Delete memory "${mem.key}"?` });
-              if (!ok) return;
-              deleteMemory(mem.id);
-              renderMemoryList();
-          });
-          return item;
-      };
-
-      const buildDetails = (title, icon, contentEls, open = false) => {
-          if (!contentEls || contentEls.length === 0) return null;
-          const det = document.createElement('details');
-          det.className = 'scp-mem-tree-details';
-          if (open) det.open = true;
-          const sum = document.createElement('summary');
-          sum.className = 'scp-mem-tree-summary';
-          sum.innerHTML = `<i class="fa-solid fa-${icon}"></i> ${escHtml(title)}`;
-          const content = document.createElement('div');
-          content.className = 'scp-mem-tree-content';
-          contentEls.forEach(el => content.appendChild(el));
-          det.appendChild(sum);
-          det.appendChild(content);
-          return det;
-      };
-
-      if (tree.global.length > 0) {
-          const globDet = buildDetails('Global', 'globe', tree.global.map(createMemEl), true);
-          if (globDet) listEl.appendChild(globDet);
-      }
-
-      const charKeys = Object.keys(tree.characters);
-      if (charKeys.length > 0) {
-          const charContent = [];
-          
-          charKeys.forEach(charId => {
-              const cNode = tree.characters[charId];
-              const nodeContent = [];
-              
-              cNode.memories.forEach(m => nodeContent.push(createMemEl(m)));
-              
-              const chatKeys = Object.keys(cNode.chats);
-              if (chatKeys.length > 0) {
-                  const chatsWrapper = [];
-                  chatKeys.forEach(chatId => {
-                      const chatNode = cNode.chats[chatId];
-                      const chatContent = [];
-                      chatNode.memories.forEach(m => chatContent.push(createMemEl(m)));
-                      
-                      const sessKeys = Object.keys(chatNode.sessions);
-                      if (sessKeys.length > 0) {
-                          const sessWrapper = [];
-                          sessKeys.forEach(sessId => {
-                              const sNode = chatNode.sessions[sessId];
-                              const sEls = sNode.memories.map(createMemEl);
-                              const sDet = buildDetails(sNode.name, 'bolt', sEls);
-                              if (sDet) sessWrapper.push(sDet);
-                          });
-                          if (sessWrapper.length > 0) {
-                              const sMainDet = buildDetails('Sessions', 'layer-group', sessWrapper);
-                              if (sMainDet) chatContent.push(sMainDet);
-                          }
-                      }
-                      
-                      const cDet = buildDetails(chatNode.name, 'comments', chatContent);
-                      if (cDet) chatsWrapper.push(cDet);
-                  });
-                  
-                  if (chatsWrapper.length > 0) {
-                      const cMainDet = buildDetails('Chats', 'folder', chatsWrapper);
-                      if (cMainDet) nodeContent.push(cMainDet);
-                  }
-              }
-              
-              const charDet = buildDetails(cNode.name, 'user', nodeContent, true);
-              if (charDet) charContent.push(charDet);
-          });
-          
-          const charsMainDet = buildDetails('Characters', 'users', charContent, true);
-          if (charsMainDet) listEl.appendChild(charsMainDet);
-      }
-  }
-
-  async function editMemoryDialog(id) {
-      const mem = id ? getMemories()[id] : null;
-      const isNew = !id;
-      const result = await new Promise(resolve => {
-          const overlay = document.createElement('div');
-          overlay.className = 'scp-dialog-overlay';
-          
-          const scopeOptions = [
-              {val: 'global', text: 'Global (All chats)'},
-              {val: 'character', text: 'Character (All chats with this character)'},
-              {val: 'chat', text: 'Chat (Only this specific chat)'},
-              {val: 'session', text: 'Session (Only this Copilot session)'}
-          ];
-          const currentScope = mem?.scope || 'character';
-
-          const scopeHtml = scopeOptions.map(o => `<option value="${o.val}" ${currentScope === o.val ? 'selected' : ''}>${o.text}</option>`).join('');
-
-          overlay.innerHTML = `<div class="scp-dialog-box">
-<div class="scp-dialog-title">${isNew ? 'Add Memory' : 'Edit Memory'}</div>
-<div class="scp-dialog-msg">Category / Key:</div>
-<input type="text" class="scp-dialog-input" id="scp-mem-key-inp" placeholder="e.g. Preferences, About Me, Profession..." value="${escHtml(mem?.key || '')}">
-<div class="scp-dialog-msg" style="margin-top:4px">Value:</div>
-<textarea class="scp-dialog-input" id="scp-mem-val-inp" rows="3" placeholder="What to remember..." style="height:auto;resize:vertical;margin-bottom:10px;">${escHtml(mem?.value || '')}</textarea>
-<div class="scp-dialog-msg" style="margin-top:4px">Scope:</div>
-<select class="scp-dialog-input" id="scp-mem-scope-inp" style="margin-bottom:20px;">
-${scopeHtml}
-</select>
-<div class="scp-dialog-btns">
-<button class="scp-dialog-btn scp-dialog-cancel">Cancel</button>
-<button class="scp-dialog-btn scp-dialog-ok">${isNew ? 'Add' : 'Save'}</button>
-</div></div>`;
-          document.body.appendChild(overlay);
-          const keyInp = overlay.querySelector('#scp-mem-key-inp');
-          const valInp = overlay.querySelector('#scp-mem-val-inp');
-          const scopeInp = overlay.querySelector('#scp-mem-scope-inp');
-          const okBtn = overlay.querySelector('.scp-dialog-ok');
-          const cancelBtn = overlay.querySelector('.scp-dialog-cancel');
-          const close = val => { overlay.classList.remove('visible'); setTimeout(() => overlay.remove(), 150); resolve(val); };
-          keyInp.focus();
-          okBtn.addEventListener('click', () => close({ key: keyInp.value, value: valInp.value, scope: scopeInp.value }));
-          cancelBtn.addEventListener('click', () => close(null));
-          overlay.addEventListener('click', e => { if (e.target === overlay) close(null); });
-          keyInp.addEventListener('keydown', e => { if (e.key === 'Tab') { e.preventDefault(); valInp.focus(); } });
-          requestAnimationFrame(() => overlay.classList.add('visible'));
-      });
-      
-      if (!result?.key?.trim() || !result?.value?.trim()) return;
-
-      _dbgAdd(isNew ? 'MEM_CREATE_MANUAL' : 'MEM_EDIT_MANUAL', { key: result.key, scope: result.scope });
-      
-      if (isNew) { addMemory(result.key, result.value, result.scope); }
-      else { 
-          const m = getMemories()[id];
-          updateMemory(id, result.key, result.value);
-          const scopeChanged = m.scope !== result.scope;
-          m.scope = result.scope;
-          if (scopeChanged) {
-              const { charId, chatId } = getBindingKey();
-              const ctx = SillyTavern.getContext();
-              if (!m.charId && result.scope !== 'global') {
-                  m.charId = charId;
-                  const ch = ctx.characters?.find(c => c?.avatar === charId) || ctx.characters?.[ctx.characterId];
-                  m.charName = ch?.name || charId;
-              }
-              if (!m.chatId && (result.scope === 'chat' || result.scope === 'session')) {
-                  m.chatId = chatId;
-                  m.chatName = chatId;
-              }
-              if (!m.sessionId && result.scope === 'session') {
-                  const sess = getCurrentSession();
-                  m.sessionId = sess?.id;
-                  m.sessionName = sess?.name;
-              }
-          }
-          saveSettings();
-      }
-      renderMemoryList();
-  }
-
-  function setupMemorySettingsUI() {
-      const s = getSettings();
-      
-      const bindCheck = (id, key) => {
-          const el = document.getElementById(id); if (!el) return;
-          const newEl = el.cloneNode(true); 
-          el.parentNode.replaceChild(newEl, el);
-          newEl.checked = !!s[key];
-          newEl.addEventListener('change', () => {
-              getSettings()[key] = newEl.checked;
-              saveSettings();
-              
-              const stMap = {
-                  'memoryEnabled': 'scp-memory-enabled',
-                  'memoryInject': 'scp-memory-inject'
-              };
-              if (stMap[key]) {
-                  const stEl = document.getElementById(stMap[key]);
-                  if (stEl) stEl.checked = newEl.checked;
-              }
-          });
-      };
-      
-      bindCheck('scp-sp-memory-enabled', 'memoryEnabled');
-      bindCheck('scp-sp-memory-inject', 'memoryInject');
-      bindCheck('scp-sp-memory-notify', 'memoryNotify');
-
-      const promptEl = document.getElementById('scp-sp-memory-prompt');
-      if (promptEl) {
-          promptEl.value = s.memoryManagePrompt || DEFAULT_MEMORY_PROMPT;
-          const newPromptEl = promptEl.cloneNode(true);
-          promptEl.parentNode.replaceChild(newPromptEl, promptEl);
-          newPromptEl.addEventListener('input', () => {
-              getSettings().memoryManagePrompt = newPromptEl.value;
-              saveSettings();
-              const stEl = document.getElementById('scp-memory-prompt');
-              if (stEl) stEl.value = newPromptEl.value;
-          });
-      }
-
-      const resetBtn = document.getElementById('scp-sp-reset-memory-prompt');
-      if (resetBtn) {
-          const newResetBtn = resetBtn.cloneNode(true);
-          resetBtn.parentNode.replaceChild(newResetBtn, resetBtn);
-          newResetBtn.addEventListener('click', async () => {
-              const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Prompt', message: 'Reset memory prompt to default?' });
-              if (!ok) return;
-              getSettings().memoryManagePrompt = '';
-              saveSettings();
-              const el = document.getElementById('scp-sp-memory-prompt'); if (el) el.value = DEFAULT_MEMORY_PROMPT;
-              const stEl = document.getElementById('scp-memory-prompt'); if (stEl) stEl.value = DEFAULT_MEMORY_PROMPT;
-              toastr.success('Prompt reset.', EXT_DISPLAY);
-          });
-      }
-
-      const addBtn = document.getElementById('scp-sp-memory-add-btn');
-      if (addBtn) {
-          const newAddBtn = addBtn.cloneNode(true);
-          addBtn.parentNode.replaceChild(newAddBtn, addBtn);
-          newAddBtn.addEventListener('click', async () => {
-              await editMemoryDialog(null);
-          });
-      }
-      
-      const clearBtn = document.getElementById('scp-sp-memory-clear-all');
-      if (clearBtn) {
-          const newClearBtn = clearBtn.cloneNode(true);
-          clearBtn.parentNode.replaceChild(newClearBtn, clearBtn);
-          newClearBtn.addEventListener('click', async () => {
-              const count = Object.keys(getMemories()).length;
-              if (!count) { toastr.info('No memories to clear.', EXT_DISPLAY); return; }
-              const ok = await showCustomDialog({ type: 'confirm', title: 'Clear All Memories', message: `Delete all ${count} stored memories? This cannot be undone.`, delayConfirm: 2 });
-              if (!ok) return;
-              clearAllMemories();
-              renderMemoryList();
-              toastr.success('All memories cleared.', EXT_DISPLAY);
-          });
-      }
-
-      renderMemoryList();
-      updateMemoryDot();
-  }
-
-  var featureMemory = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    addMemory: addMemory,
-    buildMemoryAIInstructions: buildMemoryAIInstructions,
-    buildMemoryContextBlock: buildMemoryContextBlock,
-    clearAllMemories: clearAllMemories,
-    deleteMemory: deleteMemory,
-    editMemoryDialog: editMemoryDialog,
-    genMemoryId: genMemoryId,
-    getMemories: getMemories,
-    getVisibleMemories: getVisibleMemories,
-    parseMemoryBlockFromText: parseMemoryBlockFromText,
-    processMemoryUpdates: processMemoryUpdates,
-    renderMemoryList: renderMemoryList,
-    setupMemorySettingsUI: setupMemorySettingsUI,
-    showMemoryToast: showMemoryToast,
-    stripMemoryBlock: stripMemoryBlock,
-    updateMemory: updateMemory,
-    updateMemoryDot: updateMemoryDot
-  });
-
-  // Always available while the Copilot session has an attached preset, even with tools off:
-  // large presets are only outlined in context, so this is how the model reads exact text.
-  const READ_PRESET_TOOL = {
-      id: 'read_preset',
-      name: 'read_preset',
-      label: 'Read Attached Preset',
-      icon: 'fa-sliders',
-      description: 'Return the exact full text of prompts and/or regex scripts from the preset attached in this session. Use before editing a prompt whose text is only previewed. For a whole-preset review, pass {"all": true} once.',
-      schema: {
-          type: 'object',
-          properties: {
-              all: { type: 'boolean', description: 'Return every enabled prompt with text, in order (one call for a whole-preset review)' },
-              include_disabled: { type: 'boolean', description: 'With all: also include disabled prompts' },
-              prompts: { type: 'array', items: { type: 'string' }, description: 'Prompt ids (or exact names) to read' },
-              regex: { type: 'array', items: { type: 'string' }, description: 'Regex script names (or ids) to read' },
-          },
-      },
-  };
-
-  const GET_CARD_CRAFT_GUIDE_TOOL = {
-      id: 'get_card_craft_guide',
-      name: 'get_card_craft_guide',
-      label: 'Get Card Craft Guide',
-      icon: 'fa-book-bookmark',
-      description: 'Load the user\'s Card Craft Guide before creating, reviewing, or heavily rewriting a character card.',
-      schema: { type: 'object', properties: {} },
-  };
-
-  function _sessionHasPreset() {
-      try { return !!getSessionPreset(getCurrentSession()); } catch (_) { return false; }
-  }
-
-  function getEnabledTools() {
-      const s = getSettings();
-      const eff = getEffectiveSettings();
-      const tools = s.toolsEnabled ? TOOL_DEFINITIONS.filter(t => s[t.settingKey] !== false) : [];
-      if (_sessionHasPreset()) tools.push(READ_PRESET_TOOL);
-      if (getEffectiveCardGuideMode(eff) === 'on_demand') tools.push(GET_CARD_CRAFT_GUIDE_TOOL);
-      return tools;
-  }
-
-  async function executeTool(toolName, toolInput) {
-      const ctx = SillyTavern.getContext();
-      switch (toolName) {
-          case 'read_preset':
-              return readPresetItems(getSessionPreset(getCurrentSession()), toolInput || {});
-          case 'get_card_craft_guide':
-              return { guide: getCardCraftGuideText(getEffectiveSettings()) };
-          case 'search_chat': {
-              const msgs = ctx.chat || [];
-              let rawQueries = Array.isArray(toolInput.queries) ? toolInput.queries : (Array.isArray(toolInput.query) ? toolInput.query : [toolInput.query || '']);
-              const parsedQueries = rawQueries.map(q => {
-                  const s = String(q);
-                  const regexMatch = s.match(/^\/(.+)\/([gimsuy]*)$/);
-                  if (regexMatch) {
-                      try { return { type: 'regex', re: new RegExp(regexMatch[1], regexMatch[2]) }; } catch(_) {}
-                  }
-                  return { type: 'text', lq: s.toLowerCase() };
-              });
-              const role = toolInput.role || 'all';
-              const fromIdx = toolInput.from_index ?? 0;
-              const toIdx = toolInput.to_index ?? msgs.length - 1;
-              const maxResults = Math.min(toolInput.max_results ?? 10, 50);
-              const includeContent = toolInput.include_content !== false;
-              
-              const results = [];
-              for (let i = Math.max(0, fromIdx); i <= Math.min(msgs.length - 1, toIdx); i++) {
-                  const m = msgs[i];
-                  if (role === 'user' && !m.is_user) continue;
-                  if (role === 'assistant' && m.is_user) continue;
-                  const text = m.mes || '';
-                  
-                  let matched = false;
-                  for (const pq of parsedQueries) {
-                      if (pq.type === 'regex' && pq.re) {
-                          pq.re.lastIndex = 0;
-                          if (pq.re.test(text)) { matched = true; break; }
-                      } else {
-                          if (text.toLowerCase().includes(pq.lq)) { matched = true; break; }
-                          const tokens = pq.lq.split(/\s+/).filter(Boolean);
-                          if (tokens.length > 1 && tokens.every(t => text.toLowerCase().includes(t))) { matched = true; break; }
-                      }
-                  }
-                  
-                  if (matched) {
-                      const entry = { index: i, role: m.is_user ? 'user' : 'assistant', name: m.name || (m.is_user ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')) };
-                      if (includeContent) entry.content = text.length > 500 ? text.slice(0, 500) + '...[truncated]' : text;
-                      results.push(entry);
-                      if (results.length >= maxResults) break;
-                  }
-              }
-              return { found: results.length, results, note: `Use 'index' values in chat-changes proposals. Total messages searched: ${Math.min(msgs.length - 1, toIdx) - Math.max(0, fromIdx) + 1}` };
-          }
-          case 'list_lorebooks':
-          case 'get_lorebooks': {
-              const activeBooks = getActiveLorebookNames();
-              const books = [];
-              for (const name of activeBooks) {
-                  const data = await fetchWorldInfoBook(name).catch(() => null);
-                  const entries = data ? wiEntriesToArray(data) : [];
-                  let enabledCount = 0, disabledCount = 0, constantCount = 0, outletCount = 0;
-                  for (const e of entries) {
-                      if (e.disable) disabledCount++;
-                      else enabledCount++;
-                      if (e.constant && !e.disable) constantCount++;
-                      if (isEntryOutlet(e)) outletCount++;
-                  }
-                  books.push({
-                      name,
-                      displayName: getDisplayName(name),
-                      source: getBookSourceType(name),
-                      entryCount: entries.length,
-                      enabledCount,
-                      disabledCount,
-                      constantCount,
-                      outletCount,
-                  });
-              }
-              return {
-                  books,
-                  total: books.length,
-                  note: 'Use list_lorebook_entries or search_lorebook_entries to inspect entries without loading raw JSON.',
-              };
-          }
-          case 'list_lorebook_entries': {
-              const activeBooks = getActiveLorebookNames();
-              const requested = String(toolInput?.book_name || '').trim();
-              const bookName = activeBooks.find(n => n === requested || getDisplayName(n) === requested)
-                  || activeBooks.find(n => n.toLowerCase() === requested.toLowerCase() || getDisplayName(n).toLowerCase() === requested.toLowerCase())
-                  || requested;
-              if (!bookName) return { error: 'book_name is required. Call list_lorebooks first.' };
-              const data = await fetchWorldInfoBook(bookName).catch(() => null);
-              if (!data) return { error: `Lorebook "${requested}" not found.` };
-
-              const allEntries = wiEntriesToArray(data);
-              const filter = String(toolInput?.filter || 'all').toLowerCase();
-              let filtered = allEntries.filter(e => {
-                  if (filter === 'enabled') return !e.disable;
-                  if (filter === 'disabled') return !!e.disable;
-                  if (filter === 'constant') return !!e.constant;
-                  if (filter === 'outlet') return isEntryOutlet(e);
-                  return true;
-              });
-
-              const sort = String(toolInput?.sort || 'order').toLowerCase();
-              if (sort === 'uid') {
-                  filtered = [...filtered].sort((a, b) => Number(a.uid) - Number(b.uid));
-              } else if (sort === 'name') {
-                  filtered = [...filtered].sort((a, b) => String(a.comment || '').localeCompare(String(b.comment || '')));
-              } else {
-                  filtered = [...filtered].sort((a, b) => (Number(a.order ?? 100) - Number(b.order ?? 100)) || (Number(a.uid) - Number(b.uid)));
-              }
-
-              const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
-              const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 50)));
-              const previewChars = Math.min(300, Math.max(0, Math.floor(toolInput?.preview_chars ?? 100)));
-              const page = filtered.slice(offset, offset + limit);
-
-              return {
-                  bookName,
-                  displayName: getDisplayName(bookName),
-                  total: allEntries.length,
-                  filteredTotal: filtered.length,
-                  offset,
-                  limit,
-                  hasMore: offset + page.length < filtered.length,
-                  entries: page.map(e => {
-                      const content = String(e.content || '');
-                      const outlet = isEntryOutlet(e);
-                      return {
-                          uid: e.uid,
-                          name: e.comment || `Entry #${e.uid}`,
-                          keys: Array.isArray(e.key) ? e.key : [],
-                          secondaryKeys: Array.isArray(e.keysecondary) ? e.keysecondary : [],
-                          enabled: !e.disable,
-                          constant: !!e.constant,
-                          outlet,
-                          outletName: outlet ? (getEntryOutletName(e) || null) : null,
-                          order: e.order ?? 100,
-                          position: e.position ?? 0,
-                          depth: e.depth ?? 4,
-                          probability: e.probability ?? 100,
-                          preview: previewChars > 0
-                              ? (content.length > previewChars ? content.slice(0, previewChars) + '…' : content)
-                              : '',
-                          charCount: content.length,
-                      };
-                  }),
-              };
-          }
-          case 'search_lorebook_entries':
-          case 'search_lorebook_entry': {
-              const activeBooks = getActiveLorebookNames();
-              const rawQueries = Array.isArray(toolInput?.queries)
-                  ? toolInput.queries
-                  : (Array.isArray(toolInput?.query) ? toolInput.query : [toolInput?.query || '']);
-              const parsedQueries = rawQueries
-                  .map(q => String(q || '').trim())
-                  .filter(Boolean)
-                  .map(s => {
-                      const regexMatch = s.match(/^\/(.+)\/([gimsuy]*)$/);
-                      if (regexMatch) {
-                          try { return { type: 'regex', re: new RegExp(regexMatch[1], regexMatch[2]) }; } catch (_) {}
-                      }
-                      return { type: 'text', lq: s.toLowerCase() };
-                  });
-
-              const targetBook = toolInput?.book_name;
-              const searchIn = toolInput?.search_in || 'all';
-              const filter = String(toolInput?.filter || 'all').toLowerCase();
-              const onlyConstant = !!toolInput?.only_constant || filter === 'constant';
-              const onlyOutlet = !!toolInput?.only_outlet || filter === 'outlet';
-              const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
-              const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 25)));
-              const snippetChars = Math.min(400, Math.max(40, Math.floor(Number(toolInput?.snippet_chars) || 160)));
-
-              const matches = [];
-              for (const bookName of activeBooks) {
-                  if (targetBook && !bookName.toLowerCase().includes(String(targetBook).toLowerCase()) && !getDisplayName(bookName).toLowerCase().includes(String(targetBook).toLowerCase())) continue;
-                  const data = await fetchWorldInfoBook(bookName).catch(() => null);
-                  if (!data) continue;
-                  for (const entry of wiEntriesToArray(data)) {
-                      const entryOutlet = isEntryOutlet(entry);
-                      if (onlyConstant && !entry.constant) continue;
-                      if (onlyOutlet && !entryOutlet) continue;
-                      if (filter === 'enabled' && entry.disable) continue;
-                      if (filter === 'disabled' && !entry.disable) continue;
-
-                      const name = String(entry.comment || '');
-                      const keys = (Array.isArray(entry.key) ? entry.key : []).join(' ');
-                      const secKeys = (Array.isArray(entry.keysecondary) ? entry.keysecondary : []).join(' ');
-                      const allKeys = secKeys ? `${keys} ${secKeys}` : keys;
-                      const text = String(entry.content || '');
-
-                      let matched = parsedQueries.length === 0;
-                      for (const pq of parsedQueries) {
-                          if (pq.type === 'regex' && pq.re) {
-                              pq.re.lastIndex = 0;
-                              if (searchIn === 'all') matched = pq.re.test(name) || pq.re.test(allKeys) || pq.re.test(text);
-                              else if (searchIn === 'name') matched = pq.re.test(name);
-                              else if (searchIn === 'keys') matched = pq.re.test(allKeys);
-                              else if (searchIn === 'content') matched = pq.re.test(text);
-                          } else {
-                              const lq = pq.lq;
-                              if (searchIn === 'all') matched = name.toLowerCase().includes(lq) || allKeys.toLowerCase().includes(lq) || text.toLowerCase().includes(lq);
-                              else if (searchIn === 'name') matched = name.toLowerCase().includes(lq);
-                              else if (searchIn === 'keys') matched = allKeys.toLowerCase().includes(lq);
-                              else if (searchIn === 'content') matched = text.toLowerCase().includes(lq);
-                          }
-                          if (matched) break;
-                      }
-
-                      if (matched) {
-                          matches.push({
-                              book: getDisplayName(bookName),
-                              worldName: bookName,
-                              uid: entry.uid,
-                              name: name || `Entry #${entry.uid}`,
-                              keys: Array.isArray(entry.key) ? entry.key : [],
-                              enabled: !entry.disable,
-                              disabled: !!entry.disable,
-                              constant: !!entry.constant,
-                              is_constant: !!entry.constant,
-                              outlet: entryOutlet,
-                              is_outlet: entryOutlet,
-                              outlet_name: entryOutlet ? (getEntryOutletName(entry) || null) : null,
-                              order: entry.order ?? 100,
-                              position: entry.position ?? 0,
-                              depth: entry.depth ?? 4,
-                              probability: entry.probability ?? 100,
-                              content_preview: text.length > snippetChars ? text.slice(0, snippetChars) + '…' : text,
-                              charCount: text.length,
-                          });
-                      }
-                  }
-              }
-
-              const page = matches.slice(offset, offset + limit);
-              return {
-                  found: page.length,
-                  totalMatches: matches.length,
-                  offset,
-                  limit,
-                  hasMore: offset + page.length < matches.length,
-                  results: page,
-              };
-          }
-          case 'get_lorebook_entries': {
-              const activeBooks = getActiveLorebookNames();
-              const requested = String(toolInput?.book_name || '').trim();
-              const bookName = activeBooks.find(n => n === requested || getDisplayName(n) === requested)
-                  || activeBooks.find(n => n.toLowerCase() === requested.toLowerCase() || getDisplayName(n).toLowerCase() === requested.toLowerCase())
-                  || requested;
-              if (!bookName) return { error: 'book_name is required.' };
-              const rawUids = Array.isArray(toolInput?.uids) ? toolInput.uids : (toolInput?.uid !== undefined ? [toolInput.uid] : []);
-              if (!rawUids.length) return { error: 'uids array is required (max 20).' };
-              const cappedUids = rawUids.slice(0, 20);
-              const data = await fetchWorldInfoBook(bookName).catch(() => null);
-              if (!data) return { error: `Lorebook "${requested}" not found.` };
-
-              const allEntries = wiEntriesToArray(data);
-              const byUid = new Map(allEntries.map(e => [String(e.uid), e]));
-              const entries = [];
-              const notFound = [];
-              for (const u of cappedUids) {
-                  const e = byUid.get(String(u));
-                  if (!e) { notFound.push(u); continue; }
-                  const outlet = isEntryOutlet(e);
-                  entries.push({
-                      uid: e.uid,
-                      name: e.comment || `Entry #${e.uid}`,
-                      keys: Array.isArray(e.key) ? e.key : [],
-                      secondaryKeys: Array.isArray(e.keysecondary) ? e.keysecondary : [],
-                      content: e.content || '',
-                      enabled: !e.disable,
-                      disable: !!e.disable,
-                      constant: !!e.constant,
-                      selective: e.selective !== false,
-                      selectiveLogic: e.selectiveLogic ?? 0,
-                      order: e.order ?? 100,
-                      position: e.position ?? 0,
-                      depth: e.depth ?? 4,
-                      role: e.role ?? null,
-                      probability: e.probability ?? 100,
-                      useProbability: e.useProbability !== false,
-                      sticky: e.sticky ?? 0,
-                      cooldown: e.cooldown ?? 0,
-                      delay: e.delay ?? 0,
-                      group: e.group || '',
-                      outlet,
-                      outletName: outlet ? (getEntryOutletName(e) || null) : null,
-                  });
-              }
-              return {
-                  bookName,
-                  displayName: getDisplayName(bookName),
-                  entries,
-                  notFound,
-                  truncated: rawUids.length > 20,
-              };
-          }
-          case 'ask_user': {
-              return { __ask_user: true, question: toolInput.question, context: toolInput.context };
-          }
-          case 'get_card_fields':
-          case 'get_char_info': {
-              let charCtx = null;
-              if (toolInput?.character) {
-                  charCtx = resolveCharacterByName(toolInput.character);
-              }
-              if (!charCtx) {
-                  charCtx = ctx.characters?.[ctx.characterId] || null;
-              }
-              if (!charCtx) return { error: 'No matching active character.' };
-
-              const requestedFields = Array.isArray(toolInput?.fields) && toolInput.fields.length
-                  ? toolInput.fields
-                  : ['description', 'personality', 'scenario'];
-              const result = {
-                  name: charCtx.name || '',
-                  avatar: charCtx.avatar || '',
-              };
-              const d = charCtx.data || {};
-              for (const f of requestedFields) {
-                  if (f === 'tags') result.tags = getTagsForCharacter(charCtx);
-                  else if (f === 'alternate_greetings') {
-                      const arr = Array.isArray(d.alternate_greetings) ? d.alternate_greetings : [];
-                      result.alternate_greetings = arr.map((text, idx) => ({ index: idx + 1, text }));
-                  } else if (f === 'authors_note') {
-                      result.authors_note = getCharFieldValue(charCtx, 'authors_note');
-                  } else if (f === 'creator_notes') {
-                      result.creator_notes = d.creator_notes || charCtx.creator_notes || charCtx.creatorcomment || '';
-                  } else if (f === 'creator') {
-                      result.creator = d.creator || charCtx.creator || '';
-                  } else if (f === 'character_version') {
-                      result.character_version = d.character_version || charCtx.character_version || '';
-                  } else if (f === 'depth_prompt') {
-                      result.depth_prompt = d.extensions?.depth_prompt || null;
-                  } else {
-                      result[f] = d[f] ?? charCtx[f] ?? '';
-                  }
-              }
-              return result;
-          }
-          case 'get_chat_stats': {
-              const msgs = ctx.chat || [];
-              const userMsgs = msgs.filter(m => m.is_user);
-              const asMsgs = msgs.filter(m => !m.is_user);
-              const totalChars = msgs.reduce((s, m) => s + (m.mes || '').length, 0);
-              return {
-                  total_messages: msgs.length,
-                  user_messages: userMsgs.length,
-                  assistant_messages: asMsgs.length,
-                  approx_tokens: Math.ceil(totalChars / 3.5),
-                  first_message_index: 0,
-                  last_message_index: msgs.length - 1,
-                  char_name: ctx.name2 || 'Character',
-                  user_name: ctx.name1 || 'User',
-              };
-          }
-          case 'get_recent_messages': {
-              const msgs = ctx.chat || [];
-              const count = Math.min(toolInput.count ?? 10, 50);
-              const fromEnd = toolInput.from_end !== false;
-              const role = toolInput.role || 'all';
-              let filtered = msgs.map((m, i) => ({ ...m, _idx: i }));
-              if (role === 'user') filtered = filtered.filter(m => m.is_user);
-              if (role === 'assistant') filtered = filtered.filter(m => !m.is_user);
-              if (fromEnd) filtered = filtered.slice(-count);
-              else filtered = filtered.slice(0, count);
-              return {
-                  messages: filtered.map(m => ({
-                      index: m._idx,
-                      role: m.is_user ? 'user' : 'assistant',
-                      name: m.name || (m.is_user ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')),
-                      content: (m.mes || '').length > 600 ? m.mes.slice(0, 600) + '...[truncated]' : (m.mes || ''),
-                  })),
-                  note: 'Use "index" values in chat-changes proposals for precise targeting.',
-              };
-          }
-          case 'list_personas': {
-              return listPersonas();
-          }
-          case 'get_persona': {
-              return getPersona(toolInput?.persona || toolInput?.name || toolInput?.avatarId || null);
-          }
-          default: return { error: `Unknown tool: ${toolName}` };
-      }
-  }
-
-  function parseToolCallsFromText(text) {
-      const results = [];
-      const re = /```tool_call\n?([\s\S]*?)(?:```|$)/gi;
-      let m;
-      while ((m = re.exec(text)) !== null) {
-          const rawBlock = m[1].trim();
-          if (!rawBlock) continue;
-
-          let extracted = [];
-
-          try {
-              const parsed = JSON.parse(rawBlock);
-              if (Array.isArray(parsed)) {
-                  extracted = parsed.filter(p => p && p.name).map(p => ({ name: p.name, input: p.input || {} }));
-              } else if (parsed && parsed.name) {
-                  extracted.push({ name: parsed.name, input: parsed.input || {} });
-              }
-          } catch (_) {}
-
-          if (!extracted.length) {
-              try {
-                  const fixedRaw = '[' + rawBlock.replace(/}\s*{/g, '},{') + ']';
-                  const parsed = JSON.parse(fixedRaw);
-                  if (Array.isArray(parsed)) {
-                      extracted = parsed.filter(p => p && p.name).map(p => ({ name: p.name, input: p.input || {} }));
-                  }
-              } catch (_) {}
-          }
-
-          if (!extracted.length) {
-              const lines = rawBlock.split('\n');
-              for (const line of lines) {
-                  if (!line.trim()) continue;
-                  try {
-                      const parsed = JSON.parse(line.trim());
-                      if (parsed && parsed.name) {
-                          extracted.push({ name: parsed.name, input: parsed.input || {} });
-                      }
-                  } catch (_) {}
-              }
-          }
-
-          if (!extracted.length) {
-              const nameMatch = rawBlock.match(/"name"\s*:\s*"([^"]+)"/);
-              if (nameMatch) {
-                  extracted.push({ name: nameMatch[1], input: {} });
-              } else {
-                  extracted.push({ name: 'parsing...', input: {} });
-              }
-          }
-
-          results.push(...extracted);
-      }
-      return results;
-  }
-
-  // ─── Lenient parsing for running tools ───────────────────────────────────────
-  // Models do not always use the exact ```tool_call format. Gemini tends to write ```tool_code
-  // with a Python-style call, Hermes/Qwen-style models use <tool_call> tags, and some put JSON
-  // with "arguments" in a ```json block. These are only accepted for known tool names.
-
-  const KNOWN_TOOL_NAMES = () => new Set([
-      ...TOOL_DEFINITIONS.map(t => t.name),
-      'get_lorebooks',
-      'search_lorebook_entry',
-      'get_char_info',
-      READ_PRESET_TOOL.name,
-      GET_CARD_CRAFT_GUIDE_TOOL.name,
-  ]);
-
-  function _normalizeCall(obj, known) {
-      if (!obj || typeof obj !== 'object') return null;
-      const fn = obj.function && typeof obj.function === 'object' ? obj.function : obj;
-      const name = fn.name || obj.tool || obj.tool_name;
-      if (!name || !known.has(name)) return null;
-      let input = fn.input ?? fn.arguments ?? fn.parameters ?? fn.args ?? obj.input ?? {};
-      if (typeof input === 'string') { try { input = JSON.parse(input); } catch (_) { input = {}; } }
-      return { name, input: input && typeof input === 'object' ? input : {} };
-  }
-
-  // Python-ish value: True/False/None, quotes, numbers, lists, dicts.
-  function _pyValue(raw) {
-      const v = raw.trim()
-          .replace(/\bTrue\b/g, 'true').replace(/\bFalse\b/g, 'false').replace(/\bNone\b/g, 'null')
-          .replace(/'([^'\\]*(?:\\.[^'\\]*)*)'/g, (_, x) => JSON.stringify(x));
-      return JSON.parse(v);
-  }
-
-  function _splitTopLevel(str) {
-      const parts = [];
-      let depth = 0, quote = null, cur = '';
-      for (let i = 0; i < str.length; i++) {
-          const ch = str[i];
-          if (quote) { cur += ch; if (ch === '\\') { cur += str[++i] ?? ''; } else if (ch === quote) quote = null; continue; }
-          if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
-          if ('([{'.includes(ch)) depth++;
-          if (')]}'.includes(ch)) depth--;
-          if (ch === ',' && depth === 0) { parts.push(cur); cur = ''; continue; }
-          cur += ch;
-      }
-      if (cur.trim()) parts.push(cur);
-      return parts;
-  }
-
-  function _parsePythonCall(src, known) {
-      // First call to a known tool name, e.g. inside print(default_api.read_preset(all=True)).
-      let name = null, argStart = -1;
-      for (const m of src.matchAll(/(\w+)\s*\(/g)) {
-          if (known.has(m[1])) { name = m[1]; argStart = m.index + m[0].length; break; }
-      }
-      if (!name) return null;
-      let depth = 1, i = argStart, quote = null;
-      for (; i < src.length && depth > 0; i++) {
-          const ch = src[i];
-          if (quote) { if (ch === '\\') i++; else if (ch === quote) quote = null; continue; }
-          if (ch === '"' || ch === "'") quote = ch;
-          else if (ch === '(') depth++;
-          else if (ch === ')') depth--;
-      }
-      const args = src.slice(argStart, depth === 0 ? i - 1 : i);
-      const input = {};
-      for (const part of _splitTopLevel(args)) {
-          const kv = part.match(/^\s*(\w+)\s*=\s*([\s\S]+)$/);
-          if (!kv) continue;
-          try { input[kv[1]] = _pyValue(kv[2]); } catch (_) { input[kv[1]] = kv[2].trim().replace(/^['"]|['"]$/g, ''); }
-      }
-      return { name, input };
-  }
-
-  function _parseCallBody(body, known) {
-      const raw = body.trim();
-      if (!raw) return [];
-      try {
-          const parsed = JSON.parse(raw);
-          return (Array.isArray(parsed) ? parsed : [parsed]).map(x => _normalizeCall(x, known)).filter(Boolean);
-      } catch (_) { /* not JSON */ }
-      const py = _parsePythonCall(raw, known);
-      return py ? [py] : [];
-  }
-
-  // Tool calls to run for a reply: the standard format first, then common variants.
-  function parseToolCallsLenient(text) {
-      if (typeof text !== 'string' || !text) return [];
-      const known = KNOWN_TOOL_NAMES();
-      const strict = parseToolCallsFromText(text).filter(c => c.name !== 'parsing...');
-      if (strict.length) return strict;
-      const calls = [];
-      const fence = /```(?:tool_code|tool_use|tool_calls?|function_call|tool|python|json)[^\n]*\n([\s\S]*?)```/gi;
-      for (const m of text.matchAll(fence)) calls.push(..._parseCallBody(m[1], known));
-      const tags = /<(tool_call|function_call|tool_use)>([\s\S]*?)<\/\1>/gi;
-      for (const m of text.matchAll(tags)) calls.push(..._parseCallBody(m[2], known));
-      return calls;
-  }
-
-  // Whether a reply looks like it meant to call a tool (for diagnostics when nothing parsed).
-  function mentionsToolCall(text) {
-      if (typeof text !== 'string' || !text) return false;
-      if (/```tool|<tool_call>|<function_call>/i.test(text)) return true;
-      return [...KNOWN_TOOL_NAMES()].some(n => text.includes(n));
-  }
-
-  function stripToolCallsFromText(text) {
-      return text.replace(/```tool_call[\s\S]*?```/gi, '').trim();
-  }
-
-  function buildToolCallsSystemBlock() {
-      const tools = getEnabledTools();
-      if (!tools.length) return '';
-      const s = getSettings();
-
-      const fmtType = (prop) => {
-          if (!prop) return 'any';
-          if (Array.isArray(prop.enum)) return prop.enum.map(v => JSON.stringify(v)).join('|');
-          if (prop.type === 'array') return `${prop.items?.type || 'any'}[]`;
-          return prop.type || 'any';
-      };
-
-      const formatSignature = (schema) => {
-          const props = schema?.properties;
-          if (!props || Object.keys(props).length === 0) return '()';
-          const req = new Set(schema?.required || []);
-          const parts = Object.entries(props).map(([k, p]) => `${k}${req.has(k) ? '' : '?'}: ${fmtType(p)}`);
-          return `(${parts.join(', ')})`;
-      };
-
-      const toolsList = tools.map(t =>
-          `- **${t.name}**${formatSignature(t.schema)} — ${t.description}`
-      ).join('\n');
-
-      let prompt = s.toolsSystemPrompt || DEFAULT_TOOLS_PROMPT;
-      if (!prompt.includes('{{tools_list}}')) {
-          prompt += '\n\nTools available:\n{{tools_list}}';
-      }
-      if (!prompt.includes('{{tool_call_format}}')) {
-          prompt = prompt.replace('Format requirement:', 'Format requirement:\n{{tool_call_format}}');
-      }
-
-      const finalPrompt = prompt
-          .replace('{{tools_list}}', toolsList)
-          .replace('{{tool_call_format}}', TOOL_CALL_FORMAT_BLOCK);
-
-      return '\n\n' + _ensureWrapped(finalPrompt, 'tool_calls_system');
-  }
-
   function _parseRgba(str) {
       if (!str) return null;
       const m = str.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/);
@@ -12823,6 +16400,9 @@ ${scopeHtml}
         onChange: () => Promise.resolve().then(function () { return uiWindow; }).then(m => m.setupGhostHotkey()) },
       { key: 'ghostModeHotkey', stId: 'scp-ghost-hotkey', spId: 'scp-sp-ghost-hotkey', type: 'input',
         onChange: () => Promise.resolve().then(function () { return uiWindow; }).then(m => m.setupGhostHotkey()) },
+      { key: 'windowMode', stId: null, spId: 'scp-sp-window-mode', type: 'select',
+        fromSetting: s => s.windowMode || 'floating',
+        onChange: val => Promise.resolve().then(function () { return uiWindow; }).then(m => m.applyWindowMode(val, { persist: false })) },
       { key: 'changelogAutoShow',    stId: null, spId: 'scp-sp-changelog-auto', type: 'checkbox' },
       { key: 'includeSummaryception', stId: 'scp-include-summaryception', spId: 'scp-sp-include-summaryception', type: 'checkbox', fromSetting: s => s.includeSummaryception !== false },
       { key: 'useAspectEvolutia',    stId: 'scp-use-aspect-evolutia',    spId: 'scp-sp-use-aspect-evolutia',    type: 'checkbox', fromSetting: s => s.useAspectEvolutia !== false },
@@ -13599,12 +17179,40 @@ ${scopeHtml}
       Promise.resolve().then(function () { return featureMemory; }).then(m => m.updateMemoryDot());
   }
 
+  const _revealedOverrideKeys = new Set();
+
+  function _refreshActiveOverrideRows() {
+      const ov = getSessionOverrides();
+      const activeKeys = new Set([...Object.keys(ov), ..._revealedOverrideKeys]);
+      if (activeKeys.has('connectionSource')) {
+          const eff = getEffectiveSettings();
+          if (eff.connectionSource === 'profile') activeKeys.add('connectionProfileId');
+          if (eff.connectionSource === 'custom') {
+              activeKeys.add('customUrl');
+              activeKeys.add('customKey');
+              activeKeys.add('customModel');
+          }
+      }
+
+      let visibleCount = 0;
+      document.querySelectorAll('#scp-sp-ov-active-container .scp-ov-item[data-ov-row]').forEach(row => {
+          const rowKeys = String(row.dataset.ovRow || '').split(',').map(s => s.trim()).filter(Boolean);
+          const show = rowKeys.some(k => activeKeys.has(k));
+          row.style.display = show ? '' : 'none';
+          if (show) visibleCount++;
+      });
+
+      const emptyEl = document.getElementById('scp-sp-ov-empty');
+      if (emptyEl) emptyEl.style.display = visibleCount === 0 ? '' : 'none';
+  }
+
   function updateSPOverrideIndicators() {
       const ov = getSessionOverrides();
       document.querySelectorAll('.scp-sp-ov-label[data-ovkey]').forEach(l => l.classList.toggle('has-override', l.dataset.ovkey in ov));
       document.querySelectorAll('.scp-sp-ov-clear[data-ovkey]').forEach(btn => {
           const active = btn.dataset.ovkey in ov; btn.classList.toggle('active', active); btn.disabled = !active;
       });
+      _refreshActiveOverrideRows();
   }
 
   function updateSessionOverrideIndicator() {
@@ -13623,8 +17231,9 @@ ${scopeHtml}
 
   // ─── Panel Open/Close ─────────────────────────────────────────────────────────
 
-  function openSettingsPanel() {
+  function openSettingsPanel(initialTab = 'general') {
       const overlay = document.getElementById('scp-settings-overlay'); if (!overlay) return;
+      _revealedOverrideKeys.clear();
       Promise.resolve().then(function () { return uiWindow; }).then(m => m.applyCustomTheme(getSettings().customTheme || THEME_PRESETS.default));
       syncSPFromSettings(); buildThemeEditor(document.getElementById('scp-sp-theme-section')); _updateDirtyDots();
       Promise.resolve().then(function () { return uiWidgets; }).then(mod => {
@@ -13643,11 +17252,68 @@ ${scopeHtml}
           mkPresetMgr('scp-sp-ov-chat-preset-manager',     'scp-sp-ov-chat-edit-prompt', 'chatEditPromptPresets');
       }).catch(() => {});
       Promise.resolve().then(function () { return featureCharacterUi; }).then(m => m.refreshAltGreetingsPickers());
+
+      const searchInp = document.getElementById('scp-sp-search');
+      if (searchInp) { searchInp.value = ''; _applySettingsSearch(''); }
+
+      const targetTab = initialTab === 'global' ? 'general' : (initialTab || 'general');
       overlay.style.display = 'flex'; updateSessionOverrideIndicator();
       bringWindowToFront();
       Promise.resolve().then(function () { return featureMemory; }).then(m => m.updateMemoryDot());
-      overlay.querySelectorAll('.scp-sp-tab').forEach(t => t.classList.toggle('active', t.dataset.sptab === 'global'));
-      overlay.querySelectorAll('.scp-sp-tab-pane').forEach(p => { p.style.display = p.id === 'scp-sp-pane-global' ? '' : 'none'; });
+      overlay.querySelectorAll('.scp-sp-tab').forEach(t => t.classList.toggle('active', t.dataset.sptab === targetTab));
+      overlay.querySelectorAll('.scp-sp-tab-pane').forEach(p => { p.style.display = p.id === `scp-sp-pane-${targetTab}` ? '' : 'none'; });
+      if (targetTab === 'memory') Promise.resolve().then(function () { return featureMemory; }).then(m => m.setupMemorySettingsUI());
+      if (targetTab === 'tools') Promise.resolve().then(function () { return featureToolsUi; }).then(m => m.setupToolsSettingsUI());
+      if (targetTab === 'stats') Promise.resolve().then(function () { return featureStats; }).then(m => { const c = document.getElementById('scp-sp-stats-container'); if (c) m.renderStatsPane(c); });
+  }
+
+  function _applySettingsSearch(query) {
+      const overlay = document.getElementById('scp-settings-overlay');
+      const body = document.getElementById('scp-sp-body');
+      const emptyEl = document.getElementById('scp-sp-search-empty');
+      const clearBtn = document.getElementById('scp-sp-search-clear');
+      if (!overlay || !body) return;
+
+      const q = String(query || '').trim().toLowerCase();
+      if (clearBtn) clearBtn.style.display = q ? '' : 'none';
+
+      const panes = Array.from(overlay.querySelectorAll('.scp-sp-tab-pane'));
+      if (!q) {
+          body.classList.remove('scp-sp-searching');
+          if (emptyEl) emptyEl.style.display = 'none';
+          const activeTab = overlay.querySelector('.scp-sp-tab.active')?.dataset.sptab || 'general';
+          panes.forEach(p => {
+              p.style.display = p.id === `scp-sp-pane-${activeTab}` ? '' : 'none';
+              p.querySelectorAll('.scp-sp-group').forEach(g => { g.style.display = ''; });
+              p.querySelectorAll('.scp-prompt-drawer').forEach(d => { d.style.display = ''; });
+          });
+          _refreshActiveOverrideRows();
+          return;
+      }
+
+      body.classList.add('scp-sp-searching');
+      let matchedGroups = 0;
+
+      panes.forEach(p => {
+          if (p.id === 'scp-sp-pane-stats' || p.id === 'scp-sp-pane-session') {
+              p.style.display = 'none';
+              return;
+          }
+          const groups = Array.from(p.querySelectorAll('.scp-sp-group'));
+          let paneHits = 0;
+          groups.forEach(g => {
+              const hay = `${p.dataset.catLabel || ''} ${g.textContent || ''}`.toLowerCase();
+              const hit = hay.includes(q);
+              g.style.display = hit ? '' : 'none';
+              if (hit) {
+                  paneHits++;
+                  matchedGroups++;
+              }
+          });
+          p.style.display = paneHits > 0 ? '' : 'none';
+      });
+
+      if (emptyEl) emptyEl.style.display = matchedGroups === 0 ? '' : 'none';
   }
 
   function closeSettingsPanel() {
@@ -13776,9 +17442,10 @@ ${scopeHtml}
 
       // ── Misc buttons ──
       document.getElementById('scp-open-window')?.addEventListener('click', () => Promise.resolve().then(function () { return uiWindow; }).then(m => m.showWindow()));
+      document.getElementById('scp-open-full-settings')?.addEventListener('click', () => openSettingsPanel('general'));
       document.getElementById('scp-download-debug')?.addEventListener('click', () => Promise.resolve().then(function () { return utilDebug; }).then(m => m.dbgDownload()));
-      document.getElementById('scp-open-memory-settings')?.addEventListener('click', () => { openSettingsPanel(); setTimeout(() => document.querySelector('[data-sptab="memory"]')?.click(), 80); });
-      document.getElementById('scp-open-tools-settings')?.addEventListener('click', () => { openSettingsPanel(); setTimeout(() => document.querySelector('[data-sptab="tools"]')?.click(), 80); });
+      document.getElementById('scp-open-memory-settings')?.addEventListener('click', () => openSettingsPanel('memory'));
+      document.getElementById('scp-open-tools-settings')?.addEventListener('click', () => openSettingsPanel('tools'));
       document.getElementById('scp-clear-sessions')?.addEventListener('click', async () => {
           const ok = await showCustomDialog({ type: 'confirm', title: 'Clear All Sessions', message: 'Delete ALL Copilot sessions? This cannot be undone.', delayConfirm: 3 }); if (!ok) return;
           const { charId, chatId } = getBindingKey();
@@ -13811,15 +17478,46 @@ ${scopeHtml}
       overlay.addEventListener('mousedown', e => { _spMD = e.target; });
       overlay.addEventListener('click', e => { if (e.target === overlay && _spMD === overlay) closeSettingsPanel(); });
 
+      // ── Instant Search across all settings categories ──
+      const searchInp = document.getElementById('scp-sp-search');
+      const searchClear = document.getElementById('scp-sp-search-clear');
+      searchInp?.addEventListener('input', () => _applySettingsSearch(searchInp.value));
+      searchClear?.addEventListener('click', () => {
+          if (searchInp) searchInp.value = '';
+          _applySettingsSearch('');
+          searchInp?.focus();
+      });
+
+      // ── + Add Override picker in Session tab ──
+      document.getElementById('scp-sp-add-override-select')?.addEventListener('change', (e) => {
+          const key = e.target.value;
+          if (!key) return;
+          _revealedOverrideKeys.add(key);
+          if (key === 'customUrl') {
+              _revealedOverrideKeys.add('customKey');
+              _revealedOverrideKeys.add('customModel');
+          }
+          _refreshActiveOverrideRows();
+          e.target.value = '';
+          const targetRow = document.querySelector(`#scp-sp-ov-active-container .scp-ov-item[data-ov-row*="${key}"]`);
+          const focusable = targetRow?.querySelector('input, select, textarea, button');
+          if (focusable) focusable.focus();
+      });
+
       // ── Tab switching ──
       overlay.querySelectorAll('.scp-sp-tab').forEach(tab => {
           tab.addEventListener('click', () => {
+              if (searchInp && searchInp.value) {
+                  searchInp.value = '';
+                  _applySettingsSearch('');
+              }
               overlay.querySelectorAll('.scp-sp-tab').forEach(t => t.classList.remove('active')); tab.classList.add('active');
               const pane = tab.dataset.sptab;
               overlay.querySelectorAll('.scp-sp-tab-pane').forEach(p => { p.style.display = p.id === `scp-sp-pane-${pane}` ? '' : 'none'; });
               if (pane === 'stats') Promise.resolve().then(function () { return featureStats; }).then(m => { const c = document.getElementById('scp-sp-stats-container'); if (c) m.renderStatsPane(c); });
               if (pane === 'memory') Promise.resolve().then(function () { return featureMemory; }).then(m => m.setupMemorySettingsUI());
               if (pane === 'tools') Promise.resolve().then(function () { return featureToolsUi; }).then(m => m.setupToolsSettingsUI());
+              if (pane === 'session') _refreshActiveOverrideRows();
           });
       });
 
@@ -13954,8 +17652,9 @@ ${scopeHtml}
           }
       });
       document.getElementById('scp-sp-reset-all-overrides')?.addEventListener('click', async () => {
-          if (!hasSessionOverrides()) { toastr.info('No session overrides active.', EXT_DISPLAY); return; }
+          if (!hasSessionOverrides() && _revealedOverrideKeys.size === 0) { toastr.info('No session overrides active.', EXT_DISPLAY); return; }
           const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Session Overrides', message: 'Clear all session overrides for this session?' }); if (!ok) return;
+          _revealedOverrideKeys.clear();
           clearAllSessionOverrides(); syncSPFromSettings();
           Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession())); toastr.success('Session overrides cleared.', EXT_DISPLAY);
       });
@@ -14023,8 +17722,10 @@ ${scopeHtml}
       // Override clear buttons
       document.querySelectorAll('.scp-sp-ov-clear[data-ovkey]').forEach(btn => {
           btn.addEventListener('click', () => {
-              setSessionOverride(btn.dataset.ovkey, undefined);
-              _resetOvElToEffective(btn.dataset.ovkey);
+              const key = btn.dataset.ovkey;
+              _revealedOverrideKeys.delete(key);
+              setSessionOverride(key, undefined);
+              _resetOvElToEffective(key);
               updateSPOverrideIndicators();
               Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession()));
           });
@@ -14162,6 +17863,8 @@ ${scopeHtml}
               });
               const labelInput = document.createElement('input'); labelInput.type = 'text'; labelInput.className = 'scp-qp-settings-label-input scp-sp-input'; labelInput.placeholder = 'Label'; labelInput.value = qp.label || '';
               labelInput.addEventListener('input', () => { getSettings().quickPrompts[idx].label = labelInput.value; saveSettings(); Promise.resolve().then(function () { return uiWidgets; }).then(m => m.renderQuickPromptsBar()); });
+              const cmdInput = document.createElement('input'); cmdInput.type = 'text'; cmdInput.className = 'scp-qp-settings-cmd-input scp-sp-input'; cmdInput.placeholder = '/slash'; cmdInput.title = 'Slash command trigger (e.g. /canon-audit)'; cmdInput.value = qp.command || '';
+              cmdInput.addEventListener('input', () => { getSettings().quickPrompts[idx].command = cmdInput.value.trim(); saveSettings(); });
               const moveUpBtn = document.createElement('button'); moveUpBtn.className = 'scp-qp-settings-move'; moveUpBtn.textContent = '↑'; moveUpBtn.title = 'Move up'; moveUpBtn.disabled = idx === 0;
               moveUpBtn.addEventListener('click', () => { if (idx === 0) return; const arr = getSettings().quickPrompts; [arr[idx-1], arr[idx]] = [arr[idx], arr[idx-1]]; saveSettings(); renderList(); Promise.resolve().then(function () { return uiWidgets; }).then(m => m.renderQuickPromptsBar()); });
               const moveDnBtn = document.createElement('button'); moveDnBtn.className = 'scp-qp-settings-move'; moveDnBtn.textContent = '↓'; moveDnBtn.title = 'Move down'; moveDnBtn.disabled = idx === prompts.length - 1;
@@ -14171,7 +17874,7 @@ ${scopeHtml}
               const textArea = document.createElement('textarea'); textArea.className = 'scp-qp-settings-text scp-sp-textarea'; textArea.placeholder = 'Prompt text… (supports {{user}}, {{char}} macros)'; textArea.rows = 2; textArea.value = qp.text || '';
               textArea.addEventListener('input', () => { getSettings().quickPrompts[idx].text = textArea.value; saveSettings(); });
               const controls = document.createElement('div'); controls.className = 'scp-qp-settings-controls'; controls.appendChild(moveUpBtn); controls.appendChild(moveDnBtn); controls.appendChild(delBtn);
-              const top = document.createElement('div'); top.className = 'scp-qp-settings-row-top'; top.appendChild(iconBtn); top.appendChild(labelInput); top.appendChild(controls);
+              const top = document.createElement('div'); top.className = 'scp-qp-settings-row-top'; top.appendChild(iconBtn); top.appendChild(labelInput); top.appendChild(cmdInput); top.appendChild(controls);
               row.appendChild(top); row.appendChild(textArea); list.appendChild(row);
           });
       };
@@ -14189,6 +17892,7 @@ ${scopeHtml}
     __proto__: null,
     _clearDirty: _clearDirty,
     _markDirty: _markDirty,
+    _refreshActiveOverrideRows: _refreshActiveOverrideRows,
     _syncBgToOverlay: _syncBgToOverlay,
     _takeProfileSnapshot: _takeProfileSnapshot,
     _updateDirtyDots: _updateDirtyDots,
@@ -14415,283 +18119,575 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
     setupToolsSettingsUI: setupToolsSettingsUI
   });
 
-  async function _getCaptionViaExtension(file) {
-      const ctx = SillyTavern.getContext();
-      try {
-          const captionMod = await import('/scripts/extensions/image-captioning/index.js').catch(() => null);
-          if (captionMod && typeof captionMod.getCaptionForFile === 'function') {
-              const caption = await captionMod.getCaptionForFile(file, null, true);
-              return caption || '';
+  // Unified Multi-Entity Canon Changeset Executor (v3.0).
+  // Coordinates character card edits (across multiple active & non-active cards),
+  // lorebook creations, lorebook entry edits, character-lorebook bindings, and persona edits
+  // in a deterministic order and records a single transactional Changeset ID for 1-click Undo.
+
+
+  /**
+   * Execute a multi-entity canon changeset across lorebooks, character cards, and personas.
+   * Order of execution:
+   *   1. Lorebook creation & entry mutations (so new books exist before binding/references)
+   *   2. Character card edits (grouped per target card — active or non-active)
+   *   3. Character-lorebook bindings (`bind_character` / `unbind_character`)
+   *   4. Persona creations & edits
+   *
+   * All rollback steps are collected into one transactional `changesetId`.
+   */
+  async function applyUnifiedChangeset({
+      charChanges = [],
+      lbChanges = [],
+      personaChanges = [],
+      label = 'Canon changeset',
+      switchAfterPersonaCreate = false,
+  } = {}) {
+      const undoSteps = [];
+      const applied = {
+          lorebook: [],
+          character: [],
+          persona: [],
+      };
+      const failed = {
+          lorebook: [],
+          character: [],
+          persona: [],
+      };
+      const createdBooks = [];
+      const editedCharacters = [];
+      const bindingChanges = [];
+
+      const safeLb = Array.isArray(lbChanges) ? lbChanges : [];
+      const lbNonBind = safeLb.filter(c => c && c.action !== 'bind_character' && c.action !== 'unbind_character');
+      const lbBinds = safeLb.filter(c => c && (c.action === 'bind_character' || c.action === 'unbind_character'));
+
+      // 1. Lorebook creates & entry edits
+      if (lbNonBind.length > 0) {
+          const lbRes = await applyLBChangesEngine(lbNonBind, { createMissingBook: true });
+          applied.lorebook.push(...lbRes.applied);
+          failed.lorebook.push(...lbRes.failed);
+          if (lbRes.createdBooks?.length) createdBooks.push(...lbRes.createdBooks);
+          if (lbRes.undoSteps?.length) undoSteps.push(...lbRes.undoSteps);
+      }
+
+      // 2. Character card edits (active or non-active installed cards)
+      if (Array.isArray(charChanges) && charChanges.length > 0) {
+          const groups = groupChangesByCharacter(charChanges);
+          const matchedOps = new Set();
+          for (const g of groups) {
+              for (const c of g.changes) matchedOps.add(c);
           }
-      } catch (_) {}
-      try {
-          const dataUrl = await _fileToDataUrl(file);
-          const base64 = dataUrl.split(',')[1];
-          const res = await fetch('/api/extra/caption', {
-              method: 'POST',
-              headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-              body: JSON.stringify({ image: base64 }),
-          });
-          if (res.ok) {
-              const data = await res.json();
-              return data.caption || '';
+          for (const rawOp of charChanges) {
+              if (!matchedOps.has(rawOp)) {
+                  failed.character.push({
+                      op: rawOp,
+                      char: null,
+                      error: `Target character "${rawOp.char || '(active)'}" could not be resolved`,
+                  });
+              }
           }
-      } catch (_) {}
+          for (const { char, changes } of groups) {
+              const res = await applyCardOpsEngine(char, changes);
+              for (const op of res.applied) {
+                  applied.character.push({ char, op });
+              }
+              for (const f of res.failed) {
+                  failed.character.push({ char, op: f.op, error: f.error });
+              }
+              if (res.applied.length > 0) {
+                  editedCharacters.push(char);
+                  if (res.backupId) {
+                      undoSteps.push({
+                          kind: 'card',
+                          avatar: char.avatar,
+                          backupId: res.backupId,
+                      });
+                  }
+              }
+          }
+      }
+
+      // 3. Lorebook character bindings (after card edits so primary extensions.world merge never collides)
+      if (lbBinds.length > 0) {
+          const bindRes = await applyLBChangesEngine(lbBinds, { createMissingBook: false });
+          applied.lorebook.push(...bindRes.applied);
+          failed.lorebook.push(...bindRes.failed);
+          if (bindRes.bindingChanges?.length) bindingChanges.push(...bindRes.bindingChanges);
+          if (bindRes.undoSteps?.length) undoSteps.push(...bindRes.undoSteps);
+      }
+
+      // 4. Persona creations & edits
+      if (Array.isArray(personaChanges) && personaChanges.length > 0) {
+          const editBuckets = new Map();
+          for (const p of personaChanges) {
+              if (!p) continue;
+              if (p.action === 'create') {
+                  try {
+                      const created = await createPersona({ ...p, switchTo: switchAfterPersonaCreate });
+                      applied.persona.push({ change: p, created });
+                  } catch (err) {
+                      failed.persona.push({ change: p, error: err?.message || String(err) });
+                  }
+              } else if (Array.isArray(p.ops) && p.ops.length > 0) {
+                  const key = p.persona || '__active__';
+                  if (!editBuckets.has(key)) editBuckets.set(key, { persona: p.persona, ops: [] });
+                  editBuckets.get(key).ops.push(...p.ops);
+              }
+          }
+          for (const { persona, ops } of editBuckets.values()) {
+              const res = await editPersona(persona, ops);
+              for (const op of res.applied) {
+                  applied.persona.push({ change: { action: 'edit', persona, ops: [op] }, op, avatarId: res.avatarId });
+              }
+              for (const f of res.failed) {
+                  failed.persona.push({ change: { action: 'edit', persona, ops: [f.op] }, op: f.op, error: f.error });
+              }
+              if (res.backupId && res.avatarId) {
+                  undoSteps.push({
+                      kind: 'persona',
+                      avatarId: res.avatarId,
+                      backupId: res.backupId,
+                  });
+              }
+          }
+      }
+
+      const totalApplied = applied.lorebook.length + applied.character.length + applied.persona.length;
+      const totalFailed = failed.lorebook.length + failed.character.length + failed.persona.length;
+      const changesetId = undoSteps.length > 0
+          ? createChangeset(`${label} (${totalApplied} change${totalApplied === 1 ? '' : 's'})`, undoSteps)
+          : null;
+
+      return {
+          changesetId,
+          totalApplied,
+          totalFailed,
+          applied,
+          failed,
+          createdBooks,
+          editedCharacters,
+          bindingChanges,
+          undoSteps,
+      };
+  }
+
+  async function undoUnifiedChangeset(changesetId) {
+      return await undoChangeset(changesetId);
+  }
+
+  // Unified Multi-Entity Changeset Proposal Card UI (v3.0).
+  // Combines multi-character edits, lorebook creations/edits/bindings, and persona edits
+  // emitted in a single AI turn into ONE grouped Proposal Card with atomic Undo All.
+
+
+  const CHAR_ACTION_LABELS = {
+      overwrite: 'Set',
+      replace: 'Patch',
+      prepend: 'Prepend',
+      append_text: 'Append',
+      append: '+ Greeting',
+      add_greeting: '+ Greeting',
+      replace_greeting: 'Set Greeting',
+      patch_greeting: 'Patch Greeting',
+      remove_greeting: '− Greeting',
+      reorder_greetings: 'Reorder',
+      add_tags: '+ Tags',
+      remove_tags: '− Tags',
+      set_tags: 'Set Tags',
+      rename_character: 'Rename',
+  };
+
+  const LB_ACTION_LABELS = {
+      create_book: '+ Book',
+      bind_character: '🔗 Bind',
+      unbind_character: 'Unbind',
+      add: '+ Add',
+      edit: '✎ Edit',
+      update: '⚙ Update',
+      bulk_update: '⚙ Bulk',
+      patch: '✂ Patch',
+      prepend: '⬆ Prepend',
+      append: '⬇ Append',
+      delete: '✕ Delete',
+  };
+
+  function _charPreview(c) {
+      if (c.action === 'remove_greeting') return `Remove alternate greeting #${c.index}`;
+      if (c.action === 'reorder_greetings') return `Reorder greetings to [${(c.order || []).join(', ')}]`;
+      if (c.action === 'add_tags') return `+ ${(c.tags || []).join(', ')}`;
+      if (c.action === 'remove_tags') return `− ${(c.tags || []).join(', ')}`;
+      if (c.action === 'set_tags') return (c.tags || []).join(', ');
+      if (c.action === 'replace' || c.action === 'patch_greeting') {
+          return (c.patches || []).map((p, i) => `Patch ${i + 1}: "${(p.search || '').slice(0, 60)}" → "${(p.replace || '').slice(0, 60)}"`).join('\n');
+      }
+      const val = String(c.value ?? '');
+      return val.length > 160 ? val.slice(0, 160) + '…' : val;
+  }
+
+  function _charDiff(c, char) {
+      if (c.field === 'alternate_greetings') {
+          const arr = Array.isArray(char.data?.alternate_greetings) ? char.data.alternate_greetings : [];
+          if (c.action === 'append' || c.action === 'add_greeting') return { original: '', next: String(c.value ?? '') };
+          const idx = (c.index || 1) - 1;
+          const orig = arr[idx] || '';
+          if (c.action === 'remove_greeting') return { original: orig, next: '' };
+          if (c.action === 'overwrite' || c.action === 'replace_greeting') return { original: orig, next: String(c.value ?? '') };
+          if (c.action === 'prepend') return { original: orig, next: String(c.value ?? '') + (orig ? '\n\n' + orig : '') };
+          if (c.action === 'append_text') return { original: orig, next: (orig ? orig + '\n\n' : '') + String(c.value ?? '') };
+          let cur = orig;
+          for (const p of (c.patches || [])) cur = applySearchReplaceToField(cur, p.search || p.anchor || '', p.replace ?? '').result;
+          return { original: orig, next: cur };
+      }
+      const orig = String(getCharFieldValue(char, c.field) || '');
+      if (c.action === 'overwrite' || c.action === 'rename_character') return { original: orig, next: String(c.value ?? '') };
+      if (c.action === 'prepend') return { original: orig, next: String(c.value ?? '') + (orig ? '\n\n' + orig : '') };
+      if (c.action === 'append_text') return { original: orig, next: (orig ? orig + '\n\n' : '') + String(c.value ?? '') };
+      if (c.action === 'set_tags') return { original: orig, next: (c.tags || []).join(', ') };
+      if (c.action === 'add_tags') return { original: orig, next: [...new Set([...orig.split(',').map(s => s.trim()).filter(Boolean), ...(c.tags || [])])].join(', ') };
+      if (c.action === 'remove_tags') {
+          const rm = new Set((c.tags || []).map(t => t.toLowerCase()));
+          return { original: orig, next: orig.split(',').map(s => s.trim()).filter(s => s && !rm.has(s.toLowerCase())).join(', ') };
+      }
+      let cur = orig;
+      for (const p of (c.patches || [])) cur = applySearchReplaceToField(cur, p.search || p.anchor || '', p.replace ?? '').result;
+      return { original: orig, next: cur };
+  }
+
+  function _lbPreview(c) {
+      if (c.action === 'create_book') return `Create new standalone lorebook "${c.worldName}"`;
+      if (c.action === 'bind_character') return `Bind "${c.worldName}" to ${c.character} (${c.slot || 'primary'} slot)`;
+      if (c.action === 'unbind_character') return `Unbind "${c.worldName}" from ${c.character} (${c.slot || 'primary'} slot)`;
+      if (c.action === 'bulk_update') return `Apply to ${(c.uids || []).length} entries`;
+      if (c.action === 'patch' && Array.isArray(c.patches) && c.patches.length) {
+          const first = c.patches[0];
+          return `${c.patches.length} patch(es): "${(first.search || first.anchor || '').slice(0, 60)}" → "${(first.replace || '').slice(0, 60)}"`;
+      }
+      if (c.content) {
+          const s = String(c.content);
+          return s.length > 160 ? s.slice(0, 160) + '…' : s;
+      }
       return '';
   }
 
-  function _attachmentId() { 
-      return `att_${Date.now()}_${Math.random().toString(36).slice(2,6)}`; 
+  /**
+   * Determine whether a message's proposals should be merged into a single Unified Multi-Entity Changeset Card.
+   * True when proposals span >= 2 domains (character + lorebook/persona) OR edit >= 2 distinct characters.
+   */
+  function shouldUseUnifiedChangesetCard({ charChanges, lbChanges, personaChanges } = {}) {
+      const domains = [
+          charChanges?.length ? 'char' : null,
+          lbChanges?.length ? 'lb' : null,
+          personaChanges?.length ? 'persona' : null,
+      ].filter(Boolean);
+      if (domains.length >= 2) return true;
+      if (charChanges?.length) {
+          const groups = groupChangesByCharacter(charChanges);
+          if (groups.length >= 2) return true;
+      }
+      return false;
   }
 
-  async function _processAttachmentsBeforeSend(atts, isPreview = false) {
-      const s = getSettings();
-      const mode = s.imageAnalysisMode || 'direct';
-      const processed = [];
-      for (const a of atts) {
-          if (a.isImage && mode === 'caption') {
-              if (isPreview) {
-                  processed.push({ ...a, sendAsText: true, textContent: `[Image "${a.name}" (caption will be generated on send)]` });
+  function renderUnifiedChangesetCard({ charChanges = [], lbChanges = [], personaChanges = [] }, msgEl) {
+      const msgId = msgEl?.dataset?.id || '';
+      document.querySelectorAll(`.scp-changeset-proposal-card[data-for="${msgId}"]`).forEach(c => c.remove());
+
+      const items = [];
+      const createdBookNames = new Set(
+          (lbChanges || []).filter(c => c.action === 'create_book').map(c => c.worldName)
+      );
+
+      // 1. Lorebook creation, entries, and bindings
+      (lbChanges || []).forEach((raw, idx) => {
+          const copy = JSON.parse(JSON.stringify(raw));
+          let group = `📚 Lorebook: ${getDisplayName(copy.worldName || 'Unknown')}`;
+          let title = copy.name || copy.originalName || `Entry #${copy.uid ?? '?'}`;
+          let subtitle = copy.worldName ? `in ${getDisplayName(copy.worldName)}` : '';
+          if (copy.action === 'create_book') {
+              group = `📚 New Lorebook: ${copy.worldName}`;
+              title = `Create "${copy.worldName}"`;
+              subtitle = 'New World Info file';
+          } else if (copy.action === 'bind_character' || copy.action === 'unbind_character') {
+              group = '🔗 Lorebook Bindings';
+              title = `${copy.action === 'bind_character' ? 'Bind' : 'Unbind'} "${copy.worldName}" ↔ ${copy.character}`;
+              subtitle = `${copy.slot || 'primary'} slot`;
+          } else if (createdBookNames.has(copy.worldName)) {
+              group = `📚 New Lorebook: ${copy.worldName}`;
+          } else if (copy.action === 'bulk_update') {
+              title = `Bulk update (${(copy.uids || []).length} entries)`;
+          }
+          items.push({
+              id: `cs_lb_${idx}`,
+              group,
+              action: copy.action || 'edit',
+              actionLabel: LB_ACTION_LABELS[copy.action] || (copy.action || 'edit').toUpperCase(),
+              title,
+              subtitle,
+              preview: _lbPreview(copy),
+              selected: true,
+              hasDiff: ['edit', 'update', 'patch', 'prepend', 'append'].includes(copy.action),
+              data: { domain: 'lorebook', change: copy },
+          });
+      });
+
+      // 2. Character card edits (grouped per target character — active or non-active)
+      if (charChanges?.length) {
+          const charGroups = groupChangesByCharacter(charChanges);
+          charGroups.forEach(({ char, changes }) => {
+              changes.forEach((raw, idx) => {
+                  const copy = JSON.parse(JSON.stringify(raw));
+                  copy.char = char.name;
+                  items.push({
+                      id: `cs_char_${char.avatar}_${idx}`,
+                      group: `🎭 Character: ${char.name}`,
+                      action: copy.action || 'edit',
+                      actionLabel: CHAR_ACTION_LABELS[copy.action] || (copy.action || 'edit'),
+                      title: `${copy.field}${copy.index ? ` #${copy.index}` : ''}`,
+                      subtitle: copy.patches?.length ? `${copy.patches.length} patch(es)` : char.avatar,
+                      preview: _charPreview(copy),
+                      selected: true,
+                      hasDiff: copy.action !== 'reorder_greetings',
+                      data: { domain: 'character', char, change: copy },
+                  });
+              });
+          });
+      }
+
+      // 3. Persona creations & edits
+      (personaChanges || []).forEach((raw, idx) => {
+          const copy = JSON.parse(JSON.stringify(raw));
+          if (copy.action === 'create') {
+              items.push({
+                  id: `cs_persona_create_${idx}`,
+                  group: '👤 Personas',
+                  action: 'create',
+                  actionLabel: '+ Persona',
+                  title: `New Persona: ${copy.name}`,
+                  subtitle: `pos: ${copy.position ?? 'in_prompt'}`,
+                  preview: String(copy.description || '').slice(0, 150),
+                  selected: true,
+                  hasDiff: false,
+                  data: { domain: 'persona', kind: 'create', change: copy },
+              });
+          } else {
+              const info = getPersona(copy.persona);
+              const targetLabel = !info.error ? info.name : (copy.persona || 'Active Persona');
+              (copy.ops || []).forEach((op, oi) => {
+                  const kind = String(op.op || op.action || 'edit').toLowerCase();
+                  items.push({
+                      id: `cs_persona_edit_${idx}_${oi}`,
+                      group: `👤 Persona: ${targetLabel}`,
+                      action: 'edit',
+                      actionLabel: kind.replace(/_/g, ' '),
+                      title: kind.replace(/_/g, ' '),
+                      subtitle: resolvePersonaAvatarId(copy.persona) || 'active persona',
+                      preview: String(op.description ?? op.value ?? op.name ?? '').slice(0, 140),
+                      selected: true,
+                      hasDiff: ['set_description', 'overwrite', 'patch_description', 'replace', 'prepend_description', 'append_description'].includes(kind),
+                      data: { domain: 'persona', kind: 'edit', persona: copy.persona, op },
+                  });
+              });
+          }
+      });
+
+      if (!items.length) return null;
+
+      const pendingIds = new Set(items.map(it => it.id));
+
+      const syncPendingToMessage = () => {
+          const session = getCurrentSession();
+          const msg = session.messages.find(m => m.id === msgId);
+          if (!msg) return;
+
+          const remChar = [];
+          const remLb = [];
+          const remPersonaCreates = [];
+          const remPersonaEdits = new Map();
+
+          for (const it of items) {
+              if (!pendingIds.has(it.id)) continue;
+              if (it.data.domain === 'character') remChar.push(it.data.change);
+              else if (it.data.domain === 'lorebook') remLb.push(it.data.change);
+              else if (it.data.domain === 'persona') {
+                  if (it.data.kind === 'create') remPersonaCreates.push(it.data.change);
+                  else {
+                      const key = it.data.persona || '__active__';
+                      if (!remPersonaEdits.has(key)) remPersonaEdits.set(key, { action: 'edit', persona: it.data.persona, ops: [] });
+                      remPersonaEdits.get(key).ops.push(it.data.op);
+                  }
+              }
+          }
+          const remPersona = [...remPersonaCreates, ...remPersonaEdits.values()];
+
+          let stripped = stripCharChangesBlock(stripLBChangesBlock(stripPersonaChangesBlock(msg.content)));
+          const blocks = [];
+          if (remLb.length) blocks.push(reconstructLBChangesBlock(remLb));
+          if (remChar.length) blocks.push(reconstructCharChangesBlock(remChar));
+          if (remPersona.length) blocks.push(reconstructPersonaChangesBlock(remPersona));
+          msg.content = blocks.length ? `${stripped}\n\n${blocks.join('\n\n')}` : stripped;
+          if (msg.swipes) msg.swipes[msg.swipeIndex || 0].content = msg.content;
+          saveSessionsToMetadata();
+      };
+
+      const distinctGroups = new Set(items.map(i => i.group));
+
+      const card = createGroupedProposalCard({
+          cardClass: 'scp-changeset-proposal-card',
+          msgId,
+          iconHtml: I.layers,
+          title: `Canon Changeset (${distinctGroups.size} target${distinctGroups.size === 1 ? '' : 's'})`,
+          items,
+          undoLabel: 'Undo All',
+          onDiff: async (item) => {
+              if (item.data.domain === 'character') {
+                  const { original, next } = _charDiff(item.data.change, item.data.char);
+                  openTextDiffModal(`Diff: ${item.title} (${item.data.char.name})`, original, next);
+              } else if (item.data.domain === 'lorebook') {
+                  const { origEntry } = await resolveLBChangeTarget(item.data.change);
+                  if (!origEntry) {
+                      toastr.warning('Could not find original lorebook entry to compare.', EXT_DISPLAY);
+                      return;
+                  }
+                  openDiffModal(item.data.change, origEntry);
+              } else if (item.data.domain === 'persona' && item.data.kind === 'edit') {
+                  const info = getPersona(item.data.persona);
+                  const orig = info.error ? '' : (info.description || '');
+                  const op = item.data.op;
+                  let next = orig;
+                  const kind = String(op.op || op.action || '').toLowerCase();
+                  if (kind === 'set_description' || kind === 'overwrite') next = String(op.description ?? op.value ?? '');
+                  else if (kind === 'prepend_description') next = String(op.value ?? op.text ?? '') + (orig ? '\n\n' + orig : '');
+                  else if (kind === 'append_description') next = (orig ? orig + '\n\n' : '') + String(op.value ?? op.text ?? '');
+                  else if (kind === 'patch_description' || kind === 'replace') {
+                      const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
+                      for (const p of patches) next = applySearchReplaceToField(next, p.search || p.anchor || '', p.replace ?? '').result;
+                  }
+                  openTextDiffModal(`Diff: Persona "${info.name || 'Active'}"`, orig, next);
+              }
+          },
+          onApply: async (selectedItems) => {
+              const selLb = [];
+              const selChar = [];
+              const selPersona = [];
+              const selPersonaEditMap = new Map();
+
+              for (const it of selectedItems) {
+                  if (it.data.domain === 'lorebook') selLb.push(it.data.change);
+                  else if (it.data.domain === 'character') selChar.push(it.data.change);
+                  else if (it.data.domain === 'persona') {
+                      if (it.data.kind === 'create') selPersona.push(it.data.change);
+                      else {
+                          const key = it.data.persona || '__active__';
+                          if (!selPersonaEditMap.has(key)) selPersonaEditMap.set(key, { action: 'edit', persona: it.data.persona, ops: [] });
+                          selPersonaEditMap.get(key).ops.push(it.data.op);
+                      }
+                  }
+              }
+              selPersona.push(...selPersonaEditMap.values());
+
+              const res = await applyUnifiedChangeset({
+                  charChanges: selChar,
+                  lbChanges: selLb,
+                  personaChanges: selPersona,
+                  label: 'Canon changeset',
+              });
+
+              // Auto-attach newly created lorebooks & edited non-active characters to session workspace
+              for (const bn of (res.createdBooks || [])) {
+                  try { attachToWorkspace({ type: 'lorebook', id: bn, label: bn, mode: 'index' }); } catch (_) {}
+              }
+              for (const ch of (res.editedCharacters || [])) {
+                  try { attachToWorkspace({ type: 'character', id: ch.avatar, label: ch.name || ch.avatar, mode: 'index' }); } catch (_) {}
+              }
+
+              const appliedOut = [];
+              const failedOut = [];
+
+              const appliedCharOps = new Set(res.applied.character.map(x => x.op));
+              const appliedPersonaOps = new Set(res.applied.persona.map(x => x.op || x.change));
+              const appliedLbChanges = new Set(res.applied.lorebook.map(x => x.change));
+
+              for (const it of selectedItems) {
+                  if (it.data.domain === 'character') {
+                      if (appliedCharOps.has(it.data.change)) {
+                          appliedOut.push({ item: it, summary: it.title });
+                          pendingIds.delete(it.id);
+                      } else {
+                          const f = res.failed.character.find(x => x.op === it.data.change);
+                          failedOut.push({ item: it, error: f?.error || 'Failed to apply' });
+                      }
+                  } else if (it.data.domain === 'lorebook') {
+                      const ok = appliedLbChanges.has(it.data.change)
+                          || res.applied.lorebook.some(a => a.change.action === it.data.change.action && a.change.worldName === it.data.change.worldName && a.change.name === it.data.change.name);
+                      if (ok) {
+                          appliedOut.push({ item: it, summary: it.title });
+                          pendingIds.delete(it.id);
+                      } else {
+                          const f = res.failed.lorebook.find(x => x.change === it.data.change || x.bookName === it.data.change.worldName);
+                          failedOut.push({ item: it, error: f?.error || 'Failed to apply' });
+                      }
+                  } else if (it.data.domain === 'persona') {
+                      const keyObj = it.data.kind === 'create' ? it.data.change : it.data.op;
+                      if (appliedPersonaOps.has(keyObj)) {
+                          appliedOut.push({ item: it, summary: it.title });
+                          pendingIds.delete(it.id);
+                      } else {
+                          const f = res.failed.persona.find(x => x.op === keyObj || x.change === keyObj);
+                          failedOut.push({ item: it, error: f?.error || 'Failed to apply' });
+                      }
+                  }
+              }
+
+              if (res.applied.lorebook.length) {
+                  recordStat(SM.lb, res.applied.lorebook.length);
+                  logLBHistoryChanges(res.applied.lorebook.map(a => a.change), 'Accepted', msgId);
+              }
+              if (res.applied.character.length) {
+                  const byChar = new Map();
+                  for (const { char, op } of res.applied.character) {
+                      if (!byChar.has(char.avatar)) byChar.set(char.avatar, { char, ops: [] });
+                      byChar.get(char.avatar).ops.push(op);
+                  }
+                  for (const { char, ops } of byChar.values()) {
+                      logCharEditHistory(ops, 'Applied', msgId, char.name);
+                  }
+              }
+              if (res.applied.persona.length) {
+                  logPersonaEditHistory(res.applied.persona.map(p => p.change), 'Applied', msgId);
+              }
+
+              syncPendingToMessage();
+              if (appliedOut.length) {
+                  toastr.success(`Applied ${appliedOut.length} canon change${appliedOut.length === 1 ? '' : 's'} across ${distinctGroups.size} target(s).`, EXT_DISPLAY);
+              }
+
+              return {
+                  applied: appliedOut,
+                  failed: failedOut,
+                  backupId: res.changesetId,
+              };
+          },
+          onUndo: async (changesetId) => {
+              const res = await undoUnifiedChangeset(changesetId);
+              if (res.ok) {
+                  toastr.info('Reverted entire canon changeset atomically.', EXT_DISPLAY);
               } else {
-                  let cap = await _getCaptionViaExtension(a.file).catch((e)=>{
-                      console.warn("[ST-Copilot] Captioning error:", e);
-                      _dbgAdd('IMAGE_CAPTIONING_SERVICE_MISSING', { name: a.name });
-                      return '';
-                  });
-                  if (!cap) toastr.warning(`Captioning failed for ${a.name}`, EXT_DISPLAY);
-                  processed.push({
-                      ...a,
-                      sendAsText: true,
-                      textContent: cap ? `[Image "${a.name}" caption: ${cap}]` : `[Image "${a.name}" (captioning failed)]`
-                  });
+                  toastr.warning(`Partial undo: ${res.failedSteps.length} step(s) failed.`, EXT_DISPLAY);
               }
-          } else if (!a.isImage) {
-              let text = a.textContent;
-              if (!text && a.file) {
-                  try { text = await a.file.text(); } catch(e) { text = '(binary data or read error)'; }
-              }
-              const preset = /\.json$/i.test(a.name || '') || /json/i.test(a.type || '') ? detectChatCompletionPreset(text) : null;
-              if (preset) {
-                  // The raw file is never sent. The model gets an outline of the session's working
-                  // copy in the system prompt and edits it through preset-changes operations.
-                  processed.push({
-                      ...a, isPreset: true, sendAsText: true,
-                      textContent: `[Attached SillyTavern Chat Completion preset "${a.name}". It is loaded as this session's working copy and outlined in <attached_preset>; edit it with a preset-changes block.]`,
-                      presetPayload: { fileName: a.name, data: preset.data, format: preset.format },
-                  });
-                  continue;
-              }
-              processed.push({ ...a, isTextFile: true, sendAsText: true, textContent: text });
-          } else {
-              processed.push({ ...a });
-          }
-      }
-      return processed;
-  }
-
-  function _mergeContent(baseText, atts) {
-      if (!atts || !atts.length) return baseText;
-      // Attachment text is wrapped as verbatim so macro/outlet expansion never touches it.
-      const textParts = atts.filter(a => a.textContent).map(a => protectVerbatim(
-          a.isTextFile || !a.sendAsText ? `[Attached file "${a.name}"]\n${a.textContent}\n[End of attached file "${a.name}"]` : a.textContent
-      ));
-      const textPrefix = textParts.join('\n\n');
-      
-      let combinedText = '';
-      if (textPrefix && baseText) combinedText = `${textPrefix}\n\n${baseText}`;
-      else if (textPrefix) combinedText = textPrefix;
-      else combinedText = baseText;
-      
-      const imgBlocks = atts.filter(a => a.isImage && !a.sendAsText).map(a => ({ type: 'image_url', image_url: { url: a.dataUrl } }));
-      
-      if (imgBlocks.length > 0) {
-          return [...imgBlocks, { type: 'text', text: combinedText }];
-      }
-      return combinedText;
-  }
-
-  function _renderAttachmentPreviews() {
-      let previewBar = document.getElementById('scp-attachment-bar');
-      const inputRow = document.querySelector('.scp-input-row');
-      if (!inputRow) return;
-
-      if (!state.pendingAttachments.length) {
-          previewBar?.remove();
-          return;
-      }
-
-      if (!previewBar) {
-          previewBar = document.createElement('div');
-          previewBar.id = 'scp-attachment-bar';
-          previewBar.className = 'scp-attachment-bar';
-          inputRow.parentNode.insertBefore(previewBar, inputRow);
-      }
-      previewBar.innerHTML = '';
-
-      for (const att of state.pendingAttachments) {
-          const item = document.createElement('div');
-          item.className = 'scp-att-item';
-          item.dataset.id = att.id;
-
-          if (att.isImage) {
-              const img = document.createElement('img');
-              img.src = att.dataUrl;
-              img.className = 'scp-att-thumb';
-              img.title = att.name;
-              img.addEventListener('click', () => _openImageLightbox(att));
-              item.appendChild(img);
-          } else {
-              const icon = document.createElement('div');
-              icon.className = 'scp-att-icon';
-              icon.innerHTML = `<i class="fa-solid fa-file"></i>`;
-              icon.title = att.name;
-              item.appendChild(icon);
-              const lbl = document.createElement('div');
-              lbl.className = 'scp-att-label';
-              lbl.textContent = att.name.length > 14 ? att.name.slice(0, 12) + '…' : att.name;
-              item.appendChild(lbl);
-              item.addEventListener('click', () => _openTextLightbox(att));
-          }
-
-          const removeBtn = document.createElement('button');
-          removeBtn.className = 'scp-att-remove';
-          removeBtn.innerHTML = '×';
-          removeBtn.title = 'Remove';
-          removeBtn.addEventListener('click', e => {
-              e.stopPropagation();
-              _dbgAdd('ATTACHMENT_REMOVE', { id: att.id });
-              state.pendingAttachments = state.pendingAttachments.filter(a => a.id !== att.id);
-              _renderAttachmentPreviews();
-              updateMsgCount(getCurrentSession());
-          });
-          item.appendChild(removeBtn);
-          previewBar.appendChild(item);
-      }
-  }
-
-  let _lightboxEl = null;
-  let _lightboxScale = 1;
-  let _lightboxEscHandler = null;
-
-  function _closeLightbox() {
-      if (_lightboxEl) { _lightboxEl.remove(); _lightboxEl = null; }
-      if (_lightboxEscHandler) {
-          document.removeEventListener('keydown', _lightboxEscHandler);
-          _lightboxEscHandler = null;
-      }
-  }
-
-  function _openImageLightbox(att) {
-      _dbgAdd('ATTACHMENT_LIGHTBOX_OPEN', { isImage: true });
-
-      _closeLightbox();
-      _lightboxScale = 1;
-
-      const overlay = document.createElement('div');
-      overlay.className = 'scp-lightbox';
-      _lightboxEl = overlay;
-
-      const img = document.createElement('img');
-      img.src = att.dataUrl;
-      img.className = 'scp-lightbox-img';
-      img.style.transform = `scale(1)`;
-      img.style.transformOrigin = '50% 50%';
-
-      overlay.appendChild(img);
-      document.body.appendChild(overlay);
-
-      img.addEventListener('click', e => {
-          if (_lightboxScale >= 3) { _lightboxScale = 1; }
-          else { _lightboxScale = Math.min(3, _lightboxScale + 1); }
-          const rect = img.getBoundingClientRect();
-          const ox = ((e.clientX - rect.left) / rect.width * 100).toFixed(1);
-          const oy = ((e.clientY - rect.top) / rect.height * 100).toFixed(1);
-          img.style.transformOrigin = `${ox}% ${oy}%`;
-          img.style.transform = `scale(${_lightboxScale})`;
-          img.style.cursor = _lightboxScale > 1 ? 'zoom-out' : 'zoom-in';
+              return res.ok;
+          },
+          onDismiss: () => {
+              pendingIds.clear();
+              syncPendingToMessage();
+          },
       });
-      overlay.addEventListener('click', e => {
-          if (e.target === overlay) _closeLightbox();
-      });
-      _lightboxEscHandler = e => { if (e.key === 'Escape') _closeLightbox(); };
-      document.addEventListener('keydown', _lightboxEscHandler);
+
+      card.style.margin = '8px 0 0 0';
+      const body = msgEl.querySelector('.scp-msg-body');
+      if (body) body.insertBefore(card, body.querySelector('.scp-swipe-bar'));
+      else msgEl.after(card);
+      bringWindowToFront();
+      return card;
   }
-
-  async function _openTextLightbox(att) {
-      _dbgAdd('ATTACHMENT_LIGHTBOX_OPEN', { isImage: false });
-
-      _closeLightbox();
-      const overlay = document.createElement('div');
-      overlay.className = 'scp-lightbox';
-      _lightboxEl = overlay;
-      const pre = document.createElement('pre');
-      pre.className = 'scp-lightbox-text';
-      
-      let text = att.textContent;
-      if (!text && att.file) {
-          try { text = await att.file.text(); att.textContent = text; } 
-          catch(e) { text = 'Error reading file.'; }
-      }
-      pre.textContent = text || 'Loading...';
-      
-      overlay.appendChild(pre);
-      document.body.appendChild(overlay);
-      overlay.addEventListener('click', e => { if (e.target === overlay) _closeLightbox(); });
-      _lightboxEscHandler = e => { if (e.key === 'Escape') _closeLightbox(); };
-      document.addEventListener('keydown', _lightboxEscHandler);
-  }
-
-  async function _addAttachments(files) {
-      for (const file of files) {
-          const isImage = file.type.startsWith('image/');
-          let dataUrl = null;
-          if (isImage) {
-              dataUrl = await _fileToDataUrl(file).catch(() => null);
-              if (!dataUrl) continue;
-          }
-          
-          state.pendingAttachments.push({
-              id: _attachmentId(),
-              name: file.name, type: file.type, mimeType: file.type,
-              dataUrl, isImage, file, textContent: null,
-          });
-
-          _dbgAdd('ATTACHMENT_ADD', { name: file.name, type: file.type, size: file.size });
-      }
-      _renderAttachmentPreviews();
-      updateMsgCount(getCurrentSession());
-  }
-
-  function _setupAttachButton() {
-      const btn = document.getElementById('scp-attach-btn');
-      if (!btn) return;
-      btn.addEventListener('click', () => {
-          const inp = document.createElement('input');
-          inp.type = 'file';
-          inp.multiple = true;
-          inp.accept = 'image/*,text/*,.pdf,.json,.txt,.md,.csv,.log,.js,.py,.html,.css';
-          inp.onchange = () => { 
-              if (inp.files?.length) {
-                  const file = inp.files[0];
-                  if (file.size > 25 * 1024 * 1024) _dbgAdd('ATTACHMENT_SIZE_EXCEEDED', { name: file.name, size: file.size });
-                  _addAttachments(Array.from(inp.files)); 
-              }
-          };
-          inp.click();
-      });
-  }
-
-  var featureAttachments = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    _addAttachments: _addAttachments,
-    _attachmentId: _attachmentId,
-    _mergeContent: _mergeContent,
-    _openImageLightbox: _openImageLightbox,
-    _openTextLightbox: _openTextLightbox,
-    _processAttachmentsBeforeSend: _processAttachmentsBeforeSend,
-    _renderAttachmentPreviews: _renderAttachmentPreviews,
-    _setupAttachButton: _setupAttachButton
-  });
 
   // Pure reasoning / thinking text extraction & timing label formatting.
   // Kept DOM-free so both UI modules and LLM orchestration can share it cleanly.
@@ -15113,6 +19109,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       msgEl.querySelectorAll('.scp-char-creation-card').forEach(c => c.remove());
       msgEl.querySelectorAll('.scp-chat-proposal-card').forEach(c => c.remove());
       msgEl.querySelectorAll('.scp-persona-proposal-card').forEach(c => c.remove());
+      msgEl.querySelectorAll('.scp-changeset-proposal-card').forEach(c => c.remove());
       msgEl.querySelectorAll('.scp-cutoff-banner').forEach(c => c.remove());
       msgEl.querySelectorAll('.scp-msg-hist-wrap').forEach(c => c.remove());
 
@@ -15195,11 +19192,15 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               contentEl.innerHTML = renderMarkdown(getDisplayContent(stripped, settings).content);
               postProcessHTMLBlocks(contentEl);
               
-              if (lbChanges?.length) renderProposalCard(lbChanges, msgEl);
-              if (charChanges?.length) renderCharProposalCard(charChanges, msgEl);
+              if (shouldUseUnifiedChangesetCard({ charChanges, lbChanges, personaChanges })) {
+                  renderUnifiedChangesetCard({ charChanges, lbChanges, personaChanges }, msgEl);
+              } else {
+                  if (lbChanges?.length) renderProposalCard(lbChanges, msgEl);
+                  if (charChanges?.length) renderCharProposalCard(charChanges, msgEl);
+                  if (personaChanges?.length) renderPersonaProposalCard(personaChanges, msgEl);
+              }
               if (charCreation) renderCharCreationCard(charCreation, msgEl);
               if (chatChanges?.length) renderChatProposalCard(chatChanges, msgEl);
-              if (personaChanges?.length) renderPersonaProposalCard(personaChanges, msgEl);
               if (presetChanges?.length) renderPresetProposalCard(presetChanges, msgEl);
           } else {
               contentEl.innerHTML = renderMarkdown(getDisplayContent(displayText, settings).content);
@@ -16800,18 +20801,21 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
   async function onChatChanged() {
       // CHAT_CHANGED also fires for the same chat (e.g. after chat edits); only a real
-      // switch should cancel a Copilot generation or clear per-chat transient state.
+      // switch should cancel a Copilot generation or clear per-chat transient state—unless pinned.
       const switchedChat = !isBucketForCurrentChat();
-      if (state.generating && switchedChat) {
+      const pinned = isActiveSessionPinned();
+      if (state.generating && switchedChat && !pinned) {
           state.abortController?.abort();
           state.generating = false;
           setGeneratingState(false);
       }
-      if (switchedChat) {
+      if (switchedChat && !pinned) {
           if (state.pendingAttachments?.length) {
               state.pendingAttachments = [];
               _renderAttachmentPreviews();
           }
+      }
+      if (switchedChat) {
           clearLastActiveEntries();
           Promise.resolve().then(function () { return featureCharacterManagerUi; }).then(m => m.resetCharManagerOnChatChange?.()).catch(() => {});
       }
@@ -17112,6 +21116,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       };
 
       handle.addEventListener('pointerdown', e => {
+          if (target.classList.contains('scp-window--docked')) return;
           if (e.target.closest('.scp-hbtn,.scp-tbtn,select,input,button,.scp-opacity-wrap,.scp-rh,.scp-sess-dropdown,.scp-sess-wrap')) return;
           
           isWobbly = getSettings().wobbleWindow !== false && !getSettings().performanceMode;
@@ -17172,6 +21177,16 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           let active = false, sw, sh, sl, st, sx, sy, _rafId = null, _s = {};
 
           const flush = () => {
+              if (target.classList.contains('scp-window--docked')) {
+                  if (_s.w !== undefined) {
+                      const clamped = Math.max(340, Math.min(720, Math.round(_s.w)));
+                      target.style.width = `${clamped}px`;
+                      document.documentElement.style.setProperty('--scp-dock-w', `${clamped}px`);
+                      syncDockedLayout();
+                  }
+                  _rafId = null;
+                  return;
+              }
               if (_s.w !== undefined) target.style.width = `${_s.w}px`;
               if (_s.h !== undefined) target.style.height = `${_s.h}px`;
               if (_s.l !== undefined) { target.style.left = `${_s.l}px`; target.style.right = 'auto'; }
@@ -17180,6 +21195,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           };
 
           h.addEventListener('pointerdown', e => {
+              if (target.classList.contains('scp-window--docked') && dir !== 'w') return;
               e.preventDefault(); e.stopPropagation();
               active = true; _s = {};
               const r = target.getBoundingClientRect();
@@ -17192,10 +21208,14 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               if (!active) return;
               const dx = e.clientX - sx, dy = e.clientY - sy;
               _s = {};
-              if (dir.includes('e')) _s.w = Math.max(MIN_W, sw + dx);
-              if (dir.includes('s')) _s.h = Math.max(MIN_H, sh + dy);
-              if (dir.includes('w')) { const nw = Math.max(MIN_W, sw - dx); _s.w = nw; _s.l = sl + (sw - nw); }
-              if (dir.includes('n')) { const nh = Math.max(MIN_H, sh - dy); _s.h = nh; _s.t = st + (sh - nh); }
+              if (target.classList.contains('scp-window--docked')) {
+                  _s.w = Math.max(340, Math.min(720, sw - dx));
+              } else {
+                  if (dir.includes('e')) _s.w = Math.max(MIN_W, sw + dx);
+                  if (dir.includes('s')) _s.h = Math.max(MIN_H, sh + dy);
+                  if (dir.includes('w')) { const nw = Math.max(MIN_W, sw - dx); _s.w = nw; _s.l = sl + (sw - nw); }
+                  if (dir.includes('n')) { const nh = Math.max(MIN_H, sh - dy); _s.h = nh; _s.t = st + (sh - nh); }
+              }
               if (!_rafId) _rafId = requestAnimationFrame(flush);
           });
 
@@ -17204,7 +21224,14 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               active = false;
               if (_rafId) { cancelAnimationFrame(_rafId); _rafId = null; flush(); }
               target.classList.remove('scp-resizing');
-              saveWindowState(target);
+              if (target.classList.contains('scp-window--docked')) {
+                  const w = Math.max(340, Math.min(720, Math.round(target.getBoundingClientRect().width)));
+                  getSettings().dockedWidth = w;
+                  saveSettings();
+                  syncDockedLayout();
+              } else {
+                  saveWindowState(target);
+              }
           });
 
           h.addEventListener('pointercancel', () => {
@@ -17559,6 +21586,94 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       windowEl.style.opacity = ((s.opacity || 95) / 100).toString();
       applyCustomTheme(s.customTheme || THEME_PRESETS.default);
       applyWindowBackground();
+      applyWindowMode(s.windowMode || 'floating', { persist: false });
+  }
+
+  function syncDockedLayout() {
+      const windowEl = document.getElementById(WIN_ID);
+      const root = document.documentElement;
+      if (!windowEl || !root) return;
+      const isDocked = windowEl.classList.contains('scp-window--docked');
+      const isVisible = windowEl.style.display !== 'none';
+      const isMovingUI = document.body?.classList?.contains('movingUI');
+      const wideEnough = window.innerWidth >= 1200;
+
+      if (isDocked && isVisible) {
+          const w = Math.max(340, Math.min(720, parseInt(getSettings().dockedWidth || 420, 10) || 420));
+          root.style.setProperty('--scp-dock-w', `${w}px`);
+          if (wideEnough && !isMovingUI) {
+              root.style.setProperty('--scp-dock-offset', `${w}px`);
+              root.classList.add('scp-docked-push');
+          } else {
+              root.classList.remove('scp-docked-push');
+              root.style.removeProperty('--scp-dock-offset');
+          }
+      } else {
+          root.classList.remove('scp-docked-push');
+          root.style.removeProperty('--scp-dock-offset');
+      }
+  }
+
+  function applyWindowMode(mode = 'floating', { persist = true } = {}) {
+      const windowEl = document.getElementById(WIN_ID);
+      const s = getSettings();
+      const normMode = mode === 'docked' ? 'docked' : 'floating';
+      if (persist) {
+          s.windowMode = normMode;
+          saveSettings();
+      }
+
+      const dockBtn = document.getElementById('scp-dock-mode-btn');
+      if (dockBtn) {
+          dockBtn.innerHTML = normMode === 'docked' ? I.floatWin : I.dockRight;
+          dockBtn.title = normMode === 'docked' ? 'Switch to Floating Window mode' : 'Dock to Right Sidebar';
+          dockBtn.classList.toggle('active', normMode === 'docked');
+      }
+
+      if (!windowEl) return;
+
+      if (normMode === 'docked') {
+          const w = Math.max(340, Math.min(720, parseInt(s.dockedWidth || 420, 10) || 420));
+          windowEl.classList.add('scp-window--docked');
+          windowEl.style.left = 'auto';
+          windowEl.style.right = '0';
+          windowEl.style.top = 'var(--topBarBlockSize, 0px)';
+          windowEl.style.height = 'calc(100dvh - var(--topBarBlockSize, 0px))';
+          windowEl.style.width = `${Math.min(w, window.innerWidth)}px`;
+          windowEl.style.transform = '';
+      } else {
+          windowEl.classList.remove('scp-window--docked');
+          // Restore floating dimensions from localStorage or defaults
+          let w = s.windowW || 440, h = s.windowH || 600, x = null, y = null;
+          try {
+              const saved = localStorage.getItem(WIN_POS_STORAGE_KEY);
+              if (saved) {
+                  const p = JSON.parse(saved);
+                  if (p.w) w = p.w;
+                  if (p.h) h = p.h;
+                  if (p.x != null) x = p.x;
+                  if (p.y != null) y = p.y;
+              }
+          } catch (_) {}
+          windowEl.style.width = `${Math.min(w, Math.max(320, window.innerWidth - 20))}px`;
+          windowEl.style.height = `${Math.min(h, Math.max(300, window.innerHeight - 20))}px`;
+          if (x != null && y != null) {
+              windowEl.style.left = `${Math.max(0, Math.min(x, Math.max(0, window.innerWidth - w)))}px`;
+              windowEl.style.top = `${Math.max(0, Math.min(y, Math.max(0, window.innerHeight - 100)))}px`;
+              windowEl.style.right = 'auto';
+          } else {
+              windowEl.style.left = `${Math.max(12, window.innerWidth - w - 24)}px`;
+              windowEl.style.top = '64px';
+              windowEl.style.right = 'auto';
+          }
+      }
+      syncDockedLayout();
+  }
+
+  function toggleWindowMode() {
+      const next = (getSettings().windowMode || 'floating') === 'docked' ? 'floating' : 'docked';
+      applyWindowMode(next, { persist: true });
+      return next;
   }
 
   function updateIconVisibility(iconEl) {
@@ -17654,6 +21769,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       state.copilotActive = false;
       saveSettings(); 
       updateIconVisibility(iconEl);
+      syncDockedLayout();
   }
 
   function restoreFromMinimize() { 
@@ -17665,6 +21781,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       state.copilotActive = true;
       saveSettings(); 
       updateIconVisibility(iconEl);
+      syncDockedLayout();
       restoreScrollPosition(); 
       bringWindowToFront();
   }
@@ -17681,6 +21798,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       state.copilotActive = false;
       saveSettings(); 
       updateIconVisibility(iconEl);
+      syncDockedLayout();
   }
 
   function showWindow() {
@@ -17694,6 +21812,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       state.copilotActive = true;
       saveSettings(); 
       updateIconVisibility(iconEl);
+      syncDockedLayout();
       restoreScrollPosition();
       bringWindowToFront();
   }
@@ -17759,6 +21878,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
     _uploadBgToST: _uploadBgToST,
     applyCustomTheme: applyCustomTheme,
     applyWindowBackground: applyWindowBackground,
+    applyWindowMode: applyWindowMode,
     bringWindowToFront: bringWindowToFront,
     hideWindow: hideWindow,
     makeDraggable: makeDraggable,
@@ -17772,8 +21892,10 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
     setupGhostHotkey: setupGhostHotkey,
     setupHotkey: setupHotkey,
     showWindow: showWindow,
+    syncDockedLayout: syncDockedLayout,
     toggleGhostMode: toggleGhostMode,
     toggleVisibility: toggleVisibility,
+    toggleWindowMode: toggleWindowMode,
     updateIconVisibility: updateIconVisibility
   });
 
@@ -17813,6 +21935,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
   let _lastScrollTop = 0;
   let _currentIsDirty = false;
   let _currentSaveFn = null;
+  let _charScope = 'session'; // 'session' | 'all'
+  let _charSearchQuery = '';
 
   // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -17873,6 +21997,12 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
   // ─── List ─────────────────────────────────────────────────────────────────────
 
+  function _getCharWorkspaceMode(avatar) {
+      const ws = getEffectiveWorkspaceItems(getActiveSession(false));
+      const found = ws.find(it => it.type === 'character' && it.id === avatar);
+      return found ? found.mode : null;
+  }
+
   function _buildCharListRow(entity, s) {
       const row = document.createElement('div');
       row.className = 'scp-char-row';
@@ -17897,17 +22027,35 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           lock.title = 'Adding Persona to context is managed in global settings.';
           row.appendChild(lock);
       } else {
-          const cb = document.createElement('div');
-          cb.className = `scp-char-row-cb${isCharacterExcluded(s, entity.id) ? '' : ' checked'}`;
-          cb.title = 'Include this character in AI context';
-          cb.addEventListener('click', e => {
+          const wsMode = _getCharWorkspaceMode(entity.id);
+          const wsPill = document.createElement('button');
+          wsPill.type = 'button';
+          wsPill.className = `scp-mgr-ws-pill${wsMode ? ` scp-mgr-ws-pill--${wsMode}` : ''}`;
+          wsPill.textContent = wsMode === 'full' ? 'Full' : wsMode === 'index' ? 'Idx' : wsMode === 'muted' ? 'Mute' : '+ Sess';
+          wsPill.title = wsMode
+              ? `In session workspace (${wsMode}) — click to cycle Idx → Full → Remove`
+              : 'Add character to active session workspace (Index tier)';
+          wsPill.addEventListener('click', e => {
               e.stopPropagation();
-              const wasIncluded = cb.classList.contains('checked');
-              setCharacterExcluded(getSettings(), entity.id, wasIncluded);
-              saveSettings();
-              cb.classList.toggle('checked', !wasIncluded);
+              const sess = getCurrentSession();
+              const cur = _getCharWorkspaceMode(entity.id);
+              if (!cur) {
+                  attachWorkspaceItem(sess, { type: 'character', id: entity.id, label: entity.name, mode: 'index' });
+              } else if (cur === 'index') {
+                  setWorkspaceItemMode(sess, 'character', entity.id, 'full');
+              } else if (cur === 'full') {
+                  if (entity.isActiveChatChar) {
+                      setWorkspaceItemMode(sess, 'character', entity.id, 'index');
+                  } else {
+                      detachWorkspaceItem(sess, 'character', entity.id);
+                  }
+              } else {
+                  setWorkspaceItemMode(sess, 'character', entity.id, 'index');
+              }
+              renderContextPills();
+              _renderCharList();
           });
-          row.appendChild(cb);
+          row.appendChild(wsPill);
       }
 
       row.addEventListener('click', () => _selectEntity(entity));
@@ -17941,26 +22089,82 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       const listEl = document.getElementById('scp-char-list');
       if (!listEl) return;
       listEl.innerHTML = '';
-      const s = getSettings();
+      getSettings();
       const personaEntity = _getPersonaEntity();
-      const charEntities = getActiveCharacterEntities();
+
+      document.querySelectorAll('#scp-char-scope-tabs .scp-mgr-scope-btn').forEach(btn => {
+          btn.classList.toggle('active', btn.dataset.scope === _charScope);
+      });
+
+      const activeChatEnts = getActiveCharacterEntities();
+      const activeIds = new Set(activeChatEnts.map(e => e.id));
+      const allInstalled = getAllCharacters();
+      let charEntities = [];
+
+      if (_charScope === 'all') {
+          charEntities = allInstalled
+              .filter(c => c && c.avatar)
+              .map(c => ({
+                  id: c.avatar,
+                  name: c.name || c.avatar,
+                  avatar: c.avatar,
+                  char: c,
+                  isActiveChatChar: activeIds.has(c.avatar),
+              }));
+      } else {
+          const wsItems = getEffectiveWorkspaceItems(getActiveSession(false));
+          const seen = new Set();
+          for (const e of activeChatEnts) {
+              seen.add(e.id);
+              charEntities.push({ ...e, isActiveChatChar: true });
+          }
+          for (const it of wsItems) {
+              if (it.type !== 'character' || seen.has(it.id)) continue;
+              const ch = allInstalled.find(c => c?.avatar === it.id);
+              if (ch) {
+                  seen.add(it.id);
+                  charEntities.push({
+                      id: ch.avatar,
+                      name: ch.name || ch.avatar,
+                      avatar: ch.avatar,
+                      char: ch,
+                      isActiveChatChar: false,
+                  });
+              }
+          }
+      }
+
+      const q = _charSearchQuery.trim().toLowerCase();
+      const filteredChars = q
+          ? charEntities.filter(e => String(e.name || '').toLowerCase().includes(q) || String(e.id || '').toLowerCase().includes(q))
+          : charEntities;
 
       const frag = document.createDocumentFragment();
-      frag.appendChild(_buildCharListRow(personaEntity, s));
-      charEntities.forEach(ent => frag.appendChild(_buildCharListRow(ent, s)));
+      if (!q || personaEntity.name.toLowerCase().includes(q)) {
+          frag.appendChild(_buildCharListRow(personaEntity));
+      }
+      filteredChars.forEach(ent => frag.appendChild(_buildCharListRow(ent)));
       listEl.appendChild(frag);
 
-      if (!charEntities.length) {
+      if (!filteredChars.length) {
           const empty = document.createElement('div');
           empty.className = 'scp-char-list-empty';
-          empty.textContent = 'No characters found in this chat.';
+          empty.textContent = q
+              ? 'No characters match your filter.'
+              : (_charScope === 'session' ? 'No characters in session. Switch to "All Cards" to browse all installed cards.' : 'No installed characters found.');
           listEl.appendChild(empty);
       }
 
-      // Restore last selected entity or default to persona
-      const allEntities = [personaEntity, ...charEntities];
+      const allEntities = [personaEntity, ...filteredChars];
       const lastEntity = _selectedEntityId ? allEntities.find(e => e.id === _selectedEntityId) : null;
-      _selectEntity(lastEntity || personaEntity);
+      if (lastEntity || allEntities[0]) {
+          const target = lastEntity || allEntities[0];
+          if (_selectedEntityId === target.id) {
+              document.querySelectorAll('#scp-char-list .scp-char-row').forEach(r => r.classList.toggle('selected', r.dataset.id === target.id));
+          } else {
+              _selectEntity(target);
+          }
+      }
   }
 
   // ─── Banner ───────────────────────────────────────────────────────────────────
@@ -18500,6 +22704,18 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       overlay.addEventListener('mousedown', e => { _mouseDownTarget = e.target; });
       overlay.addEventListener('click', e => { if (e.target === overlay && _mouseDownTarget === overlay) closeCharacterManager(); });
       document.getElementById('scp-char-close')?.addEventListener('click', () => closeCharacterManager());
+
+      document.querySelectorAll('#scp-char-scope-tabs .scp-mgr-scope-btn').forEach(btn => {
+          btn.addEventListener('click', () => {
+              _charScope = btn.dataset.scope || 'session';
+              _renderCharList();
+          });
+      });
+
+      document.getElementById('scp-char-search')?.addEventListener('input', (e) => {
+          _charSearchQuery = e.target.value || '';
+          _renderCharList();
+      });
   }
 
   var featureCharacterManagerUi = /*#__PURE__*/Object.freeze({
@@ -18509,380 +22725,6 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
     resetCharManagerOnChatChange: resetCharManagerOnChatChange,
     setupCharacterManagerListeners: setupCharacterManagerListeners
   });
-
-  function _getSummaryceptionSummary() {
-      try {
-          const ctx = SillyTavern.getContext();
-          if (ctx.extensionSettings?.summaryception?.enabled === false) return null;
-          const store = ctx.chatMetadata?.summaryception;
-          if (!store || !Array.isArray(store.layers)) return null;
-          const snippets = [];
-          for (let i = store.layers.length - 1; i >= 1; i--) {
-              const layer = store.layers[i];
-              if (layer && layer.length) snippets.push(...layer.map(sn => sn.text).filter(Boolean));
-          }
-          if (store.layers[0] && store.layers[0].length) {
-              snippets.push(...store.layers[0].map(sn => sn.text).filter(Boolean));
-          }
-          if (!snippets.length) return null;
-          const summaryText = snippets.join(' ');
-          const template = ctx.extensionSettings?.summaryception?.injectionTemplate || '<summary>\n{{summary}}\n</summary>';
-          return template.replace('{{summary}}', summaryText).trim();
-      } catch(_) {}
-      return null;
-  }
-
-  // System prompt assembly, main-chat context slicing, message history assembly, and token estimation.
-
-
-  let _personaInstrHook = null;
-  function registerPersonaPromptBuilder(fn) {
-      _personaInstrHook = fn;
-  }
-
-  async function buildSystemContent(settings, preset = null) {
-      let sysPromptRaw = (typeof settings.systemPrompt === 'string' && settings.systemPrompt.trim()) ? settings.systemPrompt : DEFAULT_SYSTEM_PROMPT;
-      const parts = [_ensureWrapped(sysPromptRaw, 'system_prompt')];
-      const charInfo = getCharInfo();
-      const ctx = SillyTavern.getContext();
-
-      if (settings.includeSystemPrompt) {
-          const sp = ctx.systemPrompt || ctx.system_prompt || '';
-          if (sp) parts.push(`\n\n<st_system_prompt>\n${sp}\n</st_system_prompt>`);
-      }
-
-      if (settings.includeActivePreset) {
-          const presetBlock = buildActivePresetBlock();
-          if (presetBlock) parts.push(presetBlock);
-      }
-
-      if (preset) parts.push(buildPresetContextBlock(preset));
-
-      if (ctx.groupId && ctx.groups) {
-          const group = ctx.groups.find(g => g.id === ctx.groupId);
-          if (group && Array.isArray(group.members)) {
-              const memberNames = group.members.map(m => {
-                  const c = ctx.characters.find(char => char.avatar === m);
-                  return c ? c.name : m;
-              }).filter(Boolean);
-              if (memberNames.length > 0) {
-                  parts.push(`\n<chat_group_members>\nThis is a group chat. Members: ${memberNames.join(', ')}\n</chat_group_members>`);
-              }
-          }
-      }
-
-      const memoryBlock = buildMemoryContextBlock(settings);
-      if (memoryBlock) parts.push(memoryBlock);
-
-      const lbBlock = await buildLorebookContextBlock(settings);
-      if (lbBlock) parts.push(lbBlock);
-
-      {
-          const editXml = buildCharacterContextBlock(settings);
-          if (ctx.groupId) {
-              if (editXml) parts.push(`\n\n<character_information>\n${editXml}\n</character_information>`);
-          } else {
-              let inner = `Name: ${charInfo ? charInfo.name : (ctx.name2 || 'Character')}\n`;
-              if (editXml) inner += '\n' + editXml;
-              parts.push(`\n\n<character_information>\n${inner}\n</character_information>`);
-          }
-      }
-
-      {
-          const userName = ctx.name1 || 'User';
-          let inner = `Name: ${userName}`;
-
-          if (settings.includeUserPersonality) {
-              let hasEvolutia = false;
-              if (settings.useAspectEvolutia) {
-                  const aeUserFields = _getAspectEvolutiaPersonaFields();
-                  if (aeUserFields && aeUserFields.length) {
-                      const aeContent = aeUserFields.map(f => `<evolutia_user_field name="${escHtml(f.name)}">\n${f.content}\n</evolutia_user_field>`).join('\n\n');
-                      inner += `\n${aeContent}`;
-                      hasEvolutia = true;
-                  }
-              }
-              if (!hasEvolutia) {
-                  const personaContent = getUserPersona();
-                  if (personaContent) inner += `\n${personaContent}`;
-              }
-          }
-          parts.push(`\n\n<user_persona>\n${inner}\n</user_persona>`);
-      }
-
-      const aiInstructions = buildLBAIInstructions(settings).trim();
-      const charEditDirective = buildCharEditAIInstructions(settings).trim();
-      const cardGuide = buildCardGuideInstructions(settings).trim();
-      const chatEditDirective = buildChatEditAIInstructions(settings).trim();
-      const personaDirective = typeof _personaInstrHook === 'function' ? (_personaInstrHook(settings) || '').trim() : '';
-      const memoryAIInstr = buildMemoryAIInstructions(settings).trim();
-      const toolsBlock = buildToolCallsSystemBlock().trim();
-      const presetDirective = preset ? buildPresetEditAIInstructions(preset) : '';
-
-      const modules = [memoryAIInstr, aiInstructions, charEditDirective, cardGuide, personaDirective, chatEditDirective, presetDirective, toolsBlock].filter(Boolean);
-      if (modules.length > 0) {
-          const reminder = `\n\n[Reminder: changes are only applied through the structured blocks described above. Describing a change in plain text does not apply it.]`;
-          parts.push(`\n\n<modules>\n${modules.join('\n\n')}${reminder}\n</modules>`);
-      }
-
-      return parts.join('\n');
-  }
-
-  function _buildAiContextForHistoryMsg(msg) {
-      try {
-          const swipe = msg.swipes?.[msg.swipeIndex || 0];
-          const lines = swipe?.historyLines || msg.appliedLines || [];
-          const charName = swipe?._charName || msg._charName || null;
-
-          const entries = lines.map(line => {
-              const plain = line.replace(/\*\*/g, '').replace(/`/g, '');
-              const statusMatch = plain.match(/^[✓✕·]\s+(ACCEPTED|REJECTED|DISMISSED[^:]*)/);
-              const status = statusMatch ? statusMatch[1] : 'UNKNOWN';
-              const restMatch = plain.match(/(?:ACCEPTED|REJECTED|DISMISSED[^:]*): (.+)/);
-              const detail = restMatch ? restMatch[1].trim() : plain;
-              return { status, detail };
-          });
-
-          const ctg = msg.isPresetEditHistory
-              ? 'preset_changes'
-              : msg.isPersonaEditHistory
-                  ? 'persona_changes'
-                  : msg.isCharEditHistory
-                      ? 'character_card_changes'
-                      : (msg.isChatEditHistory ? 'chat_messages_edits' : 'lorebook_changes');
-          const obj = { type: 'system_notification', category: ctg, entries };
-          if (charName) obj.character = charName;
-
-          return `${JSON.stringify(obj)}\n\n[System Note: \`${ctg}\` block deleted to save tokens. DO NOT regenerate it. Proceed with user's next request.]`;
-      } catch (_) {
-          return msg.content || '';
-      }
-  }
-
-  function getMainChatSlice(depth, session = null) {
-      const ctx = SillyTavern.getContext();
-      if (!ctx.chat) return [];
-
-      const _incHidden = getEffectiveSettings().includeHiddenMessages;
-      const extractData = (m, i) => ({
-          role: m.is_user ? 'user' : 'assistant',
-          name: m.is_user ? (ctx.name1 || 'User') : (m.name || getCharInfo()?.name || 'Character'),
-          content: typeof m.mes === 'string' ? m.mes : '',
-          chatIndex: i,
-          is_hidden: (!_incHidden && (!!m.is_system || !!m.is_hidden || !!(m.extra && m.extra.is_hidden))) || !!(m.extra?.sc_ghosted)
-      });
-
-      try {
-          const sess = session || getActiveSession(false);
-          const picked = sess?.pickedChatIndices;
-          if (picked && picked.length > 0) {
-              return picked
-                  .filter(i => i >= 0 && i < ctx.chat.length)
-                  .map(i => extractData(ctx.chat[i], i));
-          }
-      } catch (_) {}
-
-      if (depth === 0) return [];
-      const start = Math.max(0, ctx.chat.length - depth);
-      return ctx.chat.slice(start).map((m, i) => extractData(m, start + i));
-  }
-
-  async function assembleMessages(session, settings, pendingUserText, pendingAtts = null) {
-      // A preset in the pending attachments (Raw Context preview) is shown as if already attached.
-      const pendingPreset = pendingAtts?.find(a => a.presetPayload)?.presetPayload;
-      const preset = pendingPreset ? { ...pendingPreset, version: 1 } : getSessionPreset(session);
-      const messages = [{ role: 'system', content: await buildSystemContent(settings, preset) }];
-      const depth = Math.max(0, parseInt(settings.contextDepth) || 0);
-      const hasPicked = !!(session?.pickedChatIndices && session.pickedChatIndices.length > 0);
-
-      if (depth > 0 || hasPicked) {
-          const slice = getMainChatSlice(depth, session);
-          if (slice.length) {
-              const chatTotal = SillyTavern.getContext().chat?.length ?? 0;
-              const processedSlice = await Promise.all(slice.map(async m => ({
-                  ...m, content: await applyRegexIfEnabled(m.content, m.role === 'user', chatTotal - m.chatIndex - 1),
-              })));
-              const ctx = SillyTavern.getContext();
-              const visibleSlice = processedSlice.filter(m => !m.is_hidden);
-
-              if (settings.includeAlternateSwipes && visibleSlice.length > 0) {
-                  let lastAstMsg = null;
-                  for (let i = visibleSlice.length - 1; i >= 0; i--) {
-                      if (visibleSlice[i].role === 'assistant') {
-                          lastAstMsg = visibleSlice[i];
-                          break;
-                      }
-                  }
-                  if (lastAstMsg) {
-                      const stChatMsg = ctx.chat[lastAstMsg.chatIndex];
-                      if (stChatMsg && Array.isArray(stChatMsg.swipes) && stChatMsg.swipes.length > 1) {
-                          let swipesXml = '<alternate_swipes>\n';
-                          const activeSwipeId = stChatMsg.swipe_id ?? 0;
-                          stChatMsg.swipes.forEach((sw, idx) => {
-                              if (idx === activeSwipeId) return;
-                              const text = typeof sw === 'string' ? sw : (sw.mes || '');
-                              if (text) swipesXml += `<swipe index="${idx}">\n${text}\n</swipe>\n`;
-                          });
-                          swipesXml += '</alternate_swipes>\n';
-                          lastAstMsg.content = swipesXml + lastAstMsg.content;
-                      }
-                  }
-              }
-
-              const block = visibleSlice.map(m => {
-                  return `<msg index="${m.chatIndex}" role="${m.role === 'user' ? 'user' : 'assistant'}">\n${m.content}\n</msg>`;
-              }).join('\n\n');
-
-              let summaryText = '';
-              if (settings.includeSummaryception !== false) {
-                  const scSummary = _getSummaryceptionSummary();
-                  if (scSummary) summaryText = `\n<summary_context>\n${scSummary}\n</summary_context>\n\n`;
-              }
-
-              const ctxAttr = hasPicked ? `picked_messages="${visibleSlice.length}"` : `last_messages="${visibleSlice.length}"`;
-              messages.push({
-                  role: 'user',
-                  content: `<roleplay_context ${ctxAttr}>\n${summaryText}${block}\n\n</roleplay_context>`,
-              });
-              messages.push({ role: 'assistant', content: 'Understood. I have reviewed the current roleplay context. How can I help?' });
-          }
-      }
-      const limit = Math.max(1, parseInt(settings.localHistoryLimit) || 50);
-      for (const m of (session?.messages || []).slice(-limit)) {
-          let content = m.content;
-
-          const currentSwipe = m.swipes?.[m.swipeIndex || 0];
-          const hasAttachedHistory = currentSwipe?.historyLines?.length > 0;
-
-          if (m.isLBHistory || m.isCharEditHistory || m.isChatEditHistory || m.isPersonaEditHistory) {
-              content = _buildAiContextForHistoryMsg(m);
-              messages.push({ role: 'user', content: _mergeContent(content, m.attachments) });
-          } else {
-              const finalContent = _mergeContent(content, m.attachments);
-              let apiRole = m.role;
-              if (apiRole === 'system') apiRole = 'user';
-
-              const outMsg = { role: apiRole, content: finalContent };
-              if (apiRole === 'assistant' && m.signature) outMsg.signature = m.signature;
-              messages.push(outMsg);
-
-              if (hasAttachedHistory) {
-                  let cat = 'system_action_results';
-                  const firstLine = currentSwipe.historyLines[0] || '';
-                  if (firstLine.includes('preset')) cat = 'preset_changes';
-                  else if (firstLine.includes('Persona')) cat = 'persona_changes';
-                  else if (firstLine.includes('Character') || firstLine.includes('Tags') || firstLine.includes('Description') || firstLine.includes('Personality')) cat = 'character_card_changes';
-                  else if (firstLine.includes('message')) cat = 'chat_messages_edits';
-                  else cat = 'lorebook_changes';
-
-                  const dummy = {
-                      appliedLines: currentSwipe.historyLines,
-                      isCharEditHistory: cat === 'character_card_changes',
-                      isChatEditHistory: cat === 'chat_messages_edits',
-                      isPresetEditHistory: cat === 'preset_changes',
-                      isPersonaEditHistory: cat === 'persona_changes',
-                  };
-                  const historyContext = _buildAiContextForHistoryMsg(dummy);
-
-                  messages.push({ role: 'user', content: historyContext });
-              }
-          }
-      }
-      if (pendingUserText !== null && pendingUserText !== undefined) {
-          const finalContent = _mergeContent(pendingUserText, pendingAtts);
-          if (finalContent || (Array.isArray(finalContent) && finalContent.length)) {
-              messages.push({ role: 'user', content: finalContent });
-          }
-      }
-
-      // Expand {{outlet::...}} in Copilot's own text, but never inside attached files or preset
-      // text, which must reach the model exactly as written.
-      const expand = t => expandOutletsAsync(t);
-      for (let m of messages) {
-          if (typeof m.content === 'string') {
-              m.content = await transformOutsideVerbatim(m.content, expand);
-          } else if (Array.isArray(m.content)) {
-              for (let part of m.content) {
-                  if (part.type === 'text') {
-                      part.text = await transformOutsideVerbatim(part.text, expand);
-                  }
-              }
-          }
-      }
-
-      return messages;
-  }
-
-  function formatPayloadAsText(messages) {
-      return messages.map(m => {
-          const label = m.role === 'system' ? '■ SYSTEM' : m.role === 'user' ? '▶ USER' : '◀ ASSISTANT';
-          let c = m.content;
-          if (Array.isArray(c)) {
-              c = c.map(part => {
-                  if (part.type === 'text') return part.text;
-                  if (part.type === 'image_url') return `[Image Base64 Attached]`;
-                  return `[Unknown Block]`;
-              }).join('\n');
-          }
-          return `${label}\n${'─'.repeat(50)}\n${c}`;
-      }).join('\n\n');
-  }
-
-  async function estimateTokens(text) {
-      if (!text) return 0;
-      let str = text;
-      if (Array.isArray(text)) {
-          str = text.map(t => t.type === 'text' ? t.text : '').join('\n');
-      }
-
-      if (state.tokenCountCache.has(str)) return state.tokenCountCache.get(str);
-      if (state.tokenCountPromises.has(str)) return state.tokenCountPromises.get(str);
-
-      const promise = (async () => {
-          const ctx = SillyTavern.getContext();
-
-          try {
-              if (typeof ctx.getTokenCountAsync === 'function') return await ctx.getTokenCountAsync(str);
-              if (typeof window.getTokenCountAsync === 'function') return await window.getTokenCountAsync(str);
-          } catch (_) {}
-
-          await new Promise(resolve => setTimeout(resolve, 0));
-
-          try {
-              if (typeof ctx.getTokenCount === 'function') return ctx.getTokenCount(str);
-              if (typeof window.getTokenCount === 'function') return window.getTokenCount(str);
-          } catch (_) {}
-
-          try {
-              const res = await fetch('/api/tokencount', {
-                  method: 'POST',
-                  headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ text: str })
-              });
-              if (res.ok) {
-                  const data = await res.json();
-                  if (typeof data.length === 'number') return data.length;
-                  if (typeof data.count === 'number') return data.count;
-                  if (typeof data === 'number') return data;
-              }
-          } catch (_) {}
-
-          return Math.ceil(str.length / 3.5);
-      })();
-
-      state.tokenCountPromises.set(str, promise);
-      try {
-          const count = await promise;
-          if (state.tokenCountCache.size > 500) {
-              const keysToDel = Array.from(state.tokenCountCache.keys()).slice(0, 100);
-              keysToDel.forEach(k => state.tokenCountCache.delete(k));
-          }
-          state.tokenCountCache.set(str, count);
-          return count;
-      } finally {
-          state.tokenCountPromises.delete(str);
-      }
-  }
 
   // Reads why a provider stopped (finish reason, safety block, in-stream error) from the raw
   // response of a generation request.
@@ -20678,6 +24520,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
     formatPayloadAsText: formatPayloadAsText,
     getFullToolCalls: getFullToolCalls,
     getMainChatSlice: getMainChatSlice,
+    getPayloadTokenBreakdown: getPayloadTokenBreakdown,
     registerPersonaPromptBuilder: registerPersonaPromptBuilder,
     resolveReasoningParams: resolveReasoningParams,
     runContinue: runContinue,
@@ -21940,67 +25783,127 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       }
   }
 
+  let _sessFilter = 'current';
+  let _sessSearchQuery = '';
+
+  function updatePinButtonUI() {
+      const pinned = isActiveSessionPinned();
+      const pinBtn = document.getElementById('scp-pin-sess-btn');
+      const pinBadge = document.getElementById('scp-sess-trigger-pin');
+      if (pinBtn) {
+          pinBtn.classList.toggle('active', pinned);
+          pinBtn.title = pinned
+              ? 'Session is pinned across chats — click to unpin'
+              : 'Pin session across chats (keeps this canon session open when you switch characters)';
+      }
+      if (pinBadge) pinBadge.style.display = pinned ? '' : 'none';
+  }
+
   function refreshSessionDropdown() {
       const bucket = getChatBucket();
-      const nameEl = document.getElementById('scp-sess-name'); 
+      const activeSess = getActiveSession(false) || bucket.sessions.find(s => s.id === bucket.activeSessionId);
+      const nameEl = document.getElementById('scp-sess-name');
       const listEl = document.getElementById('scp-sess-list');
       if (!nameEl || !listEl) return;
-      const activeSess = bucket.sessions.find(s => s.id === bucket.activeSessionId);
+
       nameEl.textContent = activeSess?.name || 'No Sessions';
+      updatePinButtonUI();
+
+      document.querySelectorAll('#scp-sess-tabs .scp-sess-filter-btn').forEach(btn => {
+          btn.classList.toggle('active', btn.dataset.sessFilter === _sessFilter);
+      });
+
+      const entries = listCentralSessions({ filter: _sessFilter, query: _sessSearchQuery });
       listEl.innerHTML = '';
-      
-      if (!bucket.sessions.length) {
-          listEl.innerHTML = `<div class="scp-sess-empty-label">No sessions — create one below</div>`;
-      } else {
-          for (const sess of bucket.sessions) {
-              const item = document.createElement('div');
-              item.className = `scp-sess-item${sess.id === bucket.activeSessionId ? ' active' : ''}`;
-              item.dataset.id = sess.id;
 
-              const dot = document.createElement('span'); dot.className = 'scp-sess-item-dot';
-              const nameSpan = document.createElement('span'); nameSpan.className = 'scp-sess-item-name'; nameSpan.textContent = sess.name;
-              const count = document.createElement('span'); count.className = 'scp-sess-item-count'; count.textContent = sess.messages.length;
+      if (!entries.length) {
+          const msg = _sessSearchQuery
+              ? 'No sessions match that search.'
+              : (_sessFilter === 'pinned'
+                  ? 'No pinned sessions yet — click 📌 to pin a canon session.'
+                  : 'No sessions — create one below');
+          listEl.innerHTML = `<div class="scp-sess-empty-label">${escHtml(msg)}</div>`;
+          return;
+      }
 
-              item.appendChild(dot); item.appendChild(nameSpan); item.appendChild(count);
-              if (sess.isTemporary) {
-                  const badge = document.createElement('span'); badge.className = 'scp-sess-tmp-badge';
-                  badge.title = 'Temporary session — will be deleted on switch'; badge.textContent = 'tmp';
-                  item.appendChild(badge);
-              }
-              
-              if (sess.id === bucket.activeSessionId) {
-                  const tmpBtn = document.createElement('button');
-                  tmpBtn.className = `scp-sess-tmp-btn${sess.isTemporary ? ' active' : ''}`;
-                  tmpBtn.title = sess.isTemporary ? 'Make permanent' : 'Make temporary';
-                  tmpBtn.innerHTML = '⏱';
-                  tmpBtn.addEventListener('click', e => {
-                      e.stopPropagation();
-                      sess.isTemporary = !sess.isTemporary;
-                      Promise.resolve().then(function () { return session; }).then(m => m.saveSessionsToMetadata());
-                      refreshSessionDropdown();
-                  });
-                  item.appendChild(tmpBtn);
-              }
+      for (const meta of entries) {
+          const isCurrent = activeSess && meta.id === activeSess.id;
+          const item = document.createElement('div');
+          item.className = `scp-sess-item${isCurrent ? ' active' : ''}`;
+          item.dataset.id = meta.id;
 
-              item.addEventListener('click', async () => {
-                  const actSess = bucket.sessions.find(s => s.id === bucket.activeSessionId);
-                  if (actSess && actSess.isTemporary && actSess.id !== sess.id) {
-                      const ok = await showCustomDialog({
-                          type: 'confirm',
-                          title: 'Delete Temporary Session?',
-                          message: 'Your current session is temporary. Switching will permanently delete it. Continue?'
-                      });
-                      if (!ok) return;
-                  }
+          const mainCol = document.createElement('div');
+          mainCol.className = 'scp-sess-item-main';
 
-                  setActiveSession(sess.id);
-                  refreshSessionDropdown(); 
-                  renderSession(getCurrentSession()); 
-                  document.getElementById('scp-sess-panel')?.classList.remove('open');
-                  document.getElementById('scp-sess-trigger')?.classList.remove('open');
-              });
-              listEl.appendChild(item);
+          const topRow = document.createElement('div');
+          topRow.className = 'scp-sess-item-top';
+
+          const dot = document.createElement('span');
+          dot.className = 'scp-sess-item-dot';
+          const nameSpan = document.createElement('span');
+          nameSpan.className = 'scp-sess-item-name';
+          nameSpan.textContent = `${meta.isPinned ? '📌 ' : ''}${meta.name || 'Session'}`;
+          const count = document.createElement('span');
+          count.className = 'scp-sess-item-count';
+          count.textContent = meta.messageCount ?? 0;
+
+          topRow.append(dot, nameSpan, count);
+          if (meta.isTemporary) {
+              const badge = document.createElement('span');
+              badge.className = 'scp-sess-tmp-badge';
+              badge.title = 'Temporary session — will be deleted on switch';
+              badge.textContent = 'tmp';
+              topRow.appendChild(badge);
           }
+          mainCol.appendChild(topRow);
+
+          const charTags = (meta.links?.characters || []).slice(0, 3).map(c => `🎭 ${String(c).replace(/\.[^/.]+$/, '')}`);
+          const bookTags = (meta.links?.lorebooks || []).slice(0, 2).map(b => `📚 ${b}`);
+          const allTags = [...charTags, ...bookTags];
+          if (allTags.length) {
+              const tagsRow = document.createElement('div');
+              tagsRow.className = 'scp-sess-item-tags';
+              tagsRow.textContent = allTags.join(' · ');
+              mainCol.appendChild(tagsRow);
+          }
+
+          item.appendChild(mainCol);
+
+          if (isCurrent && activeSess) {
+              const tmpBtn = document.createElement('button');
+              tmpBtn.className = `scp-sess-tmp-btn${activeSess.isTemporary ? ' active' : ''}`;
+              tmpBtn.title = activeSess.isTemporary ? 'Make permanent' : 'Make temporary';
+              tmpBtn.innerHTML = '⏱';
+              tmpBtn.addEventListener('click', e => {
+                  e.stopPropagation();
+                  activeSess.isTemporary = !activeSess.isTemporary;
+                  saveSessionsToMetadata();
+                  refreshSessionDropdown();
+              });
+              item.appendChild(tmpBtn);
+          }
+
+          item.addEventListener('click', async () => {
+              if (activeSess && activeSess.isTemporary && activeSess.id !== meta.id) {
+                  const ok = await showCustomDialog({
+                      type: 'confirm',
+                      title: 'Delete Temporary Session?',
+                      message: 'Your current session is temporary. Switching will permanently delete it. Continue?',
+                  });
+                  if (!ok) return;
+              }
+
+              const loaded = await loadAndActivateSession(meta.id);
+              if (!loaded) {
+                  setActiveSession(meta.id);
+              }
+              refreshSessionDropdown();
+              renderSession(getCurrentSession());
+              renderContextPills();
+              document.getElementById('scp-sess-panel')?.classList.remove('open');
+              document.getElementById('scp-sess-trigger')?.classList.remove('open');
+          });
+          listEl.appendChild(item);
       }
   }
 
@@ -22044,19 +25947,25 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
       window.addEventListener('resize', () => {
           if (windowEl && windowEl.style.display !== 'none') {
-              try {
-                  const saved = localStorage.getItem('scp-win-pos');
-                  if (saved) {
-                      const { x, y } = JSON.parse(saved);
-                      if (x != null) {
-                          const r = windowEl.getBoundingClientRect();
-                          const maxLeft = Math.max(0, window.innerWidth - r.width);
-                          const maxTop = Math.max(0, window.innerHeight - r.height);
-                          windowEl.style.left = `${Math.max(0, Math.min(x, maxLeft))}px`;
-                          windowEl.style.top = `${Math.max(0, Math.min(y, maxTop))}px`;
+              if (windowEl.classList.contains('scp-window--docked')) {
+                  const w = Math.max(340, Math.min(720, parseInt(getSettings().dockedWidth || 420, 10) || 420));
+                  windowEl.style.width = `${Math.min(w, window.innerWidth)}px`;
+                  syncDockedLayout();
+              } else {
+                  try {
+                      const saved = localStorage.getItem('scp-win-pos');
+                      if (saved) {
+                          const { x, y } = JSON.parse(saved);
+                          if (x != null) {
+                              const r = windowEl.getBoundingClientRect();
+                              const maxLeft = Math.max(0, window.innerWidth - r.width);
+                              const maxTop = Math.max(0, window.innerHeight - r.height);
+                              windowEl.style.left = `${Math.max(0, Math.min(x, maxLeft))}px`;
+                              windowEl.style.top = `${Math.max(0, Math.min(y, maxTop))}px`;
+                          }
                       }
-                  }
-              } catch(e) {}
+                  } catch (e) {}
+              }
           }
           if (iconEl && iconEl.style.display !== 'none') {
               const vw = window.innerWidth;
@@ -22074,17 +25983,50 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                           iconEl.style.left = `${newLeft}px`;
                           iconEl.style.top = `${newTop}px`;
                       }
-                  } catch(e) {}
+                  } catch (e) {}
               }
           }
       });
 
+      document.getElementById('scp-dock-mode-btn')?.addEventListener('click', () => {
+          toggleWindowMode();
+      });
       document.getElementById('scp-min-btn')?.addEventListener('click', () => minimize());
       document.getElementById('scp-close-btn')?.addEventListener('click', () => hideWindow());
       document.getElementById('scp-ext-settings-btn')?.addEventListener('click', () => openSettingsPanel());
       if (iconEl) makeIconDraggable(iconEl);
 
       document.getElementById('scp-ghost-btn')?.addEventListener('click', () => toggleGhostMode());
+
+      document.getElementById('scp-pin-sess-btn')?.addEventListener('click', () => {
+          const pinned = togglePinActiveSession();
+          updatePinButtonUI();
+          refreshSessionDropdown();
+          toastr.info(
+              pinned
+                  ? 'Session pinned — stays open across character & chat switches.'
+                  : 'Session unpinned.',
+              EXT_DISPLAY,
+              { timeOut: 2500 }
+          );
+      });
+
+      document.querySelectorAll('#scp-sess-tabs .scp-sess-filter-btn').forEach(btn => {
+          btn.addEventListener('click', e => {
+              e.stopPropagation();
+              _sessFilter = btn.dataset.sessFilter || 'current';
+              refreshSessionDropdown();
+          });
+      });
+
+      const sessSearchInp = document.getElementById('scp-sess-search');
+      if (sessSearchInp) {
+          sessSearchInp.addEventListener('click', e => e.stopPropagation());
+          sessSearchInp.addEventListener('input', () => {
+              _sessSearchQuery = sessSearchInp.value;
+              refreshSessionDropdown();
+          });
+      }
 
       // Session dropdown
       document.getElementById('scp-sess-trigger')?.addEventListener('click', e => {
@@ -22093,7 +26035,10 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           const panel = document.getElementById('scp-sess-panel'); const trigger = document.getElementById('scp-sess-trigger');
           const isOpen = panel.classList.contains('open');
           panel.classList.toggle('open', !isOpen); trigger.classList.toggle('open', !isOpen);
-          if (!isOpen) refreshSessionDropdown();
+          if (!isOpen) {
+              refreshSessionDropdown();
+              setTimeout(() => document.getElementById('scp-sess-search')?.focus(), 40);
+          }
       });
       document.addEventListener('click', e => {
           const dd = document.getElementById('scp-sess-dropdown');
@@ -22265,6 +26210,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               updateMsgCount(getCurrentSession());
           });
           inputEl.addEventListener('keydown', e => { 
+              if (isAutocompleteOpen()) return;
               if (e.key === 'Enter' && !e.shiftKey) { 
                   const isMobile = window.innerWidth <= 900 || ('ontouchstart' in window);
                   if (!isMobile) {
@@ -22355,6 +26301,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               getSettings().contextDepth = val; 
               saveSettings();
               syncOverlayUI('contextDepth', val);
+              renderContextPills();
               updateMsgCount(getActiveSession(false));
           });
       }
@@ -22366,6 +26313,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               getSettings().reasoningEffort = val;
               saveSettings();
               syncOverlayUI('reasoningEffort', val);
+              renderContextPills();
               const stSel = document.getElementById('scp-reasoning-effort');
               if (stSel) stSel.value = val;
           });
@@ -22397,6 +26345,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       
       restoreWindowState(document.getElementById(WIN_ID), document.getElementById(ICON_ID)); 
       attachWindowListeners(); 
+      setupComposerListeners();
       setupSettingsHandlers(); 
       updateSettingsUI(); 
       setupSettingsPanelListeners(); 
@@ -22422,10 +26371,12 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       }
       
       updateIconVisibility(document.getElementById(ICON_ID));
+      syncDockedLayout();
       bringWindowToFront();
       
       await onChatChanged();
       refreshSessionDropdown();
+      renderContextPills();
       
       const es = ctx.eventSource || window.eventSource;
       const et = ctx.event_types || window.event_types || {};
@@ -22435,6 +26386,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               await onChatChanged();
               refreshSessionDropdown();
               renderSession(getActiveSession(false));
+              renderContextPills();
           });
           es.on(et.APP_READY || 'app_ready', () => {
               updateProfilesList();
@@ -22517,6 +26469,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
   }
 
   exports.refreshSessionDropdown = refreshSessionDropdown;
+  exports.updatePinButtonUI = updatePinButtonUI;
 
   return exports;
 

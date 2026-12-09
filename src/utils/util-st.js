@@ -4,17 +4,17 @@ export function getTagsForCharacter(char) {
     if (!char) return [];
     const ctx = SillyTavern.getContext();
     const avatar = char.avatar;
-    if (!avatar) return [];
-    
     const tagMap = ctx.tagMap || {};
-    const tagIds = tagMap[avatar];
-    if (!Array.isArray(tagIds)) return [];
-    
-    const allTags = ctx.tags || [];
-    return tagIds.map(id => {
-        const found = allTags.find(t => t.id === id);
-        return found ? found.name : null;
-    }).filter(Boolean);
+    const tagIds = avatar ? tagMap[avatar] : null;
+    if (Array.isArray(tagIds)) {
+        const allTags = ctx.tags || [];
+        return tagIds.map(id => {
+            const found = allTags.find(t => t.id === id);
+            return found ? found.name : null;
+        }).filter(Boolean);
+    }
+    const cardTags = Array.isArray(char.data?.tags) ? char.data.tags : (Array.isArray(char.tags) ? char.tags : []);
+    return cardTags.map(t => String(t || '').trim()).filter(Boolean);
 }
 
 export function getCharInfo() {

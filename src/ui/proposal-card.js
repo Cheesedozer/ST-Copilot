@@ -53,6 +53,7 @@ export function createGroupedProposalCard(opts) {
         renderEditPanel = null,
         onApply,
         onUndo = null,
+        undoLabel = 'Undo',
         onDismiss = null,
     } = opts;
 
@@ -211,7 +212,7 @@ export function createGroupedProposalCard(opts) {
         return activeItems.filter(it => {
             if (activeFilter !== 'all' && (it.action || 'edit').toLowerCase() !== activeFilter) return false;
             if (lq) {
-                const hay = `${it.title || ''} ${it.subtitle || ''} ${it.preview || ''}`.toLowerCase();
+                const hay = `${it.group || ''} ${it.title || ''} ${it.subtitle || ''} ${it.preview || ''}`.toLowerCase();
                 if (!hay.includes(lq)) return false;
             }
             return true;
@@ -231,7 +232,15 @@ export function createGroupedProposalCard(opts) {
         }
 
         const frag = document.createDocumentFragment();
+        let lastGroup = null;
         for (const it of visible) {
+            if (it.group && it.group !== lastGroup) {
+                lastGroup = it.group;
+                const grpEl = document.createElement('div');
+                grpEl.className = 'scp-prop-group-hdr';
+                grpEl.textContent = it.group;
+                frag.appendChild(grpEl);
+            }
             const row = document.createElement('div');
             const actCls = (it.action || 'edit').toLowerCase().replace(/[^a-z0-9_-]/g, '');
             row.className = `scp-prop-item${it._error ? ' scp-prop-item-error' : ''}`;
@@ -377,7 +386,7 @@ export function createGroupedProposalCard(opts) {
                 if (backupId && onUndo) {
                     const undoBtn = document.createElement('button');
                     undoBtn.className = 'scp-prop-btn scp-prop-btn-undo';
-                    undoBtn.textContent = 'Undo';
+                    undoBtn.textContent = undoLabel;
                     undoBtn.addEventListener('click', async () => {
                         undoBtn.disabled = true;
                         undoBtn.textContent = 'Undoing…';

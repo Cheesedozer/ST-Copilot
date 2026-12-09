@@ -11,7 +11,7 @@ import {
     getHostPersonasModule,
     getRequestHeaders,
 } from '../core/st-bridge.js';
-import { createBackup, getBackup } from '../core/backup.js';
+import { createBackup, getBackup, registerUndoStepHandler } from '../core/backup.js';
 import { applySearchReplaceToField, _repairJSON, _ensureWrapped } from '../utils/util-text.js';
 import { _dbgAdd } from '../utils/util-debug.js';
 
@@ -505,6 +505,11 @@ export async function undoPersonaEdit(avatarId, backupId) {
     try { getHostPersonasModule()?.initPersona?.(); } catch (_) {}
     return true;
 }
+
+registerUndoStepHandler('persona', async (step) => {
+    if (!step?.avatarId || !step?.backupId) return false;
+    return await undoPersonaEdit(step.avatarId, step.backupId);
+});
 
 // ─── Proposal Block Parsing & AI Instructions ────────────────────────────────
 

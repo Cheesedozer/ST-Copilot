@@ -50,6 +50,9 @@ const _SETTINGS_DEF = [
       onChange: () => import('./ui-window.js').then(m => m.setupGhostHotkey()) },
     { key: 'ghostModeHotkey', stId: 'scp-ghost-hotkey', spId: 'scp-sp-ghost-hotkey', type: 'input',
       onChange: () => import('./ui-window.js').then(m => m.setupGhostHotkey()) },
+    { key: 'windowMode', stId: null, spId: 'scp-sp-window-mode', type: 'select',
+      fromSetting: s => s.windowMode || 'floating',
+      onChange: val => import('./ui-window.js').then(m => m.applyWindowMode(val, { persist: false })) },
     { key: 'changelogAutoShow',    stId: null, spId: 'scp-sp-changelog-auto', type: 'checkbox' },
     { key: 'includeSummaryception', stId: 'scp-include-summaryception', spId: 'scp-sp-include-summaryception', type: 'checkbox', fromSetting: s => s.includeSummaryception !== false },
     { key: 'useAspectEvolutia',    stId: 'scp-use-aspect-evolutia',    spId: 'scp-sp-use-aspect-evolutia',    type: 'checkbox', fromSetting: s => s.useAspectEvolutia !== false },
@@ -826,12 +829,40 @@ export function syncSPFromSettings() {
     import('../features/feature-memory.js').then(m => m.updateMemoryDot());
 }
 
+const _revealedOverrideKeys = new Set();
+
+export function _refreshActiveOverrideRows() {
+    const ov = getSessionOverrides();
+    const activeKeys = new Set([...Object.keys(ov), ..._revealedOverrideKeys]);
+    if (activeKeys.has('connectionSource')) {
+        const eff = getEffectiveSettings();
+        if (eff.connectionSource === 'profile') activeKeys.add('connectionProfileId');
+        if (eff.connectionSource === 'custom') {
+            activeKeys.add('customUrl');
+            activeKeys.add('customKey');
+            activeKeys.add('customModel');
+        }
+    }
+
+    let visibleCount = 0;
+    document.querySelectorAll('#scp-sp-ov-active-container .scp-ov-item[data-ov-row]').forEach(row => {
+        const rowKeys = String(row.dataset.ovRow || '').split(',').map(s => s.trim()).filter(Boolean);
+        const show = rowKeys.some(k => activeKeys.has(k));
+        row.style.display = show ? '' : 'none';
+        if (show) visibleCount++;
+    });
+
+    const emptyEl = document.getElementById('scp-sp-ov-empty');
+    if (emptyEl) emptyEl.style.display = visibleCount === 0 ? '' : 'none';
+}
+
 export function updateSPOverrideIndicators() {
     const ov = getSessionOverrides();
     document.querySelectorAll('.scp-sp-ov-label[data-ovkey]').forEach(l => l.classList.toggle('has-override', l.dataset.ovkey in ov));
     document.querySelectorAll('.scp-sp-ov-clear[data-ovkey]').forEach(btn => {
         const active = btn.dataset.ovkey in ov; btn.classList.toggle('active', active); btn.disabled = !active;
     });
+    _refreshActiveOverrideRows();
 }
 
 export function updateSessionOverrideIndicator() {
@@ -850,8 +881,9 @@ export function updateSessionOverrideIndicator() {
 
 // ─── Panel Open/Close ─────────────────────────────────────────────────────────
 
-export function openSettingsPanel() {
+export function openSettingsPanel(initialTab = 'general') {
     const overlay = document.getElementById('scp-settings-overlay'); if (!overlay) return;
+    _revealedOverrideKeys.clear();
     import('./ui-window.js').then(m => m.applyCustomTheme(getSettings().customTheme || THEME_PRESETS.default));
     syncSPFromSettings(); buildThemeEditor(document.getElementById('scp-sp-theme-section')); _updateDirtyDots();
     import('./ui-widgets.js').then(mod => {
@@ -870,11 +902,68 @@ export function openSettingsPanel() {
         mkPresetMgr('scp-sp-ov-chat-preset-manager',     'scp-sp-ov-chat-edit-prompt', 'chatEditPromptPresets');
     }).catch(() => {});
     import('../features/feature-character-ui.js').then(m => m.refreshAltGreetingsPickers());
+
+    const searchInp = document.getElementById('scp-sp-search');
+    if (searchInp) { searchInp.value = ''; _applySettingsSearch(''); }
+
+    const targetTab = initialTab === 'global' ? 'general' : (initialTab || 'general');
     overlay.style.display = 'flex'; updateSessionOverrideIndicator();
     bringWindowToFront();
     import('../features/feature-memory.js').then(m => m.updateMemoryDot());
-    overlay.querySelectorAll('.scp-sp-tab').forEach(t => t.classList.toggle('active', t.dataset.sptab === 'global'));
-    overlay.querySelectorAll('.scp-sp-tab-pane').forEach(p => { p.style.display = p.id === 'scp-sp-pane-global' ? '' : 'none'; });
+    overlay.querySelectorAll('.scp-sp-tab').forEach(t => t.classList.toggle('active', t.dataset.sptab === targetTab));
+    overlay.querySelectorAll('.scp-sp-tab-pane').forEach(p => { p.style.display = p.id === `scp-sp-pane-${targetTab}` ? '' : 'none'; });
+    if (targetTab === 'memory') import('../features/feature-memory.js').then(m => m.setupMemorySettingsUI());
+    if (targetTab === 'tools') import('../features/feature-tools-ui.js').then(m => m.setupToolsSettingsUI());
+    if (targetTab === 'stats') import('../features/feature-stats.js').then(m => { const c = document.getElementById('scp-sp-stats-container'); if (c) m.renderStatsPane(c); });
+}
+
+function _applySettingsSearch(query) {
+    const overlay = document.getElementById('scp-settings-overlay');
+    const body = document.getElementById('scp-sp-body');
+    const emptyEl = document.getElementById('scp-sp-search-empty');
+    const clearBtn = document.getElementById('scp-sp-search-clear');
+    if (!overlay || !body) return;
+
+    const q = String(query || '').trim().toLowerCase();
+    if (clearBtn) clearBtn.style.display = q ? '' : 'none';
+
+    const panes = Array.from(overlay.querySelectorAll('.scp-sp-tab-pane'));
+    if (!q) {
+        body.classList.remove('scp-sp-searching');
+        if (emptyEl) emptyEl.style.display = 'none';
+        const activeTab = overlay.querySelector('.scp-sp-tab.active')?.dataset.sptab || 'general';
+        panes.forEach(p => {
+            p.style.display = p.id === `scp-sp-pane-${activeTab}` ? '' : 'none';
+            p.querySelectorAll('.scp-sp-group').forEach(g => { g.style.display = ''; });
+            p.querySelectorAll('.scp-prompt-drawer').forEach(d => { d.style.display = ''; });
+        });
+        _refreshActiveOverrideRows();
+        return;
+    }
+
+    body.classList.add('scp-sp-searching');
+    let matchedGroups = 0;
+
+    panes.forEach(p => {
+        if (p.id === 'scp-sp-pane-stats' || p.id === 'scp-sp-pane-session') {
+            p.style.display = 'none';
+            return;
+        }
+        const groups = Array.from(p.querySelectorAll('.scp-sp-group'));
+        let paneHits = 0;
+        groups.forEach(g => {
+            const hay = `${p.dataset.catLabel || ''} ${g.textContent || ''}`.toLowerCase();
+            const hit = hay.includes(q);
+            g.style.display = hit ? '' : 'none';
+            if (hit) {
+                paneHits++;
+                matchedGroups++;
+            }
+        });
+        p.style.display = paneHits > 0 ? '' : 'none';
+    });
+
+    if (emptyEl) emptyEl.style.display = matchedGroups === 0 ? '' : 'none';
 }
 
 export function closeSettingsPanel() {
@@ -1003,9 +1092,10 @@ export function setupSettingsHandlers() {
 
     // ── Misc buttons ──
     document.getElementById('scp-open-window')?.addEventListener('click', () => import('./ui-window.js').then(m => m.showWindow()));
+    document.getElementById('scp-open-full-settings')?.addEventListener('click', () => openSettingsPanel('general'));
     document.getElementById('scp-download-debug')?.addEventListener('click', () => import('../utils/util-debug.js').then(m => m.dbgDownload()));
-    document.getElementById('scp-open-memory-settings')?.addEventListener('click', () => { openSettingsPanel(); setTimeout(() => document.querySelector('[data-sptab="memory"]')?.click(), 80); });
-    document.getElementById('scp-open-tools-settings')?.addEventListener('click', () => { openSettingsPanel(); setTimeout(() => document.querySelector('[data-sptab="tools"]')?.click(), 80); });
+    document.getElementById('scp-open-memory-settings')?.addEventListener('click', () => openSettingsPanel('memory'));
+    document.getElementById('scp-open-tools-settings')?.addEventListener('click', () => openSettingsPanel('tools'));
     document.getElementById('scp-clear-sessions')?.addEventListener('click', async () => {
         const ok = await showCustomDialog({ type: 'confirm', title: 'Clear All Sessions', message: 'Delete ALL Copilot sessions? This cannot be undone.', delayConfirm: 3 }); if (!ok) return;
         const { charId, chatId } = getBindingKey();
@@ -1038,15 +1128,46 @@ export function setupSettingsPanelListeners() {
     overlay.addEventListener('mousedown', e => { _spMD = e.target; });
     overlay.addEventListener('click', e => { if (e.target === overlay && _spMD === overlay) closeSettingsPanel(); });
 
+    // ── Instant Search across all settings categories ──
+    const searchInp = document.getElementById('scp-sp-search');
+    const searchClear = document.getElementById('scp-sp-search-clear');
+    searchInp?.addEventListener('input', () => _applySettingsSearch(searchInp.value));
+    searchClear?.addEventListener('click', () => {
+        if (searchInp) searchInp.value = '';
+        _applySettingsSearch('');
+        searchInp?.focus();
+    });
+
+    // ── + Add Override picker in Session tab ──
+    document.getElementById('scp-sp-add-override-select')?.addEventListener('change', (e) => {
+        const key = e.target.value;
+        if (!key) return;
+        _revealedOverrideKeys.add(key);
+        if (key === 'customUrl') {
+            _revealedOverrideKeys.add('customKey');
+            _revealedOverrideKeys.add('customModel');
+        }
+        _refreshActiveOverrideRows();
+        e.target.value = '';
+        const targetRow = document.querySelector(`#scp-sp-ov-active-container .scp-ov-item[data-ov-row*="${key}"]`);
+        const focusable = targetRow?.querySelector('input, select, textarea, button');
+        if (focusable) focusable.focus();
+    });
+
     // ── Tab switching ──
     overlay.querySelectorAll('.scp-sp-tab').forEach(tab => {
         tab.addEventListener('click', () => {
+            if (searchInp && searchInp.value) {
+                searchInp.value = '';
+                _applySettingsSearch('');
+            }
             overlay.querySelectorAll('.scp-sp-tab').forEach(t => t.classList.remove('active')); tab.classList.add('active');
             const pane = tab.dataset.sptab;
             overlay.querySelectorAll('.scp-sp-tab-pane').forEach(p => { p.style.display = p.id === `scp-sp-pane-${pane}` ? '' : 'none'; });
             if (pane === 'stats') import('../features/feature-stats.js').then(m => { const c = document.getElementById('scp-sp-stats-container'); if (c) m.renderStatsPane(c); });
             if (pane === 'memory') import('../features/feature-memory.js').then(m => m.setupMemorySettingsUI());
             if (pane === 'tools') import('../features/feature-tools-ui.js').then(m => m.setupToolsSettingsUI());
+            if (pane === 'session') _refreshActiveOverrideRows();
         });
     });
 
@@ -1181,8 +1302,9 @@ export function setupSettingsPanelListeners() {
         }
     });
     document.getElementById('scp-sp-reset-all-overrides')?.addEventListener('click', async () => {
-        if (!hasSessionOverrides()) { toastr.info('No session overrides active.', EXT_DISPLAY); return; }
+        if (!hasSessionOverrides() && _revealedOverrideKeys.size === 0) { toastr.info('No session overrides active.', EXT_DISPLAY); return; }
         const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Session Overrides', message: 'Clear all session overrides for this session?' }); if (!ok) return;
+        _revealedOverrideKeys.clear();
         clearAllSessionOverrides(); syncSPFromSettings();
         import('./ui-chat.js').then(m => m.updateMsgCount(getCurrentSession())); toastr.success('Session overrides cleared.', EXT_DISPLAY);
     });
@@ -1250,8 +1372,10 @@ export function setupSettingsPanelListeners() {
     // Override clear buttons
     document.querySelectorAll('.scp-sp-ov-clear[data-ovkey]').forEach(btn => {
         btn.addEventListener('click', () => {
-            setSessionOverride(btn.dataset.ovkey, undefined);
-            _resetOvElToEffective(btn.dataset.ovkey);
+            const key = btn.dataset.ovkey;
+            _revealedOverrideKeys.delete(key);
+            setSessionOverride(key, undefined);
+            _resetOvElToEffective(key);
             updateSPOverrideIndicators();
             import('./ui-chat.js').then(m => m.updateMsgCount(getCurrentSession()));
         });
@@ -1389,6 +1513,8 @@ export function buildQPSettingsUI(container) {
             });
             const labelInput = document.createElement('input'); labelInput.type = 'text'; labelInput.className = 'scp-qp-settings-label-input scp-sp-input'; labelInput.placeholder = 'Label'; labelInput.value = qp.label || '';
             labelInput.addEventListener('input', () => { getSettings().quickPrompts[idx].label = labelInput.value; saveSettings(); import('./ui-widgets.js').then(m => m.renderQuickPromptsBar()); });
+            const cmdInput = document.createElement('input'); cmdInput.type = 'text'; cmdInput.className = 'scp-qp-settings-cmd-input scp-sp-input'; cmdInput.placeholder = '/slash'; cmdInput.title = 'Slash command trigger (e.g. /canon-audit)'; cmdInput.value = qp.command || '';
+            cmdInput.addEventListener('input', () => { getSettings().quickPrompts[idx].command = cmdInput.value.trim(); saveSettings(); });
             const moveUpBtn = document.createElement('button'); moveUpBtn.className = 'scp-qp-settings-move'; moveUpBtn.textContent = '↑'; moveUpBtn.title = 'Move up'; moveUpBtn.disabled = idx === 0;
             moveUpBtn.addEventListener('click', () => { if (idx === 0) return; const arr = getSettings().quickPrompts; [arr[idx-1], arr[idx]] = [arr[idx], arr[idx-1]]; saveSettings(); renderList(); import('./ui-widgets.js').then(m => m.renderQuickPromptsBar()); });
             const moveDnBtn = document.createElement('button'); moveDnBtn.className = 'scp-qp-settings-move'; moveDnBtn.textContent = '↓'; moveDnBtn.title = 'Move down'; moveDnBtn.disabled = idx === prompts.length - 1;
@@ -1398,7 +1524,7 @@ export function buildQPSettingsUI(container) {
             const textArea = document.createElement('textarea'); textArea.className = 'scp-qp-settings-text scp-sp-textarea'; textArea.placeholder = 'Prompt text… (supports {{user}}, {{char}} macros)'; textArea.rows = 2; textArea.value = qp.text || '';
             textArea.addEventListener('input', () => { getSettings().quickPrompts[idx].text = textArea.value; saveSettings(); });
             const controls = document.createElement('div'); controls.className = 'scp-qp-settings-controls'; controls.appendChild(moveUpBtn); controls.appendChild(moveDnBtn); controls.appendChild(delBtn);
-            const top = document.createElement('div'); top.className = 'scp-qp-settings-row-top'; top.appendChild(iconBtn); top.appendChild(labelInput); top.appendChild(controls);
+            const top = document.createElement('div'); top.className = 'scp-qp-settings-row-top'; top.appendChild(iconBtn); top.appendChild(labelInput); top.appendChild(cmdInput); top.appendChild(controls);
             row.appendChild(top); row.appendChild(textArea); list.appendChild(row);
         });
     };

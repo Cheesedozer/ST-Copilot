@@ -13,18 +13,20 @@ import { _getSummaryceptionSummary } from '../integrations/integ-summaryception.
 import { applyRegexIfEnabled } from '../integrations/integ-regex.js';
 
 import { buildLorebookContextBlock, buildLBAIInstructions, expandOutletsAsync } from '../features/feature-lorebook-engine.js';
-import { buildCharacterContextBlock, buildCharEditAIInstructions, buildCardGuideInstructions } from '../features/feature-character-engine.js';
+import { buildCharEditAIInstructions, buildCardGuideInstructions } from '../features/feature-character-engine.js';
 import { buildChatEditAIInstructions } from '../features/feature-chatedit-engine.js';
 import { buildMemoryContextBlock, buildMemoryAIInstructions } from '../features/feature-memory.js';
 import { buildToolCallsSystemBlock } from '../features/feature-tools-engine.js';
 import { getSessionPreset, buildPresetContextBlock, buildPresetEditAIInstructions, transformOutsideVerbatim } from '../features/feature-preset-engine.js';
+import { buildWorkspaceContextBlocks, calculateTokenBreakdown } from '../core/workspace.js';
 
 let _personaInstrHook = null;
 export function registerPersonaPromptBuilder(fn) {
     _personaInstrHook = fn;
 }
 
-export async function buildSystemContent(settings, preset = null) {
+export async function buildSystemContent(settings, preset = null, session = null) {
+    const sess = session || getActiveSession(false);
     let sysPromptRaw = (typeof settings.systemPrompt === 'string' && settings.systemPrompt.trim()) ? settings.systemPrompt : DEFAULT_SYSTEM_PROMPT;
     const parts = [_ensureWrapped(sysPromptRaw, 'system_prompt')];
     const charInfo = getCharInfo();
@@ -61,15 +63,24 @@ export async function buildSystemContent(settings, preset = null) {
     const lbBlock = await buildLorebookContextBlock(settings);
     if (lbBlock) parts.push(lbBlock);
 
+    const wsBlocks = await buildWorkspaceContextBlocks(sess, settings);
+    if (wsBlocks.extraLoreXml) parts.push(wsBlocks.extraLoreXml);
+
     {
-        const editXml = buildCharacterContextBlock(settings);
+        const editXml = wsBlocks.charactersXml;
         if (ctx.groupId) {
             if (editXml) parts.push(`\n\n<character_information>\n${editXml}\n</character_information>`);
-        } else {
-            let inner = `Name: ${charInfo ? charInfo.name : (ctx.name2 || 'Character')}\n`;
-            if (editXml) inner += '\n' + editXml;
-            parts.push(`\n\n<character_information>\n${inner}\n</character_information>`);
+        } else if (charInfo || ctx.name2 || editXml) {
+            let inner = (charInfo || ctx.name2)
+                ? `Name: ${charInfo ? charInfo.name : ctx.name2}\n`
+                : '';
+            if (editXml) inner += (inner ? '\n' : '') + editXml;
+            if (inner.trim()) parts.push(`\n\n<character_information>\n${inner}\n</character_information>`);
         }
+    }
+
+    if (wsBlocks.workspaceIndexXml) {
+        parts.push(wsBlocks.workspaceIndexXml);
     }
 
     {
@@ -92,6 +103,10 @@ export async function buildSystemContent(settings, preset = null) {
             }
         }
         parts.push(`\n\n<user_persona>\n${inner}\n</user_persona>`);
+    }
+
+    if (wsBlocks.extraPersonaXml) {
+        parts.push(wsBlocks.extraPersonaXml);
     }
 
     const aiInstructions = buildLBAIInstructions(settings).trim();
@@ -175,7 +190,7 @@ export async function assembleMessages(session, settings, pendingUserText, pendi
     // A preset in the pending attachments (Raw Context preview) is shown as if already attached.
     const pendingPreset = pendingAtts?.find(a => a.presetPayload)?.presetPayload;
     const preset = pendingPreset ? { ...pendingPreset, version: 1 } : getSessionPreset(session);
-    const messages = [{ role: 'system', content: await buildSystemContent(settings, preset) }];
+    const messages = [{ role: 'system', content: await buildSystemContent(settings, preset, session) }];
     const depth = Math.max(0, parseInt(settings.contextDepth) || 0);
     const hasPicked = !!(session?.pickedChatIndices && session.pickedChatIndices.length > 0);
 
@@ -367,3 +382,67 @@ export async function estimateTokens(text) {
         state.tokenCountPromises.delete(str);
     }
 }
+
+export async function getPayloadTokenBreakdown(session = null, settings = null, pendingUserText = '', pendingAtts = null) {
+    if (typeof settings === 'string') {
+        pendingUserText = settings;
+        settings = null;
+    }
+    const sess = session || getActiveSession(false);
+    const eff = (settings && typeof settings === 'object') ? settings : getEffectiveSettings();
+    const pendingPreset = pendingAtts?.find(a => a.presetPayload)?.presetPayload;
+    const preset = pendingPreset ? { ...pendingPreset, version: 1 } : getSessionPreset(sess);
+
+    const sysRaw = (typeof eff.systemPrompt === 'string' && eff.systemPrompt.trim()) ? eff.systemPrompt : DEFAULT_SYSTEM_PROMPT;
+    const modules = [
+        buildMemoryAIInstructions(eff),
+        buildLBAIInstructions(eff),
+        buildCharEditAIInstructions(eff),
+        buildCardGuideInstructions(eff),
+        typeof _personaInstrHook === 'function' ? (_personaInstrHook(eff) || '') : '',
+        buildChatEditAIInstructions(eff),
+        preset ? buildPresetEditAIInstructions(preset) : '',
+        buildToolCallsSystemBlock(),
+    ].filter(Boolean).join('\n\n');
+
+    const systemBaseText = [
+        sysRaw,
+        eff.includeSystemPrompt ? (SillyTavern.getContext().systemPrompt || '') : '',
+        eff.includeActivePreset ? buildActivePresetBlock() : '',
+        preset ? buildPresetContextBlock(preset) : '',
+        eff.includeUserPersonality ? getUserPersona() : '',
+        modules,
+    ].filter(Boolean).join('\n');
+
+    const memoryText = buildMemoryContextBlock(eff);
+    const lbTriggeredText = await buildLorebookContextBlock(eff);
+
+    const depth = Math.max(0, parseInt(eff.contextDepth) || 0);
+    const hasPicked = !!(sess?.pickedChatIndices && sess.pickedChatIndices.length > 0);
+    let rpChatText = '';
+    if (depth > 0 || hasPicked) {
+        const slice = getMainChatSlice(depth, sess).filter(m => !m.is_hidden);
+        rpChatText = slice.map(m => m.content).join('\n');
+    }
+
+    const limit = Math.max(1, parseInt(eff.localHistoryLimit) || 50);
+    const historyText = (sess?.messages || []).slice(-limit).map(m => typeof m.content === 'string' ? m.content : '').join('\n');
+    const draftText = typeof pendingUserText === 'string' ? pendingUserText : '';
+
+    const baseBreakdown = await calculateTokenBreakdown(sess, eff, estimateTokens, {
+        systemBaseText,
+        rpChatText,
+        memoryText,
+        historyText,
+        draftText,
+    });
+
+    if (lbTriggeredText) {
+        const trigTk = await estimateTokens(lbTriggeredText);
+        baseBreakdown.categories.lorebooks += trigTk;
+        baseBreakdown.total += trigTk;
+    }
+
+    return baseBreakdown;
+}
+

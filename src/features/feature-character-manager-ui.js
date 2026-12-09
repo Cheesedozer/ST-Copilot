@@ -1,9 +1,16 @@
 import { EXT_DISPLAY, I, THEME_PRESETS } from '../constants.js';
-import { getSettings, saveSettings } from '../session.js';
+import { getSettings, saveSettings, getActiveSession, getCurrentSession } from '../session.js';
 import { applyCustomTheme, bringWindowToFront } from '../ui/ui-window.js';
+import { renderContextPills } from '../ui/ui-composer.js';
 import { getUserPersona } from '../utils/util-st.js';
-import { getActivePersonaId } from '../core/st-bridge.js';
+import { getActivePersonaId, getAllCharacters } from '../core/st-bridge.js';
 import { listBackups } from '../core/backup.js';
+import {
+    getEffectiveWorkspaceItems,
+    attachWorkspaceItem,
+    setWorkspaceItemMode,
+    detachWorkspaceItem,
+} from '../core/workspace.js';
 import {
     getActiveCharacterEntities, getCharFieldValue, saveCharacterField,
     getEffectiveCharField, getCharFieldOverride, setCharFieldOverride,
@@ -47,6 +54,8 @@ let _lastActiveTab = 'info';
 let _lastScrollTop = 0;
 let _currentIsDirty = false;
 let _currentSaveFn = null;
+let _charScope = 'session'; // 'session' | 'all'
+let _charSearchQuery = '';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -107,6 +116,12 @@ async function _calcTotalTokens(entity) {
 
 // ─── List ─────────────────────────────────────────────────────────────────────
 
+function _getCharWorkspaceMode(avatar) {
+    const ws = getEffectiveWorkspaceItems(getActiveSession(false));
+    const found = ws.find(it => it.type === 'character' && it.id === avatar);
+    return found ? found.mode : null;
+}
+
 function _buildCharListRow(entity, s) {
     const row = document.createElement('div');
     row.className = 'scp-char-row';
@@ -131,17 +146,35 @@ function _buildCharListRow(entity, s) {
         lock.title = 'Adding Persona to context is managed in global settings.';
         row.appendChild(lock);
     } else {
-        const cb = document.createElement('div');
-        cb.className = `scp-char-row-cb${isCharacterExcluded(s, entity.id) ? '' : ' checked'}`;
-        cb.title = 'Include this character in AI context';
-        cb.addEventListener('click', e => {
+        const wsMode = _getCharWorkspaceMode(entity.id);
+        const wsPill = document.createElement('button');
+        wsPill.type = 'button';
+        wsPill.className = `scp-mgr-ws-pill${wsMode ? ` scp-mgr-ws-pill--${wsMode}` : ''}`;
+        wsPill.textContent = wsMode === 'full' ? 'Full' : wsMode === 'index' ? 'Idx' : wsMode === 'muted' ? 'Mute' : '+ Sess';
+        wsPill.title = wsMode
+            ? `In session workspace (${wsMode}) — click to cycle Idx → Full → Remove`
+            : 'Add character to active session workspace (Index tier)';
+        wsPill.addEventListener('click', e => {
             e.stopPropagation();
-            const wasIncluded = cb.classList.contains('checked');
-            setCharacterExcluded(getSettings(), entity.id, wasIncluded);
-            saveSettings();
-            cb.classList.toggle('checked', !wasIncluded);
+            const sess = getCurrentSession();
+            const cur = _getCharWorkspaceMode(entity.id);
+            if (!cur) {
+                attachWorkspaceItem(sess, { type: 'character', id: entity.id, label: entity.name, mode: 'index' });
+            } else if (cur === 'index') {
+                setWorkspaceItemMode(sess, 'character', entity.id, 'full');
+            } else if (cur === 'full') {
+                if (entity.isActiveChatChar) {
+                    setWorkspaceItemMode(sess, 'character', entity.id, 'index');
+                } else {
+                    detachWorkspaceItem(sess, 'character', entity.id);
+                }
+            } else {
+                setWorkspaceItemMode(sess, 'character', entity.id, 'index');
+            }
+            renderContextPills();
+            _renderCharList();
         });
-        row.appendChild(cb);
+        row.appendChild(wsPill);
     }
 
     row.addEventListener('click', () => _selectEntity(entity));
@@ -177,24 +210,80 @@ function _renderCharList() {
     listEl.innerHTML = '';
     const s = getSettings();
     const personaEntity = _getPersonaEntity();
-    const charEntities = getActiveCharacterEntities();
+
+    document.querySelectorAll('#scp-char-scope-tabs .scp-mgr-scope-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.scope === _charScope);
+    });
+
+    const activeChatEnts = getActiveCharacterEntities();
+    const activeIds = new Set(activeChatEnts.map(e => e.id));
+    const allInstalled = getAllCharacters();
+    let charEntities = [];
+
+    if (_charScope === 'all') {
+        charEntities = allInstalled
+            .filter(c => c && c.avatar)
+            .map(c => ({
+                id: c.avatar,
+                name: c.name || c.avatar,
+                avatar: c.avatar,
+                char: c,
+                isActiveChatChar: activeIds.has(c.avatar),
+            }));
+    } else {
+        const wsItems = getEffectiveWorkspaceItems(getActiveSession(false));
+        const seen = new Set();
+        for (const e of activeChatEnts) {
+            seen.add(e.id);
+            charEntities.push({ ...e, isActiveChatChar: true });
+        }
+        for (const it of wsItems) {
+            if (it.type !== 'character' || seen.has(it.id)) continue;
+            const ch = allInstalled.find(c => c?.avatar === it.id);
+            if (ch) {
+                seen.add(it.id);
+                charEntities.push({
+                    id: ch.avatar,
+                    name: ch.name || ch.avatar,
+                    avatar: ch.avatar,
+                    char: ch,
+                    isActiveChatChar: false,
+                });
+            }
+        }
+    }
+
+    const q = _charSearchQuery.trim().toLowerCase();
+    const filteredChars = q
+        ? charEntities.filter(e => String(e.name || '').toLowerCase().includes(q) || String(e.id || '').toLowerCase().includes(q))
+        : charEntities;
 
     const frag = document.createDocumentFragment();
-    frag.appendChild(_buildCharListRow(personaEntity, s));
-    charEntities.forEach(ent => frag.appendChild(_buildCharListRow(ent, s)));
+    if (!q || personaEntity.name.toLowerCase().includes(q)) {
+        frag.appendChild(_buildCharListRow(personaEntity, s));
+    }
+    filteredChars.forEach(ent => frag.appendChild(_buildCharListRow(ent, s)));
     listEl.appendChild(frag);
 
-    if (!charEntities.length) {
+    if (!filteredChars.length) {
         const empty = document.createElement('div');
         empty.className = 'scp-char-list-empty';
-        empty.textContent = 'No characters found in this chat.';
+        empty.textContent = q
+            ? 'No characters match your filter.'
+            : (_charScope === 'session' ? 'No characters in session. Switch to "All Cards" to browse all installed cards.' : 'No installed characters found.');
         listEl.appendChild(empty);
     }
 
-    // Restore last selected entity or default to persona
-    const allEntities = [personaEntity, ...charEntities];
+    const allEntities = [personaEntity, ...filteredChars];
     const lastEntity = _selectedEntityId ? allEntities.find(e => e.id === _selectedEntityId) : null;
-    _selectEntity(lastEntity || personaEntity);
+    if (lastEntity || allEntities[0]) {
+        const target = lastEntity || allEntities[0];
+        if (_selectedEntityId === target.id) {
+            document.querySelectorAll('#scp-char-list .scp-char-row').forEach(r => r.classList.toggle('selected', r.dataset.id === target.id));
+        } else {
+            _selectEntity(target);
+        }
+    }
 }
 
 // ─── Banner ───────────────────────────────────────────────────────────────────
@@ -734,4 +823,16 @@ export function setupCharacterManagerListeners() {
     overlay.addEventListener('mousedown', e => { _mouseDownTarget = e.target; });
     overlay.addEventListener('click', e => { if (e.target === overlay && _mouseDownTarget === overlay) closeCharacterManager(); });
     document.getElementById('scp-char-close')?.addEventListener('click', () => closeCharacterManager());
+
+    document.querySelectorAll('#scp-char-scope-tabs .scp-mgr-scope-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            _charScope = btn.dataset.scope || 'session';
+            _renderCharList();
+        });
+    });
+
+    document.getElementById('scp-char-search')?.addEventListener('input', (e) => {
+        _charSearchQuery = e.target.value || '';
+        _renderCharList();
+    });
 }

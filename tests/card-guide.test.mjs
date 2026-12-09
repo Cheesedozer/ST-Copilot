@@ -1,6 +1,6 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_CARD_GUIDE_PROMPT, CARD_REVIEW_QUICK_PROMPT, KNOWN_DEFAULT_PROMPT_HASHES } from '../src/constants.js';
+import { DEFAULT_CARD_GUIDE_PROMPT, CARD_REVIEW_QUICK_PROMPT, CANON_AUDIT_QUICK_PROMPT, KNOWN_DEFAULT_PROMPT_HASHES } from '../src/constants.js';
 import { promptHash } from '../src/utils/util-text.js';
 import { buildCardGuideInstructions, buildCharEditAIInstructions, parseCharChangesFromText, getCharFieldValue } from '../src/features/feature-character-engine.js';
 
@@ -46,15 +46,15 @@ test('new installs get the guide on_demand by default and the Card Review quick 
     assert.equal(s.charEditFields.creator_notes, false);
 });
 
-test('existing installs get Card Review added once, and a deleted one stays deleted', () => {
+test('existing installs get Card Review and Canon Audit added once, and deleted ones stay deleted', () => {
     const saved = { quickPrompts: [{ id: 'mine', label: 'Mine', icon: '⚡', text: 'x' }], charEditFields: { description: true } };
     freshContext(saved);
     let s = S.getSettings();
-    assert.deepEqual(s.quickPrompts.map(q => q.id), ['mine', CARD_REVIEW_QUICK_PROMPT.id]);
+    assert.deepEqual(s.quickPrompts.map(q => q.id), ['mine', CARD_REVIEW_QUICK_PROMPT.id, CANON_AUDIT_QUICK_PROMPT.id]);
     assert.equal(s.charEditFields.creator_notes, false);
     assert.equal(s.charEditFields.description, true);
 
-    s.quickPrompts = s.quickPrompts.filter(q => q.id !== CARD_REVIEW_QUICK_PROMPT.id);
+    s.quickPrompts = s.quickPrompts.filter(q => q.id !== CARD_REVIEW_QUICK_PROMPT.id && q.id !== CANON_AUDIT_QUICK_PROMPT.id);
     s = S.getSettings();
     assert.deepEqual(s.quickPrompts.map(q => q.id), ['mine']);
 });

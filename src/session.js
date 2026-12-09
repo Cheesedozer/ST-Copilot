@@ -4,9 +4,50 @@ import {
     THEME_PRESETS,
     KNOWN_DEFAULT_PROMPT_HASHES,
     CARD_REVIEW_QUICK_PROMPT,
+    CANON_AUDIT_QUICK_PROMPT,
 } from './constants.js';
 import { _dbgAdd, _dbgDiffSettings } from './utils/util-debug.js';
-import { _repairJSON, promptHash } from './utils/util-text.js';
+import { promptHash } from './utils/util-text.js';
+import {
+    INDEX_FILE_ID,
+    saveUserJsonFile,
+    deleteUserJsonFile,
+    loadUserJsonFile,
+    isContextCurrent,
+    syncContextBucket,
+    getActiveViewBucket,
+    getSessionIndex,
+    createCentralSession,
+    commitActiveSessionChanges,
+    loadAndActivateSession,
+    deleteSessionSync,
+    deleteSessionById,
+    renameSessionById,
+    setSessionPinned,
+    isActiveSessionPinned,
+    linkEntityToSession,
+    unlinkEntityFromSession,
+    listCentralSessions,
+    clearAllCentralSessions,
+    flushAllPendingSaves,
+    resetSessionStoreForTests,
+} from './core/session-store-v5.js';
+
+export {
+    INDEX_FILE_ID,
+    getSessionIndex,
+    loadAndActivateSession,
+    deleteSessionById,
+    renameSessionById,
+    setSessionPinned,
+    isActiveSessionPinned,
+    linkEntityToSession,
+    unlinkEntityFromSession,
+    listCentralSessions,
+    clearAllCentralSessions,
+    flushAllPendingSaves,
+    resetSessionStoreForTests,
+};
 
 // ─── Settings ───────────────────────────────────────────────────────────────
 export function getSettings() {
@@ -17,6 +58,9 @@ export function getSettings() {
         enabled: true,
         performanceMode: false,
         windowVisible: false,
+        windowMode: 'floating',
+        dockWidth: 420,
+        sessionDropdownFilter: 'current',
         minimized: false,
         windowX: null, windowY: null,
         iconX: null, iconY: null,
@@ -63,12 +107,13 @@ export function getSettings() {
         ghostModeHotkeyEnabled: true,
         quickPromptsVisible: false,
         quickPrompts: [
-            { id: 'qp_d1', label: 'Analyze', icon: '🔍', text: 'Analyze the current scene and character motivations in detail.' },
-            { id: 'qp_d2', label: 'Ideas', icon: '💡', text: 'Give me 3 creative plot twist ideas for the current scene.' },
-            { id: 'qp_d3', label: 'Summary', icon: '📋', text: 'Summarize everything that has happened in the roleplay so far.' },
-            { id: 'qp_d4', label: 'Feelings', icon: '💭', text: 'What is {{char}} likely feeling right now and why?' },
-            { id: 'qp_d5', label: 'Next?', icon: '🎯', text: 'What are the most interesting directions the story could go next?' },
-            { ...CARD_REVIEW_QUICK_PROMPT },
+            { id: 'qp_d1', label: 'Analyze', icon: '🔍', command: 'analyze', text: 'Analyze the current scene and character motivations in detail.' },
+            { id: 'qp_d2', label: 'Ideas', icon: '💡', command: 'ideas', text: 'Give me 3 creative plot twist ideas for the current scene.' },
+            { id: 'qp_d3', label: 'Summary', icon: '📋', command: 'summary', text: 'Summarize everything that has happened in the roleplay so far.' },
+            { id: 'qp_d4', label: 'Feelings', icon: '💭', command: 'feelings', text: 'What is {{char}} likely feeling right now and why?' },
+            { id: 'qp_d5', label: 'Next?', icon: '🎯', command: 'next', text: 'What are the most interesting directions the story could go next?' },
+            { ...CARD_REVIEW_QUICK_PROMPT, command: 'card-review' },
+            { ...CANON_AUDIT_QUICK_PROMPT },
         ],
         quickPromptSets: {},
         activeQuickPromptSet: '',
@@ -108,10 +153,12 @@ export function getSettings() {
         toolsEnabled_search_chat: true,
         toolsEnabled_search_lorebook: true,
         toolsEnabled_get_lorebooks: true,
+        toolsEnabled_list_all_lorebooks: true,
         toolsEnabled_list_lorebook_entries: true,
         toolsEnabled_get_lorebook_entries: true,
         toolsEnabled_ask_user: true,
         toolsEnabled_get_char_info: true,
+        toolsEnabled_list_all_characters: true,
         toolsEnabled_get_chat_stats: true,
         toolsEnabled_get_recent_messages: true,
         toolsEnabled_list_personas: true,
@@ -127,6 +174,7 @@ export function getSettings() {
     if (Array.isArray(s.altGreetingIndices)) s.altGreetingIndices = {};
     _fillCharEditFields(s);
     _migrateCardReviewQuickPrompt(s);
+    _migrateCanonAuditQuickPrompt(s);
     _migrateDefaultPrompts(s);
     _migrateNumericBindingKeys(s);
     return s;
@@ -160,7 +208,16 @@ function _migrateCardReviewQuickPrompt(s) {
     s.cardReviewQPAdded = true;
     if (!Array.isArray(s.quickPrompts)) return;
     if (!s.quickPrompts.some(q => q && q.id === CARD_REVIEW_QUICK_PROMPT.id)) {
-        s.quickPrompts.push({ ...CARD_REVIEW_QUICK_PROMPT });
+        s.quickPrompts.push({ ...CARD_REVIEW_QUICK_PROMPT, command: 'card-review' });
+    }
+}
+
+function _migrateCanonAuditQuickPrompt(s) {
+    if (s.canonAuditQPAdded) return;
+    s.canonAuditQPAdded = true;
+    if (!Array.isArray(s.quickPrompts)) return;
+    if (!s.quickPrompts.some(q => q && q.id === CANON_AUDIT_QUICK_PROMPT.id)) {
+        s.quickPrompts.push({ ...CANON_AUDIT_QUICK_PROMPT });
     }
 }
 
@@ -288,6 +345,13 @@ export function _migrateNumericBindingKeys(s) {
     }
 }
 
+function _currentChatId(ctx) {
+    try {
+        const id = typeof ctx.getCurrentChatId === 'function' ? ctx.getCurrentChatId() : ctx.chatId;
+        return id ? String(id) : null;
+    } catch (_) { return null; }
+}
+
 export function getBindingKey() {
     const ctx = SillyTavern.getContext();
     let charId = 'global';
@@ -356,359 +420,42 @@ export function hasSessionOverrides() {
     catch(_) { return false; }
 }
 
-// ─── Storage Subsystem ─────────────────────────────
-
-let _inMemoryBucket = { activeSessionId: null, sessions: [] };
-let _currentSessionFileId = null;
-let _bucketChatMeta = null;
-const _saveQueue = new Map();
-const _pendingMetaSaves = new Set();
+// ─── Storage Subsystem (v5 Centralized Registry) ─────────────────────────────
 
 export async function saveSessionFile(file_id, payload, useKeepalive = false) {
-    const ctx = SillyTavern.getContext();
-    try {
-        const jsonStr = JSON.stringify(payload);
-        const b64 = btoa(unescape(encodeURIComponent(jsonStr)));
-        const res = await fetch('/api/files/upload', {
-            method: 'POST',
-            headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name: file_id, data: b64 }),
-            keepalive: useKeepalive
-        });
-        return res.ok;
-    } catch (e) {
-        _dbgAdd('STORAGE_WRITE_FAILED', { file_id, error: e.message });
-        console.error(`[${EXT_DISPLAY}] saveSessionFile error:`, e);
-        return false;
-    }
+    return saveUserJsonFile(file_id, payload, useKeepalive);
 }
 
 export async function deleteSessionFile(file_id) {
-    if (!file_id) return false;
-    const ctx = SillyTavern.getContext();
-    try {
-        const cleanName = String(file_id).replace(/^\/?user\/files\//, '');
-        const res = await fetch('/api/files/delete', {
-            method: 'POST',
-            headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-            body: JSON.stringify({ path: `user/files/${cleanName}` }),
-        });
-        return res.ok || res.status === 404;
-    } catch (e) {
-        _dbgAdd('STORAGE_DELETE_FAILED', { file_id, error: e.message });
-        return false;
-    }
-}
-
-window.addEventListener('beforeunload', () => {
-    for (const [fileId, item] of _saveQueue.entries()) {
-        clearTimeout(item.timer);
-        saveSessionFile(fileId, item.payload, true);
-    }
-});
-
-function _decodeBase64Utf8(b64) {
-    return decodeURIComponent(escape(atob(b64)));
-}
-
-function _tryParseSessionPayload(text) {
-    try { return JSON.parse(text); } catch (_) {}
-    try { return JSON.parse(_decodeBase64Utf8(text)); } catch (_) {}
-    try { return JSON.parse(_repairJSON(text)); } catch (_) {}
-    try { return JSON.parse(_repairJSON(_decodeBase64Utf8(text))); } catch (_) {}
-    return undefined;
+    return deleteUserJsonFile(file_id);
 }
 
 export async function loadSessionFile(file_id) {
-    try {
-        const res = await fetch(`/user/files/${file_id}`);
-        if (res.status === 404) return null;
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-
-        const text = await res.text();
-        const trimmed = text.trim();
-        if (!trimmed) return null;
-
-        if (trimmed.startsWith('<') || trimmed.startsWith('<!DOCTYPE')) {
-            _dbgAdd('STORAGE_LOAD_HTML_REDIRECT', { file_id });
-            return null;
-        }
-
-        const parsed = _tryParseSessionPayload(trimmed);
-        if (parsed === undefined) throw new Error('Unrecoverable payload after base64/repair fallback');
-        return parsed;
-    } catch (e) {
-        _dbgAdd('STORAGE_LOAD_ERROR', { file_id, error: e.message });
-        console.error(`[${EXT_DISPLAY}] loadSessionFile error:`, e);
-        return false; 
-    }
-}
-
-function _newSessionFileId() {
-    return `copilot_sess_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.json`;
-}
-
-// The ST chat id the in-memory bucket belongs to (null when no chat is open).
-let _bucketChatId = null;
-// Incremented on every initChatBucket call; an older call that is still awaiting
-// network I/O sees a newer generation and gives up instead of overwriting state.
-let _initGeneration = 0;
-
-function _currentChatId(ctx) {
-    try {
-        const id = typeof ctx.getCurrentChatId === 'function' ? ctx.getCurrentChatId() : ctx.chatId;
-        return id ? String(id) : null;
-    } catch (_) { return null; }
+    return loadUserJsonFile(file_id);
 }
 
 export function isBucketForCurrentChat() {
-    const id = _currentChatId(SillyTavern.getContext());
-    return !!id && id === _bucketChatId;
-}
-
-function _isBucketMeaningful(bucket) {
-    if (!bucket || !Array.isArray(bucket.sessions) || !bucket.sessions.length) return false;
-    return bucket.sessions.some(s =>
-        s._explicit
-        || (Array.isArray(s.messages) && s.messages.length > 0)
-        || (s.overrides && Object.keys(s.overrides).length > 0)
-        || !!s.preset
-        || (Array.isArray(s.pickedChatIndices) && s.pickedChatIndices.length > 0)
-        || s.isTemporary
-    );
-}
-
-async function _flushPendingSaves() {
-    const writes = [];
-    for (const [fileId, item] of _saveQueue.entries()) {
-        clearTimeout(item.timer);
-        _saveQueue.delete(fileId);
-        writes.push(saveSessionFile(fileId, item.payload));
-    }
-    if (_pendingMetaSaves.size) {
-        writes.push(...Array.from(_pendingMetaSaves));
-    }
-    await Promise.all(writes);
-}
-
-function _persistChatMetadata(ctx) {
-    if (typeof ctx.saveMetadata !== 'function') return Promise.resolve();
-    try {
-        const p = Promise.resolve(ctx.saveMetadata()).catch(e => {
-            _dbgAdd('METADATA_SAVE_FAILED', { error: e?.message || String(e) });
-        });
-        _pendingMetaSaves.add(p);
-        p.finally(() => _pendingMetaSaves.delete(p));
-        return p;
-    } catch (_) {
-        return Promise.resolve();
-    }
+    return isContextCurrent();
 }
 
 export async function initChatBucket({ forceReset = false } = {}) {
-    const gen = ++_initGeneration;
-    const ctx = SillyTavern.getContext();
-    // Capture the chat's metadata object now. ST replaces this object when another chat
-    // loads, so writing to a later ctx.chatMetadata could tag the wrong chat.
-    const chatMeta = ctx.chatMetadata;
-    const chatId = _currentChatId(ctx);
-    const { charId } = getBindingKey();
-    const superseded = () => gen !== _initGeneration || SillyTavern.getContext().chatMetadata !== chatMeta;
-
-    if (!chatId || !chatMeta) {
-        // No chat open (e.g. the welcome screen). Nothing to attach sessions to.
-        await _flushPendingSaves();
-        if (gen !== _initGeneration) return;
-        _currentSessionFileId = null;
-        _bucketChatId = null;
-        _bucketChatMeta = null;
-        _inMemoryBucket = { activeSessionId: null, sessions: [] };
-        _dbgAdd('STORAGE_NO_CHAT', { charId });
-        return;
-    }
-
-    if (forceReset) {
-        const prevMeta = chatMeta.st_copilot || null;
-        if (prevMeta?.file_id) {
-            const queued = _saveQueue.get(prevMeta.file_id);
-            if (queued) { clearTimeout(queued.timer); _saveQueue.delete(prevMeta.file_id); }
-            await deleteSessionFile(prevMeta.file_id);
-        }
-        delete chatMeta.st_copilot;
-        await _persistChatMetadata(ctx);
-        _currentSessionFileId = null;
-        _bucketChatId = chatId;
-        _bucketChatMeta = chatMeta;
-        _inMemoryBucket = { activeSessionId: null, sessions: [] };
-        _dbgAdd('SESSION_FORCE_RESET', { charId, chatId, prevFileId: prevMeta?.file_id || null, newFileId: null });
-        return;
-    }
-
-    const meta = chatMeta.st_copilot;
-
-    // CHAT_CHANGED is also emitted for the same chat (e.g. after chat edits). The in-memory
-    // bucket is newer than the file, so reloading it would drop unsaved changes.
-    if (chatId === _bucketChatId && chatMeta === _bucketChatMeta && (
-        (meta?.format === 'v4' && meta.file_id === _currentSessionFileId)
-        || (!meta && _currentSessionFileId === null)
-    )) {
-        _dbgAdd('STORAGE_SAME_CHAT_SKIP', { chatId });
-        return;
-    }
-
-    // Finish writing the previous chat's sessions before reading anything back.
-    await _flushPendingSaves();
-    if (superseded()) return;
-
-    let targetFileId = null;
-    let payload = null;
-    let migratedFromLegacyFile = null;
-
-    if (meta && meta.file_id && meta.format === 'v4') {
-        if (meta.chat_id === chatId) {
-            targetFileId = meta.file_id;
-            payload = await loadSessionFile(targetFileId);
-            if (superseded()) return;
-        } else {
-            // The chat was branched or renamed and carried our metadata along: copy non-empty
-            // sessions into a new file so the two chats don't share one. If empty, stay lazy.
-            _dbgAdd('STORAGE_CHAT_BRANCH_DETECTED', { oldChatId: meta.chat_id, newChatId: chatId });
-            payload = await loadSessionFile(meta.file_id);
-            if (superseded()) return;
-            if (payload && payload !== false && _isBucketMeaningful(payload.bucket)) {
-                targetFileId = _newSessionFileId();
-                await saveSessionFile(targetFileId, payload);
-                if (superseded()) return;
-                chatMeta.st_copilot = { format: 'v4', file_id: targetFileId, chat_id: chatId };
-                await _persistChatMetadata(ctx);
-                if (superseded()) return;
-            } else {
-                // Branched from an empty Copilot bucket: unlink lazily instead of creating junk.
-                delete chatMeta.st_copilot;
-                await _persistChatMetadata(ctx);
-                if (superseded()) return;
-                payload = null;
-                targetFileId = null;
-            }
-        }
-    } else {
-        // Check legacy storage only when migrating; do NOT allocate a new file if nothing exists.
-        if (meta && meta.file_id && meta.format !== 'v4') {
-            payload = await loadSessionFile(meta.file_id);
-            if (superseded()) return;
-            if (payload && payload !== false) migratedFromLegacyFile = meta.file_id;
-        }
-
-        if (!payload) {
-            const s = getSettings();
-            if (s.sessions && s.sessions[charId]) {
-                if (s.sessions[charId][chatId] && s.sessions[charId][chatId].sessions?.length > 0) {
-                    payload = { bucket: { ...s.sessions[charId][chatId] } };
-                    delete s.sessions[charId][chatId]; saveSettings();
-                } else if (s.sessions[charId]['unified'] && s.sessions[charId]['unified'].sessions?.length > 0) {
-                    payload = { bucket: { ...s.sessions[charId]['unified'] } };
-                    delete s.sessions[charId]['unified']; saveSettings();
-                }
-            }
-        }
-
-        if (payload && payload !== false && _isBucketMeaningful(payload.bucket)) {
-            targetFileId = _newSessionFileId();
-            _dbgAdd('STORAGE_MIGRATION_V4_INIT', { targetFileId, migratedFromLegacyFile });
-            _currentSessionFileId = targetFileId;
-            _bucketChatId = chatId;
-            _bucketChatMeta = chatMeta;
-            _inMemoryBucket = payload.bucket;
-            if (!Array.isArray(_inMemoryBucket.sessions)) _inMemoryBucket.sessions = [];
-            chatMeta.st_copilot = { format: 'v4', file_id: targetFileId, chat_id: chatId };
-            const ok = await commitBucketChanges(true);
-            await _persistChatMetadata(ctx);
-            if (ok && migratedFromLegacyFile) {
-                await deleteSessionFile(migratedFromLegacyFile);
-            }
-            return;
-        }
-    }
-
-    if (payload === false) {
-        _dbgAdd('STORAGE_LOAD_CORRUPTED_RECOVERY', { brokenFileId: targetFileId, charId, chatId });
-        const recoveryFileId = _newSessionFileId();
-        chatMeta.st_copilot = { format: 'v4', file_id: recoveryFileId, chat_id: chatId, recoveredFrom: targetFileId };
-        await _persistChatMetadata(ctx);
-        if (superseded()) return;
-
-        _inMemoryBucket = { activeSessionId: null, sessions: [] };
-        _currentSessionFileId = recoveryFileId;
-        _bucketChatId = chatId;
-        _bucketChatMeta = chatMeta;
-        await commitBucketChanges(true);
-
-        toastr.error('Copilot session file was corrupted and could not be recovered. Started a fresh session storage for this chat; the broken file was kept on disk for manual recovery.', EXT_DISPLAY, { timeOut: 15000 });
-        return;
-    }
-
-    _currentSessionFileId = targetFileId;
-    _bucketChatId = chatId;
-    _bucketChatMeta = chatMeta;
-    if (payload && payload.bucket) {
-        _inMemoryBucket = payload.bucket;
-        if (!Array.isArray(_inMemoryBucket.sessions)) _inMemoryBucket.sessions = [];
-        _dbgAdd('STORAGE_BUCKET_LOADED', { charId, chatId, fileId: targetFileId, sessionCount: _inMemoryBucket.sessions.length });
-    } else {
-        _inMemoryBucket = { activeSessionId: null, sessions: [] };
-        _dbgAdd('STORAGE_BUCKET_LAZY_EMPTY', { charId, chatId, fileId: targetFileId });
-    }
+    return syncContextBucket({
+        forceReset,
+        getSettingsFn: getSettings,
+        saveSettingsFn: saveSettings,
+    });
 }
 
 export async function commitBucketChanges(force = false) {
-    let fileName = _currentSessionFileId;
-    if (!fileName) {
-        // Lazy allocation: never create a server file or touch chatMetadata until the bucket
-        // actually has meaningful user content (messages, explicit session, overrides, preset).
-        if (!_bucketChatId || !_bucketChatMeta || !_isBucketMeaningful(_inMemoryBucket)) return false;
-        fileName = _newSessionFileId();
-        _currentSessionFileId = fileName;
-        _bucketChatMeta.st_copilot = { format: 'v4', file_id: fileName, chat_id: _bucketChatId };
-        _persistChatMetadata(SillyTavern.getContext());
-    }
-
-    const snapshot = JSON.parse(JSON.stringify(_inMemoryBucket));
-    
-    const payloadToSave = {
-        _version: 4,
-        chat_id_reference: _bucketChatId,
-        updated_at: Date.now(),
-        bucket: snapshot
-    };
-
-    if (force) {
-        const existing = _saveQueue.get(fileName);
-        if (existing) clearTimeout(existing.timer);
-        _saveQueue.delete(fileName);
-        
-        const success = await saveSessionFile(fileName, payloadToSave);
-        if (!success) _dbgAdd('STORAGE_WRITE_FAILED', { fileName });
-        return success;
-    } else {
-        const existing = _saveQueue.get(fileName);
-        if (existing) clearTimeout(existing.timer);
-
-        const timer = setTimeout(() => {
-            _saveQueue.delete(fileName);
-            saveSessionFile(fileName, payloadToSave);
-        }, 1000);
-
-        _saveQueue.set(fileName, { timer, payload: payloadToSave });
-        return true;
-    }
+    return commitActiveSessionChanges(force);
 }
 
 export function saveSessionsToMetadata() {
-    commitBucketChanges();
+    commitActiveSessionChanges(false);
 }
 
 export function getChatBucket() {
-    return _inMemoryBucket;
+    return getActiveViewBucket();
 }
 
 // ─── Session Helpers ─────────────────────────────────────────────────────────
@@ -716,24 +463,9 @@ export function getChatBucket() {
 export function genId(prefix) { return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`; }
 
 export function createSession(name, isTemporary = false, recordStats = true) {
-    const bucket = getChatBucket();
-    const id = genId('sess');
-    const sess = { id, name: name || `Session ${bucket.sessions.length + 1}`, created: Date.now(), messages: [], isTemporary };
-    if (recordStats) sess._explicit = true;
-    
+    const sess = createCentralSession(name, isTemporary, !!recordStats);
     if (recordStats) {
-        const prev = bucket.sessions.find(s => s.id === bucket.activeSessionId);
-        if (prev && prev.isTemporary) {
-            bucket.sessions = bucket.sessions.filter(s => s.id !== prev.id);
-        }
-    }
-
-    bucket.sessions.push(sess);
-    bucket.activeSessionId = id;
-    
-    if (recordStats) {
-        import('./features/feature-stats.js').then(m => m.recordStat(m.SM.sess));
-        saveSessionsToMetadata();
+        import('./features/feature-stats.js').then(m => m.recordStat(m.SM.sess)).catch(() => {});
     }
     _dbgAdd('SESSION_CREATED', { id: sess.id, name: sess.name, isTemporary, explicit: !!recordStats });
     return sess;
@@ -751,10 +483,15 @@ export function getActiveSession(autoCreate = true) {
 
 export function setActiveSession(sessionId) {
     const bucket = getChatBucket();
-    if (!bucket.sessions.find(s => s.id === sessionId)) return;
+    const found = bucket.sessions.find(s => s.id === sessionId);
+    if (!found) {
+        // Load asynchronously from central v5 registry if not in the active view bucket yet.
+        loadAndActivateSession(sessionId);
+        return;
+    }
     const prev = bucket.sessions.find(s => s.id === bucket.activeSessionId);
     if (prev && prev.isTemporary && prev.id !== sessionId) {
-        bucket.sessions = bucket.sessions.filter(s => s.id !== prev.id);
+        deleteSessionSync(prev.id);
     }
     bucket.activeSessionId = sessionId;
     saveSessionsToMetadata();
@@ -763,27 +500,9 @@ export function setActiveSession(sessionId) {
 
 export function deleteCurrentSession() {
     const bucket = getChatBucket();
-    if (!bucket.sessions.length) return getActiveSession(false);
-    const deletedId = bucket.activeSessionId;
-    bucket.sessions = bucket.sessions.filter(s => s.id !== bucket.activeSessionId);
-    bucket.activeSessionId = bucket.sessions.length ? bucket.sessions[bucket.sessions.length - 1].id : null;
-    _dbgAdd('SESSION_DELETED', { id: deletedId });
-
-    if (!bucket.sessions.length && _currentSessionFileId) {
-        const oldFileId = _currentSessionFileId;
-        const queued = _saveQueue.get(oldFileId);
-        if (queued) { clearTimeout(queued.timer); _saveQueue.delete(oldFileId); }
-        _currentSessionFileId = null;
-        if (_bucketChatMeta?.st_copilot) {
-            delete _bucketChatMeta.st_copilot;
-            _persistChatMetadata(SillyTavern.getContext());
-        }
-        deleteSessionFile(oldFileId);
-        return null;
-    }
-
-    saveSessionsToMetadata();
-    return getActiveSession(false);
+    if (!bucket.sessions.length || !bucket.activeSessionId) return getActiveSession(false);
+    const { nextSession } = deleteSessionSync(bucket.activeSessionId);
+    return nextSession;
 }
 
 export function getCurrentSession() {
@@ -888,11 +607,10 @@ import { showCustomDialog, escHtml } from './utils/util-dom.js';
 export function exportCurrentSession() {
     try {
         const sess = getCurrentSession();
-        const { charId, chatId } = getBindingKey();
         const ctx = SillyTavern.getContext();
-        const charName = ctx.characters?.[ctx.characterId]?.name || 'unknown';
+        const charName = ctx.characters?.[ctx.characterId]?.name || 'workspace';
         const exportData = {
-            version: 1,
+            version: 2,
             exported: new Date().toISOString(),
             charName,
             session: JSON.parse(JSON.stringify(sess)),
@@ -925,16 +643,20 @@ export function importSession(onSuccessCallback) {
             const ok = await showCustomDialog({
                 type: 'confirm',
                 title: 'Import Session',
-                message: `Import session "${data.session.name || 'unnamed'}"${data.charName ? ` (from ${data.charName})` : ''}? It will be added to the current chat metadata.`,
+                message: `Import session "${data.session.name || 'unnamed'}"${data.charName ? ` (from ${data.charName})` : ''}? It will be added to your centralized session library.`,
             });
             if (!ok) return;
-            const bucket = getChatBucket();
-            const imported = { ...data.session, id: genId('sess'), name: `${data.session.name || 'Imported'} (imported)` };
-            imported.isTemporary = false;
-            bucket.sessions.push(imported);
-            bucket.activeSessionId = imported.id;
-            saveSessionsToMetadata();
-            toastr.success(`Session "${escHtml(imported.name)}" imported.`, EXT_DISPLAY);
+            const created = createCentralSession(`${data.session.name || 'Imported'} (imported)`, false, true);
+            created.messages = Array.isArray(data.session.messages) ? data.session.messages : [];
+            if (data.session.overrides) created.overrides = data.session.overrides;
+            if (data.session.workspace) created.workspace = data.session.workspace;
+            if (Array.isArray(data.session.starredIds)) created.starredIds = [...data.session.starredIds];
+            if (data.session.links) {
+                for (const ch of (data.session.links.characters || [])) linkEntityToSession(created, 'character', ch);
+                for (const lb of (data.session.links.lorebooks || [])) linkEntityToSession(created, 'lorebook', lb);
+            }
+            await commitActiveSessionChanges(true);
+            toastr.success(`Session "${escHtml(created.name)}" imported.`, EXT_DISPLAY);
             if (onSuccessCallback) onSuccessCallback();
         } catch (e) {
             toastr.error(`Import failed: ${e.message}`, EXT_DISPLAY);
@@ -995,8 +717,10 @@ export function getSessionFavKey() {
 export function getStarredMessages() {
     const s = getSettings();
     const key = getSessionFavKey();
-    if (!s.starredMessages[key]) s.starredMessages[key] = [];
-    return s.starredMessages[key];
+    const legacy = Array.isArray(s.starredMessages?.[key]) ? s.starredMessages[key] : [];
+    const sess = getActiveSession(false);
+    const sessStars = Array.isArray(sess?.starredIds) ? sess.starredIds : [];
+    return [...new Set([...legacy, ...sessStars])];
 }
 
 export function isMessageStarred(msgId) {
@@ -1006,11 +730,38 @@ export function isMessageStarred(msgId) {
 export function toggleStarMessage(msgId) {
     const s = getSettings();
     const key = getSessionFavKey();
-    if (!s.starredMessages[key]) s.starredMessages[key] = [];
-    const arr = s.starredMessages[key];
-    const idx = arr.indexOf(msgId);
-    if (idx >= 0) arr.splice(idx, 1);
-    else arr.push(msgId);
-    saveSettings();
-    return idx < 0; // true = now starred
+    const sess = getActiveSession(false);
+    const currentlyStarred = isMessageStarred(msgId);
+
+    if (currentlyStarred) {
+        if (Array.isArray(s.starredMessages?.[key])) {
+            s.starredMessages[key] = s.starredMessages[key].filter(id => id !== msgId);
+            saveSettings();
+        }
+        if (sess && Array.isArray(sess.starredIds)) {
+            sess.starredIds = sess.starredIds.filter(id => id !== msgId);
+            saveSessionsToMetadata();
+        }
+        return false;
+    }
+
+    if (sess) {
+        if (!Array.isArray(sess.starredIds)) sess.starredIds = [];
+        if (!sess.starredIds.includes(msgId)) sess.starredIds.push(msgId);
+        sess._explicit = true;
+        saveSessionsToMetadata();
+    } else {
+        if (!s.starredMessages[key]) s.starredMessages[key] = [];
+        s.starredMessages[key].push(msgId);
+        saveSettings();
+    }
+    return true;
+}
+
+export function togglePinActiveSession() {
+    const sess = getCurrentSession();
+    if (!sess) return false;
+    const next = !sess.isPinned;
+    setSessionPinned(sess.id, next);
+    return next;
 }

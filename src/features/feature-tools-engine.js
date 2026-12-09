@@ -3,6 +3,8 @@ import { getSettings, getCurrentSession, getEffectiveSettings } from '../session
 import { getSessionPreset, readPresetItems } from './feature-preset-engine.js';
 import { _ensureWrapped } from '../utils/util-text.js';
 import { getCharInfo, getTagsForCharacter } from '../utils/util-st.js';
+import { getWorldNames, getAllCharacters, getRequestHeaders } from '../core/st-bridge.js';
+import { getWorkspaceLorebookNames, getWorkspaceCharacterEntities, getCharacterBoundLorebooks } from '../core/workspace.js';
 import { fetchWorldInfoBook, getDisplayName, getActiveLorebookNames, wiEntriesToArray, isEntryOutlet, getEntryOutletName, getBookSourceType } from './feature-lorebook-engine.js';
 import { getEffectiveCardGuideMode, getCardCraftGuideText, resolveCharacterByName, getCharFieldValue } from './feature-character-engine.js';
 import { listPersonas, getPersona } from './persona-engine.js';
@@ -102,9 +104,11 @@ export async function executeTool(toolName, toolInput) {
         }
         case 'list_lorebooks':
         case 'get_lorebooks': {
-            const activeBooks = getActiveLorebookNames();
+            const activeSet = new Set(getActiveLorebookNames());
+            const wsBooks = getWorkspaceLorebookNames();
+            const combined = [...new Set([...activeSet, ...wsBooks])];
             const books = [];
-            for (const name of activeBooks) {
+            for (const name of combined) {
                 const data = await fetchWorldInfoBook(name).catch(() => null);
                 const entries = data ? wiEntriesToArray(data) : [];
                 let enabledCount = 0, disabledCount = 0, constantCount = 0, outletCount = 0;
@@ -117,7 +121,8 @@ export async function executeTool(toolName, toolInput) {
                 books.push({
                     name,
                     displayName: getDisplayName(name),
-                    source: getBookSourceType(name),
+                    source: activeSet.has(name) ? getBookSourceType(name) : 'workspace',
+                    inWorkspace: wsBooks.includes(name),
                     entryCount: entries.length,
                     enabledCount,
                     disabledCount,
@@ -128,16 +133,70 @@ export async function executeTool(toolName, toolInput) {
             return {
                 books,
                 total: books.length,
-                note: 'Use list_lorebook_entries or search_lorebook_entries to inspect entries without loading raw JSON.',
+                note: 'Use list_all_lorebooks to discover unbound installed books, or list_lorebook_entries / search_lorebook_entries to inspect entries.',
+            };
+        }
+        case 'list_all_lorebooks': {
+            let diskNames = getWorldNames();
+            if (!diskNames.length) {
+                try {
+                    const res = await fetch('/api/worldinfo/list', {
+                        method: 'POST',
+                        headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+                        body: '{}',
+                    });
+                    if (res.ok) {
+                        const listData = await res.json();
+                        if (Array.isArray(listData)) diskNames = listData;
+                    }
+                } catch (_) {}
+            }
+            const activeSet = new Set(getActiveLorebookNames());
+            const wsSet = new Set(getWorkspaceLorebookNames());
+            const allNames = [...new Set([...diskNames, ...activeSet, ...wsSet])].sort((a, b) => String(a).localeCompare(String(b)));
+
+            // Map bound characters for each lorebook
+            const boundByBook = new Map();
+            for (const c of getAllCharacters()) {
+                if (!c?.name) continue;
+                const { primary, extra } = getCharacterBoundLorebooks(c);
+                if (primary) {
+                    if (!boundByBook.has(primary)) boundByBook.set(primary, []);
+                    boundByBook.get(primary).push(`${c.name} (primary)`);
+                }
+                for (const ex of extra) {
+                    if (!boundByBook.has(ex)) boundByBook.set(ex, []);
+                    boundByBook.get(ex).push(`${c.name} (extra)`);
+                }
+            }
+
+            const lq = String(toolInput?.query || '').trim().toLowerCase();
+            const filtered = allNames.filter(n => !lq || String(n).toLowerCase().includes(lq) || getDisplayName(n).toLowerCase().includes(lq));
+            const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
+            const limit = Math.min(200, Math.max(1, Math.floor(Number(toolInput?.limit) || 50)));
+            const page = filtered.slice(offset, offset + limit);
+
+            return {
+                total: filtered.length,
+                offset,
+                limit,
+                hasMore: offset + page.length < filtered.length,
+                books: page.map(name => ({
+                    name,
+                    displayName: getDisplayName(name),
+                    isActive: activeSet.has(name),
+                    inWorkspace: wsSet.has(name),
+                    boundCharacters: boundByBook.get(name) || [],
+                })),
             };
         }
         case 'list_lorebook_entries': {
-            const activeBooks = getActiveLorebookNames();
+            const knownBooks = [...new Set([...getActiveLorebookNames(), ...getWorkspaceLorebookNames(), ...getWorldNames()])];
             const requested = String(toolInput?.book_name || '').trim();
-            const bookName = activeBooks.find(n => n === requested || getDisplayName(n) === requested)
-                || activeBooks.find(n => n.toLowerCase() === requested.toLowerCase() || getDisplayName(n).toLowerCase() === requested.toLowerCase())
+            const bookName = knownBooks.find(n => n === requested || getDisplayName(n) === requested)
+                || knownBooks.find(n => n.toLowerCase() === requested.toLowerCase() || getDisplayName(n).toLowerCase() === requested.toLowerCase())
                 || requested;
-            if (!bookName) return { error: 'book_name is required. Call list_lorebooks first.' };
+            if (!bookName) return { error: 'book_name is required. Call list_lorebooks or list_all_lorebooks first.' };
             const data = await fetchWorldInfoBook(bookName).catch(() => null);
             if (!data) return { error: `Lorebook "${requested}" not found.` };
 
@@ -199,7 +258,16 @@ export async function executeTool(toolName, toolInput) {
         }
         case 'search_lorebook_entries':
         case 'search_lorebook_entry': {
-            const activeBooks = getActiveLorebookNames();
+            const targetBook = toolInput?.book_name ? String(toolInput.book_name).trim() : '';
+            const scopeBooks = [...new Set([...getActiveLorebookNames(), ...getWorkspaceLorebookNames()])];
+            const allKnown = [...new Set([...scopeBooks, ...getWorldNames()])];
+
+            let booksToSearch = scopeBooks;
+            if (targetBook) {
+                const matched = allKnown.filter(b => b.toLowerCase().includes(targetBook.toLowerCase()) || getDisplayName(b).toLowerCase().includes(targetBook.toLowerCase()));
+                booksToSearch = matched.length ? matched : [targetBook];
+            }
+
             const rawQueries = Array.isArray(toolInput?.queries)
                 ? toolInput.queries
                 : (Array.isArray(toolInput?.query) ? toolInput.query : [toolInput?.query || '']);
@@ -214,7 +282,6 @@ export async function executeTool(toolName, toolInput) {
                     return { type: 'text', lq: s.toLowerCase() };
                 });
 
-            const targetBook = toolInput?.book_name;
             const searchIn = toolInput?.search_in || 'all';
             const filter = String(toolInput?.filter || 'all').toLowerCase();
             const onlyConstant = !!toolInput?.only_constant || filter === 'constant';
@@ -224,8 +291,7 @@ export async function executeTool(toolName, toolInput) {
             const snippetChars = Math.min(400, Math.max(40, Math.floor(Number(toolInput?.snippet_chars) || 160)));
 
             const matches = [];
-            for (const bookName of activeBooks) {
-                if (targetBook && !bookName.toLowerCase().includes(String(targetBook).toLowerCase()) && !getDisplayName(bookName).toLowerCase().includes(String(targetBook).toLowerCase())) continue;
+            for (const bookName of booksToSearch) {
                 const data = await fetchWorldInfoBook(bookName).catch(() => null);
                 if (!data) continue;
                 for (const entry of wiEntriesToArray(data)) {
@@ -295,10 +361,10 @@ export async function executeTool(toolName, toolInput) {
             };
         }
         case 'get_lorebook_entries': {
-            const activeBooks = getActiveLorebookNames();
+            const knownBooks = [...new Set([...getActiveLorebookNames(), ...getWorkspaceLorebookNames(), ...getWorldNames()])];
             const requested = String(toolInput?.book_name || '').trim();
-            const bookName = activeBooks.find(n => n === requested || getDisplayName(n) === requested)
-                || activeBooks.find(n => n.toLowerCase() === requested.toLowerCase() || getDisplayName(n).toLowerCase() === requested.toLowerCase())
+            const bookName = knownBooks.find(n => n === requested || getDisplayName(n) === requested)
+                || knownBooks.find(n => n.toLowerCase() === requested.toLowerCase() || getDisplayName(n).toLowerCase() === requested.toLowerCase())
                 || requested;
             if (!bookName) return { error: 'book_name is required.' };
             const rawUids = Array.isArray(toolInput?.uids) ? toolInput.uids : (toolInput?.uid !== undefined ? [toolInput.uid] : []);
@@ -351,27 +417,88 @@ export async function executeTool(toolName, toolInput) {
         case 'ask_user': {
             return { __ask_user: true, question: toolInput.question, context: toolInput.context };
         }
+        case 'list_all_characters': {
+            const allChars = getAllCharacters().filter(c => c && c.avatar);
+            const wsIds = new Set(getWorkspaceCharacterEntities().map(e => e.id));
+            const lq = String(toolInput?.query || '').trim().toLowerCase();
+            const tagFilter = String(toolInput?.tag || '').trim().toLowerCase();
+
+            const filtered = allChars.filter(c => {
+                const tags = getTagsForCharacter(c);
+                if (tagFilter && !tags.some(t => t.toLowerCase() === tagFilter || t.toLowerCase().includes(tagFilter))) {
+                    return false;
+                }
+                if (lq) {
+                    const d = c.data || {};
+                    const hay = [
+                        c.name || '',
+                        c.avatar || '',
+                        tags.join(' '),
+                        String(d.description || c.description || '').slice(0, 800),
+                        String(d.creator_notes || c.creatorcomment || '').slice(0, 400),
+                    ].join(' ').toLowerCase();
+                    if (!hay.includes(lq)) return false;
+                }
+                return true;
+            });
+
+            const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
+            const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 30)));
+            const page = filtered.slice(offset, offset + limit);
+
+            return {
+                total: filtered.length,
+                offset,
+                limit,
+                hasMore: offset + page.length < filtered.length,
+                characters: page.map(c => {
+                    const d = c.data || {};
+                    const tags = getTagsForCharacter(c);
+                    const { primary, extra } = getCharacterBoundLorebooks(c);
+                    const descLen = String(d.description || c.description || '').length;
+                    const persLen = String(d.personality || c.personality || '').length;
+                    const scenLen = String(d.scenario || c.scenario || '').length;
+                    const fmLen = String(d.first_mes || c.first_mes || '').length;
+                    return {
+                        name: c.name || '',
+                        avatar: c.avatar,
+                        tags,
+                        inWorkspace: wsIds.has(c.avatar),
+                        primaryLorebook: primary,
+                        extraLorebooks: extra,
+                        approxTokens: Math.ceil((descLen + persLen + scenLen + fmLen) / 3.5),
+                        fieldChars: { description: descLen, personality: persLen, scenario: scenLen, first_mes: fmLen },
+                    };
+                }),
+            };
+        }
         case 'get_card_fields':
         case 'get_char_info': {
             let charCtx = null;
             if (toolInput?.character) {
-                charCtx = resolveCharacterByName(toolInput.character);
+                charCtx = resolveCharacterByName(toolInput.character, null, { allowGlobal: true });
+                if (!charCtx) {
+                    return { error: `Character "${toolInput.character}" not found. Call list_all_characters to see installed cards.` };
+                }
             }
             if (!charCtx) {
-                charCtx = ctx.characters?.[ctx.characterId] || null;
+                charCtx = ctx.characters?.[ctx.characterId] || getWorkspaceCharacterEntities()[0]?.char || null;
             }
-            if (!charCtx) return { error: 'No matching active character.' };
+            if (!charCtx) return { error: 'No active or workspace character specified.' };
 
             const requestedFields = Array.isArray(toolInput?.fields) && toolInput.fields.length
                 ? toolInput.fields
                 : ['description', 'personality', 'scenario'];
+            const { primary, extra } = getCharacterBoundLorebooks(charCtx);
             const result = {
                 name: charCtx.name || '',
                 avatar: charCtx.avatar || '',
+                bound_lorebooks: { primary, extra },
             };
             const d = charCtx.data || {};
             for (const f of requestedFields) {
                 if (f === 'tags') result.tags = getTagsForCharacter(charCtx);
+                else if (f === 'lorebooks') result.lorebooks = { primary, extra };
                 else if (f === 'alternate_greetings') {
                     const arr = Array.isArray(d.alternate_greetings) ? d.alternate_greetings : [];
                     result.alternate_greetings = arr.map((text, idx) => ({ index: idx + 1, text }));

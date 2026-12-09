@@ -11,7 +11,13 @@
         </div>
         <div class="scp-char-body">
             <div class="scp-char-sidebar">
-                <div class="scp-char-sidebar-header">Participants</div>
+                <div class="scp-char-sidebar-tools">
+                    <div class="scp-mgr-scope-tabs" id="scp-char-scope-tabs">
+                        <button type="button" class="scp-mgr-scope-btn active" data-scope="session">In Session</button>
+                        <button type="button" class="scp-mgr-scope-btn" data-scope="all">All Cards</button>
+                    </div>
+                    <input type="text" id="scp-char-search" class="scp-mgr-search" placeholder="Filter characters…" autocomplete="off" spellcheck="false">
+                </div>
                 <div class="scp-char-list" id="scp-char-list">
                     <div class="scp-lb-loading">Loading…</div>
                 </div>
