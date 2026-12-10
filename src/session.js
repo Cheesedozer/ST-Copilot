@@ -5,6 +5,7 @@ import {
     KNOWN_DEFAULT_PROMPT_HASHES,
     CARD_REVIEW_QUICK_PROMPT,
     CANON_AUDIT_QUICK_PROMPT,
+    GRILL_ME_QUICK_PROMPT,
 } from './constants.js';
 import { _dbgAdd, _dbgDiffSettings } from './utils/util-debug.js';
 import { promptHash } from './utils/util-text.js';
@@ -115,6 +116,7 @@ export function getSettings() {
             { id: 'qp_d5', label: 'Next?', icon: '🎯', command: 'next', text: 'What are the most interesting directions the story could go next?' },
             { ...CARD_REVIEW_QUICK_PROMPT, command: 'card-review' },
             { ...CANON_AUDIT_QUICK_PROMPT },
+            { ...GRILL_ME_QUICK_PROMPT },
         ],
         quickPromptSets: {},
         activeQuickPromptSet: '',
@@ -176,6 +178,7 @@ export function getSettings() {
     _fillCharEditFields(s);
     _migrateCardReviewQuickPrompt(s);
     _migrateCanonAuditQuickPrompt(s);
+    _migrateGrillMeQuickPrompt(s);
     _migrateDefaultPrompts(s);
     _migrateNumericBindingKeys(s);
     return s;
@@ -219,6 +222,15 @@ function _migrateCanonAuditQuickPrompt(s) {
     if (!Array.isArray(s.quickPrompts)) return;
     if (!s.quickPrompts.some(q => q && q.id === CANON_AUDIT_QUICK_PROMPT.id)) {
         s.quickPrompts.push({ ...CANON_AUDIT_QUICK_PROMPT });
+    }
+}
+
+function _migrateGrillMeQuickPrompt(s) {
+    if (s.grillMeQPAdded) return;
+    s.grillMeQPAdded = true;
+    if (!Array.isArray(s.quickPrompts)) return;
+    if (!s.quickPrompts.some(q => q && q.id === GRILL_ME_QUICK_PROMPT.id)) {
+        s.quickPrompts.push({ ...GRILL_ME_QUICK_PROMPT });
     }
 }
 

@@ -216,6 +216,23 @@ First, use your tools (\`get_card_fields\`, \`list_lorebook_entries\`, \`get_lor
 Wait for my direction. Once I confirm which fixes to apply (or say "apply fixes"), propose all updates across the affected characters and lorebooks in one unified response.`,
   };
 
+  const GRILL_ME_QUICK_PROMPT = {
+      id: 'qp_grill_me',
+      label: 'Grill Me',
+      icon: '🔥',
+      command: 'grill-me',
+      text: `Interview me relentlessly about my creative concept until we reach a shared, airtight understanding. This works for any creative writing idea — a character, world/lorebook, faction, scenario, alternate greeting, relationship dynamic, or plot arc.
+
+How to run this interview:
+1. Check canon first: before asking about details that may already exist, inspect any attached characters, lorebooks, personas/Scenario Notes, or prior messages in this session using your read/search tools (\`get_card_fields\`, \`list_lorebook_entries\`, \`search_lorebook_entries\`, \`get_persona\`). Never ask questions already answered in canon, and flag any canon tensions if my new idea conflicts with established lore. (If no concept has been shared yet, make Question 1 asking what idea or rough spark I want to flesh out.)
+2. Walk the decision tree one question at a time: resolve upstream creative choices before downstream details (core premise & hook → character motivations, flaws & contradictions → stakes, costs & world rules → relationships, voice & tone → open gaps). Ask ONLY ONE focused question per turn, directly in your reply (do not use \`ask_user\`).
+3. Give concrete options + a recommendation: for each question, offer 2–4 numbered options, clearly mark your **(Recommended)** pick with a brief reason why, and invite me to reply with a number, remix options, or write my own direction.
+4. Push back candidly: constructively challenge vague hand-waving, weak motivations, flat tropes, missing stakes/costs, or unresolved contradictions rather than rubber-stamping every answer.
+5. Hold all edit blocks until we finish: do NOT output \`character-create\`, \`character-changes\`, \`lorebook-changes\`, \`persona-changes\`, or \`chat-changes\` blocks during the interview.
+
+When all key branches are resolved (or I say to wrap up), deliver a concise, structured **Concept Blueprint** summarizing every locked-in decision, then ask what I want to generate from it next (new or updated character card, lorebook entries, opening or alternate greeting, Scenario Note, Canon Memory, or keep as reference).`,
+  };
+
   const DEFAULT_CHAT_EDIT_DIRECTIVE = `<context>
 You can edit the main roleplay chat. Messages in \`<roleplay_context>\` appear as \`<msg index="N" role="user|assistant">\`; use those index numbers.
 </context>
@@ -2688,6 +2705,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
               { id: 'qp_d5', label: 'Next?', icon: '🎯', command: 'next', text: 'What are the most interesting directions the story could go next?' },
               { ...CARD_REVIEW_QUICK_PROMPT, command: 'card-review' },
               { ...CANON_AUDIT_QUICK_PROMPT },
+              { ...GRILL_ME_QUICK_PROMPT },
           ],
           quickPromptSets: {},
           activeQuickPromptSet: '',
@@ -2749,6 +2767,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       _fillCharEditFields(s);
       _migrateCardReviewQuickPrompt(s);
       _migrateCanonAuditQuickPrompt(s);
+      _migrateGrillMeQuickPrompt(s);
       _migrateDefaultPrompts(s);
       _migrateNumericBindingKeys(s);
       return s;
@@ -2792,6 +2811,15 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       if (!Array.isArray(s.quickPrompts)) return;
       if (!s.quickPrompts.some(q => q && q.id === CANON_AUDIT_QUICK_PROMPT.id)) {
           s.quickPrompts.push({ ...CANON_AUDIT_QUICK_PROMPT });
+      }
+  }
+
+  function _migrateGrillMeQuickPrompt(s) {
+      if (s.grillMeQPAdded) return;
+      s.grillMeQPAdded = true;
+      if (!Array.isArray(s.quickPrompts)) return;
+      if (!s.quickPrompts.some(q => q && q.id === GRILL_ME_QUICK_PROMPT.id)) {
+          s.quickPrompts.push({ ...GRILL_ME_QUICK_PROMPT });
       }
   }
 
@@ -25320,9 +25348,16 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           btn.addEventListener('click', () => {
               const input = document.getElementById('scp-input');
               if (!input) return;
-              input.value = qp.text;
+              const cur = (input.value || '').trim();
+              const isExistingQP = cur && prompts.some(p => (p?.text || '').trim() === cur);
+              if (cur && !isExistingQP && !cur.startsWith(qp.text.trim())) {
+                  input.value = `${qp.text}\n\n${cur}`;
+              } else {
+                  input.value = qp.text;
+              }
               autoResize(input);
               input.focus();
+              input.setSelectionRange(input.value.length, input.value.length);
               recordStat(SM.qp);
           });
           bar.appendChild(btn);

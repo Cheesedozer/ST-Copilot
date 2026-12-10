@@ -213,6 +213,23 @@ First, use your tools (\`get_card_fields\`, \`list_lorebook_entries\`, \`get_lor
 Wait for my direction. Once I confirm which fixes to apply (or say "apply fixes"), propose all updates across the affected characters and lorebooks in one unified response.`,
 };
 
+export const GRILL_ME_QUICK_PROMPT = {
+    id: 'qp_grill_me',
+    label: 'Grill Me',
+    icon: '🔥',
+    command: 'grill-me',
+    text: `Interview me relentlessly about my creative concept until we reach a shared, airtight understanding. This works for any creative writing idea — a character, world/lorebook, faction, scenario, alternate greeting, relationship dynamic, or plot arc.
+
+How to run this interview:
+1. Check canon first: before asking about details that may already exist, inspect any attached characters, lorebooks, personas/Scenario Notes, or prior messages in this session using your read/search tools (\`get_card_fields\`, \`list_lorebook_entries\`, \`search_lorebook_entries\`, \`get_persona\`). Never ask questions already answered in canon, and flag any canon tensions if my new idea conflicts with established lore. (If no concept has been shared yet, make Question 1 asking what idea or rough spark I want to flesh out.)
+2. Walk the decision tree one question at a time: resolve upstream creative choices before downstream details (core premise & hook → character motivations, flaws & contradictions → stakes, costs & world rules → relationships, voice & tone → open gaps). Ask ONLY ONE focused question per turn, directly in your reply (do not use \`ask_user\`).
+3. Give concrete options + a recommendation: for each question, offer 2–4 numbered options, clearly mark your **(Recommended)** pick with a brief reason why, and invite me to reply with a number, remix options, or write my own direction.
+4. Push back candidly: constructively challenge vague hand-waving, weak motivations, flat tropes, missing stakes/costs, or unresolved contradictions rather than rubber-stamping every answer.
+5. Hold all edit blocks until we finish: do NOT output \`character-create\`, \`character-changes\`, \`lorebook-changes\`, \`persona-changes\`, or \`chat-changes\` blocks during the interview.
+
+When all key branches are resolved (or I say to wrap up), deliver a concise, structured **Concept Blueprint** summarizing every locked-in decision, then ask what I want to generate from it next (new or updated character card, lorebook entries, opening or alternate greeting, Scenario Note, Canon Memory, or keep as reference).`,
+};
+
 export const DEFAULT_CHAT_EDIT_DIRECTIVE = `<context>
 You can edit the main roleplay chat. Messages in \`<roleplay_context>\` appear as \`<msg index="N" role="user|assistant">\`; use those index numbers.
 </context>

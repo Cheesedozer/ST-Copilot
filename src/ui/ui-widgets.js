@@ -27,9 +27,16 @@ export function renderQuickPromptsBar() {
         btn.addEventListener('click', () => {
             const input = document.getElementById('scp-input');
             if (!input) return;
-            input.value = qp.text;
+            const cur = (input.value || '').trim();
+            const isExistingQP = cur && prompts.some(p => (p?.text || '').trim() === cur);
+            if (cur && !isExistingQP && !cur.startsWith(qp.text.trim())) {
+                input.value = `${qp.text}\n\n${cur}`;
+            } else {
+                input.value = qp.text;
+            }
             autoResize(input);
             input.focus();
+            input.setSelectionRange(input.value.length, input.value.length);
             recordStat(SM.qp);
         });
         bar.appendChild(btn);
