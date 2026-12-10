@@ -2632,6 +2632,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           performanceMode: false,
           windowVisible: false,
           windowMode: 'floating',
+          chatMessageActionMode: 'bar',
           dockWidth: 420,
           sessionDropdownFilter: 'current',
           minimized: false,
@@ -3485,6 +3486,82 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       return Array.isArray(ctx.characters) ? ctx.characters : [];
   }
 
+  const PERSONA_APPENDICES_DEFAULT_SCOPE_KEY = '__default__';
+
+  /**
+   * Detect whether ST-Copilot is running inside SillyBunny (which supports native Persona Scenario Notes).
+   */
+  function isSillyBunnyHost() {
+      const ctx = getSTContext();
+      if (ctx.isSillyBunny === true) return true;
+      if (typeof window !== 'undefined' && (window.__isSillyBunny || window.SillyBunny)) return true;
+      if (typeof document !== 'undefined') {
+          if (
+              document.getElementById('persona_appendices_heading')
+              || document.getElementById('persona_appendices_list')
+              || document.querySelector('[data-sillybunny], .sb-conversation-shell')
+          ) {
+              return true;
+          }
+      }
+      return false;
+  }
+
+  /**
+   * True when running on SillyBunny OR when existing persona descriptors already contain Scenario Notes metadata.
+   */
+  function supportsPersonaScenarioNotes() {
+      if (isSillyBunnyHost()) return true;
+      const pu = getPowerUserSettings();
+      const descs = pu.persona_descriptions;
+      if (descs && typeof descs === 'object') {
+          for (const d of Object.values(descs)) {
+              if (d && typeof d === 'object' && (Array.isArray(d.appendices) || (d.activeAppendices && typeof d.activeAppendices === 'object'))) {
+                  return true;
+              }
+          }
+      }
+      return false;
+  }
+
+  /**
+   * Resolve SillyBunny's Scenario Note activation scope key (`selected_group || character.avatar || '__default__'`).
+   * When `targetCharacter` is supplied, resolves that character's avatar (or group ID) for cross-canon edits.
+   */
+  function getPersonaAppendixScopeKey(targetCharacter = null) {
+      const ctx = getSTContext();
+      if (targetCharacter) {
+          const clean = String(targetCharacter).trim();
+          if (clean === PERSONA_APPENDICES_DEFAULT_SCOPE_KEY || clean.toLowerCase() === 'default') {
+              return PERSONA_APPENDICES_DEFAULT_SCOPE_KEY;
+          }
+          const groups = Array.isArray(ctx.groups) ? ctx.groups : [];
+          const matchedGroup = groups.find(g => g && (String(g.id) === clean || String(g.name || '').toLowerCase() === clean.toLowerCase()));
+          if (matchedGroup?.id) return String(matchedGroup.id);
+
+          const resolved = resolveCharacterEntity(clean);
+          if (resolved?.avatar) return String(resolved.avatar);
+          return clean;
+      }
+
+      const groupId = ctx.groupId || (typeof window !== 'undefined' ? window.selected_group : null);
+      if (groupId) return String(groupId);
+
+      const activeChar = getActiveCharacter();
+      if (activeChar?.avatar) return String(activeChar.avatar);
+
+      return PERSONA_APPENDICES_DEFAULT_SCOPE_KEY;
+  }
+
+  async function emitPersonaUpdated(avatarId) {
+      const ctx = getSTContext();
+      const es = ctx.eventSource || (typeof window !== 'undefined' ? window.eventSource : null);
+      const et = ctx.event_types || (typeof window !== 'undefined' ? window.event_types : null) || {};
+      if (es && typeof es.emit === 'function') {
+          try { await es.emit(et.PERSONA_UPDATED || 'persona_updated', avatarId); } catch (_) {}
+      }
+  }
+
   async function refreshCharacter(avatar) {
       const ctx = getSTContext();
       let refreshed = false;
@@ -3858,11 +3935,13 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
   var stBridge = /*#__PURE__*/Object.freeze({
     __proto__: null,
+    PERSONA_APPENDICES_DEFAULT_SCOPE_KEY: PERSONA_APPENDICES_DEFAULT_SCOPE_KEY,
     bindLorebookToCharacter: bindLorebookToCharacter,
     createWorldInfoBook: createWorldInfoBook,
     createWorldInfoEntry: createWorldInfoEntry,
     deleteUserFile: deleteUserFile,
     deleteWorldInfoBook: deleteWorldInfoBook,
+    emitPersonaUpdated: emitPersonaUpdated,
     getActiveCharacter: getActiveCharacter,
     getActivePersonaId: getActivePersonaId,
     getAllCharacters: getAllCharacters,
@@ -3872,11 +3951,13 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
     getHostPersonasModule: getHostPersonasModule,
     getHostUtilsModule: getHostUtilsModule,
     getHostWorldInfoModule: getHostWorldInfoModule,
+    getPersonaAppendixScopeKey: getPersonaAppendixScopeKey,
     getPowerUserSettings: getPowerUserSettings,
     getRequestHeaders: getRequestHeaders,
     getSTContext: getSTContext,
     getWorldNames: getWorldNames,
     initHostModules: initHostModules,
+    isSillyBunnyHost: isSillyBunnyHost,
     loadWorldInfoBook: loadWorldInfoBook,
     readUserFile: readUserFile,
     refreshCharacter: refreshCharacter,
@@ -3884,6 +3965,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
     resolveCharacterEntity: resolveCharacterEntity,
     restoreCharacterLorebookBindings: restoreCharacterLorebookBindings,
     saveWorldInfoBook: saveWorldInfoBook$1,
+    supportsPersonaScenarioNotes: supportsPersonaScenarioNotes,
     uploadUserFile: uploadUserFile
   });
 
@@ -7092,12 +7174,57 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       return new Blob([buf], { type: mime });
   }
 
+  let _noteIdSeq = 0;
+  function createScenarioNoteId(name = 'appendix') {
+      const slug = String(name || 'appendix')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 48) || 'appendix';
+      _noteIdSeq = (_noteIdSeq + 1) % 1000;
+      return `${slug}-${Date.now()}${_noteIdSeq ? `-${_noteIdSeq}` : ''}`;
+  }
+
+  function _normalizeAppendicesList(rawList) {
+      if (!Array.isArray(rawList)) return [];
+      const usedIds = new Set();
+      return rawList.map((item, idx) => {
+          const name = String(item?.name || `Scenario Note ${idx + 1}`).trim() || `Scenario Note ${idx + 1}`;
+          const fallbackId = `${createScenarioNoteId(name)}-${idx}`;
+          let id = String(item?.id || fallbackId).trim() || fallbackId;
+          while (usedIds.has(id)) id = `${id}-${idx}`;
+          usedIds.add(id);
+          return {
+              id,
+              name,
+              description: String(item?.description ?? ''),
+          };
+      });
+  }
+
+  function _normalizeActiveAppendicesMap(rawMap, validIds = null) {
+      const out = {};
+      if (rawMap && typeof rawMap === 'object' && !Array.isArray(rawMap)) {
+          for (const [scopeKey, ids] of Object.entries(rawMap)) {
+              if (!Array.isArray(ids)) continue;
+              const cleanScope = String(scopeKey || PERSONA_APPENDICES_DEFAULT_SCOPE_KEY);
+              out[cleanScope] = ids
+                  .map(String)
+                  .filter((id, i, arr) => id && arr.indexOf(id) === i && (!validIds || validIds.has(id)));
+          }
+      }
+      return out;
+  }
+
   function _normalizeDescObj(raw) {
       if (typeof raw === 'string') {
           return { description: raw, position: 0, depth: 2, role: 0, lorebook: '', title: '', connections: [] };
       }
       if (raw && typeof raw === 'object') {
-          return {
+          // Preserve unknown host fields (e.g., SillyBunny appendices, activeAppendices, future keys)
+          const base = _deepClone(raw);
+          const normalized = {
+              ...base,
               description: String(raw.description || ''),
               position: raw.position ?? 0,
               depth: raw.depth ?? 2,
@@ -7106,8 +7233,146 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
               title: String(raw.title || ''),
               connections: Array.isArray(raw.connections) ? _deepClone(raw.connections) : [],
           };
+          if (Array.isArray(raw.appendices)) {
+              normalized.appendices = _normalizeAppendicesList(raw.appendices);
+              const validIds = new Set(normalized.appendices.map(a => a.id));
+              if (raw.activeAppendices && typeof raw.activeAppendices === 'object') {
+                  normalized.activeAppendices = _normalizeActiveAppendicesMap(raw.activeAppendices, validIds);
+              }
+          } else if (raw.activeAppendices && typeof raw.activeAppendices === 'object') {
+              normalized.activeAppendices = _normalizeActiveAppendicesMap(raw.activeAppendices, null);
+          }
+          return normalized;
       }
       return { description: '', position: 0, depth: 2, role: 0, lorebook: '', title: '', connections: [] };
+  }
+
+  function _getLegacyActiveIds(avatarId) {
+      const ctx = getSTContext();
+      const meta = ctx.chatMetadata?.persona_appendices;
+      if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return [];
+      return Array.isArray(meta[avatarId]) ? meta[avatarId].map(String) : [];
+  }
+
+  function _getActiveAppendixIdsForDesc(avatarId, descObj, scopeKey = null) {
+      const key = scopeKey || getPersonaAppendixScopeKey();
+      const notes = Array.isArray(descObj?.appendices) ? descObj.appendices : [];
+      const validIds = new Set(notes.map(n => n.id));
+      const selections = (descObj?.activeAppendices && typeof descObj.activeAppendices === 'object')
+          ? descObj.activeAppendices
+          : {};
+      const rawIds = Object.prototype.hasOwnProperty.call(selections, key)
+          ? (Array.isArray(selections[key]) ? selections[key] : [])
+          : _getLegacyActiveIds(avatarId);
+      return rawIds.map(String).filter((id, idx, arr) => validIds.has(id) && arr.indexOf(id) === idx);
+  }
+
+  /**
+   * Retrieve structured SillyBunny Scenario Notes (appendices) and per-scope active status for a persona.
+   */
+  function getPersonaScenarioNotes(identifier = null, { targetCharacter = null } = {}) {
+      const ctx = getSTContext();
+      const pu = getPowerUserSettings();
+      const avatarId = resolvePersonaAvatarId(identifier);
+      const scopeKey = getPersonaAppendixScopeKey(targetCharacter);
+      if (!avatarId) {
+          return {
+              avatarId: null,
+              name: ctx.name1 || 'User',
+              baseDescription: '',
+              scopeKey,
+              notes: [],
+              activeIds: [],
+              activeNotes: [],
+              inactiveNotes: [],
+          };
+      }
+      const activeAvatar = getActivePersonaId();
+      const name = pu.personas?.[avatarId] || (avatarId === activeAvatar ? (ctx.name1 || avatarId) : avatarId.replace(/\.[^/.]+$/, ''));
+      const d = _normalizeDescObj(pu.persona_descriptions?.[avatarId]);
+      const notes = Array.isArray(d.appendices) ? d.appendices : [];
+      const activeIds = _getActiveAppendixIdsForDesc(avatarId, d, scopeKey);
+      const activeSet = new Set(activeIds);
+      const annotated = notes.map(n => ({
+          id: n.id,
+          name: n.name,
+          description: n.description,
+          isActive: activeSet.has(n.id),
+      }));
+      const activeNotes = annotated.filter(n => n.isActive);
+      const inactiveNotes = annotated.filter(n => !n.isActive);
+      return {
+          avatarId,
+          name,
+          baseDescription: d.description || '',
+          scopeKey,
+          notes: annotated,
+          activeIds,
+          activeNotes,
+          inactiveNotes,
+      };
+  }
+
+  /**
+   * Compose the effective persona description matching SillyBunny's `composePersonaDescription(avatarId)`:
+   * base description followed by active Scenario Notes wrapped as `(Note Name)\nNote text`.
+   */
+  function composePersonaDescription(avatarId = null, scopeKey = null) {
+      const pu = getPowerUserSettings();
+      const resolvedId = resolvePersonaAvatarId(avatarId);
+      if (!resolvedId) return '';
+      const d = _normalizeDescObj(pu.persona_descriptions?.[resolvedId]);
+      const chunks = [];
+      const baseDesc = String(d.description || '').trim();
+      if (baseDesc) chunks.push(baseDesc);
+
+      const activeIds = new Set(_getActiveAppendixIdsForDesc(resolvedId, d, scopeKey));
+      const notes = Array.isArray(d.appendices) ? d.appendices : [];
+      for (const note of notes) {
+          if (!activeIds.has(note.id)) continue;
+          const body = String(note.description || '').trim();
+          if (body) chunks.push(`(${note.name})\n${body}`);
+      }
+      return chunks.join('\n\n');
+  }
+
+  /**
+   * Build the structured `<user_persona>` XML block separating base persona description,
+   * active Scenario Notes (full text), and inactive Scenario Notes (compact title-only index).
+   */
+  function buildStructuredUserPersonaXml(identifier = null, fallbackText = '') {
+      const ctx = getSTContext();
+      const info = getPersonaScenarioNotes(identifier);
+      const displayName = info.name || ctx.name1 || 'User';
+      const baseDesc = String(info.baseDescription || '').trim();
+      const hasNotes = info.notes.length > 0;
+
+      if (!hasNotes) {
+          const body = baseDesc || String(fallbackText || '').trim();
+          const inner = body ? `<base_description>\n${body}\n</base_description>` : '';
+          return inner
+              ? `<user_persona name="${escHtml(displayName)}">\n${inner}\n</user_persona>`
+              : `<user_persona name="${escHtml(displayName)}">\n</user_persona>`;
+      }
+
+      const sections = [];
+      if (baseDesc) {
+          sections.push(`<base_description>\n${baseDesc}\n</base_description>`);
+      }
+      if (info.activeNotes.length) {
+          const activeXml = info.activeNotes.map(n =>
+              `  <scenario_note id="${escHtml(n.id)}" name="${escHtml(n.name)}">\n${n.description}\n  </scenario_note>`
+          ).join('\n');
+          sections.push(`<active_scenario_notes scope="${escHtml(info.scopeKey)}">\n${activeXml}\n</active_scenario_notes>`);
+      }
+      if (info.inactiveNotes.length) {
+          const idxLines = info.inactiveNotes.map(n =>
+              `  - "${n.name}" (id="${n.id}", ${n.description.length} chars) — call \`get_persona\` to read full text`
+          ).join('\n');
+          sections.push(`<inactive_scenario_notes>\n${idxLines}\n</inactive_scenario_notes>`);
+      }
+
+      return `<user_persona name="${escHtml(displayName)}">\n${sections.join('\n\n')}\n</user_persona>`;
   }
 
   function _savePowerUser() {
@@ -7122,7 +7387,8 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       const activeId = getActivePersonaId();
       if (!activeId || activeId !== avatarId) return;
 
-      pu.persona_description = descObj.description;
+      const hasNotes = Array.isArray(descObj?.appendices) && descObj.appendices.length > 0;
+      pu.persona_description = hasNotes ? composePersonaDescription(avatarId) : descObj.description;
       pu.persona_description_position = descObj.position;
       pu.persona_description_depth = descObj.depth;
       pu.persona_description_role = descObj.role;
@@ -7132,12 +7398,18 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           try { ctx.name1 = name; } catch (_) {}
       }
 
+      if (typeof document !== 'undefined') {
+          const previewEl = document.getElementById('persona_effective_description_preview');
+          if (previewEl) previewEl.textContent = pu.persona_description || '[No description]';
+      }
+
       const hostMod = getHostPersonasModule();
       try { hostMod?.setPersonaDescription?.(); } catch (_) {}
+      emitPersonaUpdated(avatarId);
   }
 
   /**
-   * List all configured personas with summary metadata, active indicator, and chat/character locks.
+   * List all configured personas with summary metadata, active indicator, Scenario Notes counts, and chat/character locks.
    */
   function listPersonas() {
       const ctx = getSTContext();
@@ -7146,6 +7418,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       const descsMap = pu.persona_descriptions && typeof pu.persona_descriptions === 'object' ? pu.persona_descriptions : {};
       const activeAvatar = getActivePersonaId();
       const chatLockedAvatar = ctx.chatMetadata?.persona || null;
+      const scopeKey = getPersonaAppendixScopeKey();
 
       const allIds = new Set([...Object.keys(personasMap), ...Object.keys(descsMap)]);
       if (activeAvatar) allIds.add(activeAvatar);
@@ -7155,7 +7428,9 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           const name = personasMap[avatarId] || (avatarId === activeAvatar ? (ctx.name1 || avatarId) : avatarId.replace(/\.[^/.]+$/, ''));
           const d = _normalizeDescObj(descsMap[avatarId]);
           const descText = d.description || (avatarId === activeAvatar ? (pu.persona_description || '') : '');
-          personas.push({
+          const notes = Array.isArray(d.appendices) ? d.appendices : [];
+          const activeIds = _getActiveAppendixIdsForDesc(avatarId, d, scopeKey);
+          const item = {
               avatarId,
               name,
               title: d.title || '',
@@ -7170,12 +7445,20 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
               isActive: avatarId === activeAvatar,
               isChatLocked: avatarId === chatLockedAvatar,
               connectionsCount: d.connections.length,
-          });
+          };
+          if (notes.length > 0 || supportsPersonaScenarioNotes()) {
+              item.scenarioNotesCount = notes.length;
+              item.activeScenarioNotesCount = activeIds.length;
+              item.scenarioNoteNames = notes.map(n => n.name);
+          }
+          personas.push(item);
       }
 
       return {
           activeAvatar: activeAvatar || null,
           chatLockedAvatar,
+          currentScopeKey: scopeKey,
+          supportsScenarioNotes: supportsPersonaScenarioNotes(),
           total: personas.length,
           personas,
       };
@@ -7219,11 +7502,16 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       const chatLockedAvatar = ctx.chatMetadata?.persona || null;
       const name = pu.personas?.[avatarId] || (avatarId === activeAvatar ? (ctx.name1 || avatarId) : avatarId.replace(/\.[^/.]+$/, ''));
       const d = _normalizeDescObj(pu.persona_descriptions?.[avatarId]);
-      if (!d.description && avatarId === activeAvatar && pu.persona_description) {
+      if (!d.description && avatarId === activeAvatar && pu.persona_description && !(Array.isArray(d.appendices) && d.appendices.length)) {
           d.description = String(pu.persona_description);
       }
 
-      return {
+      const scopeKey = getPersonaAppendixScopeKey();
+      const notes = Array.isArray(d.appendices) ? d.appendices : [];
+      const activeIds = _getActiveAppendixIdsForDesc(avatarId, d, scopeKey);
+      const activeSet = new Set(activeIds);
+
+      const out = {
           avatarId,
           name,
           title: d.title,
@@ -7238,6 +7526,19 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           isActive: avatarId === activeAvatar,
           isChatLocked: avatarId === chatLockedAvatar,
       };
+
+      if (notes.length > 0 || supportsPersonaScenarioNotes()) {
+          out.currentScopeKey = scopeKey;
+          out.activeAppendixIds = activeIds;
+          out.appendices = notes.map(n => ({
+              id: n.id,
+              name: n.name,
+              description: n.description,
+              isActive: activeSet.has(n.id),
+          }));
+      }
+
+      return out;
   }
 
   /**
@@ -7329,6 +7630,33 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       };
   }
 
+  function _findScenarioNote(notes, identifier) {
+      if (!Array.isArray(notes) || !notes.length || !identifier) return null;
+      const raw = String(identifier).trim();
+      if (!raw) return null;
+      let found = notes.find(n => n.id === raw);
+      if (found) return found;
+      found = notes.find(n => n.name === raw);
+      if (found) return found;
+      const lower = raw.toLowerCase();
+      found = notes.find(n => String(n.id || '').toLowerCase() === lower || String(n.name || '').trim().toLowerCase() === lower);
+      if (found) return found;
+      const partials = notes.filter(n => String(n.name || '').toLowerCase().includes(lower));
+      return partials.length === 1 ? partials[0] : null;
+  }
+
+  function _ensureAppendicesState(descObj, avatarId, scopeKey) {
+      if (!Array.isArray(descObj.appendices)) descObj.appendices = [];
+      if (!descObj.activeAppendices || typeof descObj.activeAppendices !== 'object' || Array.isArray(descObj.activeAppendices)) {
+          descObj.activeAppendices = {};
+      }
+      if (scopeKey && !Object.prototype.hasOwnProperty.call(descObj.activeAppendices, scopeKey)) {
+          const validIds = new Set(descObj.appendices.map(n => n.id));
+          const legacy = _getLegacyActiveIds(avatarId).filter(id => validIds.has(id));
+          descObj.activeAppendices[scopeKey] = legacy;
+      }
+  }
+
   /**
    * Edit an existing persona with pre-write backup for 1-click Undo.
    * Syncs live active-persona mirrors when editing the active persona.
@@ -7355,10 +7683,13 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
       const origName = pu.personas[avatarId] ?? (avatarId === getActivePersonaId() ? (ctx.name1 || '') : '');
       const origDesc = _normalizeDescObj(pu.persona_descriptions[avatarId]);
-      if (!origDesc.description && avatarId === getActivePersonaId() && pu.persona_description) {
+      if (!origDesc.description && avatarId === getActivePersonaId() && pu.persona_description && !(Array.isArray(origDesc.appendices) && origDesc.appendices.length)) {
           origDesc.description = String(pu.persona_description);
       }
       const origChatLock = ctx.chatMetadata?.persona ?? null;
+      const origLegacyAppendices = ctx.chatMetadata?.persona_appendices
+          ? _deepClone(ctx.chatMetadata.persona_appendices)
+          : undefined;
 
       const backupId = createBackup(
           `persona:${avatarId}`,
@@ -7368,6 +7699,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
               name: origName,
               descObj: _deepClone(origDesc),
               chatLock: origChatLock,
+              legacyAppendices: origLegacyAppendices,
           }
       );
 
@@ -7461,6 +7793,95 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
                       nextDesc.connections = nextDesc.connections.filter(c => !(c.type === 'character' && c.id === charAvatar));
                       break;
                   }
+                  case 'add_scenario_note': {
+                      const noteName = String(op.name ?? op.label ?? '').trim();
+                      if (!noteName) throw new Error('Scenario Note name is required');
+                      const noteDesc = String(op.description ?? op.value ?? op.text ?? '');
+                      const scopeKey = getPersonaAppendixScopeKey(op.target_character || op.character || null);
+                      _ensureAppendicesState(nextDesc, avatarId, scopeKey);
+                      let noteId = String(op.id || createScenarioNoteId(noteName)).trim();
+                      const existingIds = new Set(nextDesc.appendices.map(n => n.id));
+                      while (existingIds.has(noteId)) noteId = `${noteId}-${nextDesc.appendices.length}`;
+                      nextDesc.appendices.push({ id: noteId, name: noteName, description: noteDesc });
+                      if (op.activate !== false) {
+                          const list = Array.isArray(nextDesc.activeAppendices[scopeKey]) ? nextDesc.activeAppendices[scopeKey] : [];
+                          if (!list.includes(noteId)) list.push(noteId);
+                          nextDesc.activeAppendices[scopeKey] = list;
+                      }
+                      break;
+                  }
+                  case 'edit_scenario_note': {
+                      const lookup = op.id || op.note || op.note_name || op.name;
+                      const target = _findScenarioNote(nextDesc.appendices, lookup);
+                      if (!target) throw new Error(`Scenario Note "${lookup || '(unspecified)'}" not found`);
+                      const nextLabel = op.new_name !== undefined
+                          ? String(op.new_name).trim()
+                          : ((op.id || op.note) && op.name !== undefined ? String(op.name).trim() : null);
+                      if (nextLabel !== null) {
+                          if (!nextLabel) throw new Error('Scenario Note name cannot be empty');
+                          target.name = nextLabel;
+                      }
+                      if (op.description !== undefined || op.value !== undefined || op.text !== undefined) {
+                          target.description = String(op.description ?? op.value ?? op.text ?? '');
+                      }
+                      break;
+                  }
+                  case 'patch_scenario_note': {
+                      const lookup = op.id || op.note || op.note_name || op.name;
+                      const target = _findScenarioNote(nextDesc.appendices, lookup);
+                      if (!target) throw new Error(`Scenario Note "${lookup || '(unspecified)'}" not found`);
+                      let cur = target.description || '';
+                      const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
+                      if (!patches.length) throw new Error('No patches supplied for Scenario Note');
+                      for (const p of patches) {
+                          const needle = p.search || p.anchor || '';
+                          const { result, matched } = applySearchReplaceToField(cur, needle, p.replace ?? '');
+                          if (!matched) throw new Error(`Anchor not found in Scenario Note "${target.name}": "${needle.slice(0, 60)}"`);
+                          cur = result;
+                      }
+                      target.description = cur;
+                      break;
+                  }
+                  case 'delete_scenario_note': {
+                      const lookup = op.id || op.note || op.note_name || op.name;
+                      const target = _findScenarioNote(nextDesc.appendices, lookup);
+                      if (!target) throw new Error(`Scenario Note "${lookup || '(unspecified)'}" not found`);
+                      nextDesc.appendices = nextDesc.appendices.filter(n => n.id !== target.id);
+                      if (nextDesc.activeAppendices && typeof nextDesc.activeAppendices === 'object') {
+                          for (const [sKey, ids] of Object.entries(nextDesc.activeAppendices)) {
+                              if (Array.isArray(ids)) {
+                                  nextDesc.activeAppendices[sKey] = ids.filter(id => id !== target.id);
+                              }
+                          }
+                      }
+                      if (ctx.chatMetadata?.persona_appendices && Array.isArray(ctx.chatMetadata.persona_appendices[avatarId])) {
+                          ctx.chatMetadata.persona_appendices[avatarId] = ctx.chatMetadata.persona_appendices[avatarId].filter(id => id !== target.id);
+                          chatLockMutated = true;
+                      }
+                      break;
+                  }
+                  case 'set_scenario_note_active':
+                  case 'activate_scenario_note':
+                  case 'deactivate_scenario_note': {
+                      const lookup = op.id || op.note || op.note_name || op.name;
+                      const target = _findScenarioNote(nextDesc.appendices, lookup);
+                      if (!target) throw new Error(`Scenario Note "${lookup || '(unspecified)'}" not found`);
+                      const shouldActivate = kind === 'activate_scenario_note'
+                          ? true
+                          : kind === 'deactivate_scenario_note'
+                              ? false
+                              : Boolean(op.active ?? op.value ?? true);
+                      const scopeKey = getPersonaAppendixScopeKey(op.target_character || op.character || null);
+                      _ensureAppendicesState(nextDesc, avatarId, scopeKey);
+                      const list = Array.isArray(nextDesc.activeAppendices[scopeKey]) ? nextDesc.activeAppendices[scopeKey] : [];
+                      if (shouldActivate) {
+                          if (!list.includes(target.id)) list.push(target.id);
+                          nextDesc.activeAppendices[scopeKey] = list;
+                      } else {
+                          nextDesc.activeAppendices[scopeKey] = list.filter(id => id !== target.id);
+                      }
+                      break;
+                  }
                   default:
                       throw new Error(`Unknown persona op "${kind}"`);
               }
@@ -7511,6 +7932,9 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       if (ctx.chatMetadata) {
           if (snap.chatLock === null || snap.chatLock === undefined) delete ctx.chatMetadata.persona;
           else ctx.chatMetadata.persona = snap.chatLock;
+          if (snap.legacyAppendices !== undefined) {
+              ctx.chatMetadata.persona_appendices = _deepClone(snap.legacyAppendices);
+          }
           if (typeof ctx.saveMetadata === 'function') {
               try { await ctx.saveMetadata(); } catch (_) {}
           }
@@ -7545,6 +7969,42 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       "ops": [
         {"op": "set_description", "description": "Full updated description"},
         {"op": "patch_description", "patches": [{"anchor": "first || last", "replace": "new text"}]},
+        {"op": "set_name", "name": "New Name"},
+        {"op": "set_position", "position": "in_prompt"},
+        {"op": "set_depth", "depth": 2},
+        {"op": "set_role", "role": "system"},
+        {"op": "set_lorebook", "lorebook": "OptionalLorebookName"},
+        {"op": "lock_to_chat"}
+      ]
+    }
+  ]
+}
+\`\`\``;
+
+  const PERSONA_SCENARIO_NOTES_FORMAT_BLOCK = `\`\`\`persona-changes
+{
+  "changes": [
+    {
+      "action": "create",
+      "name": "Persona Name",
+      "title": "Optional short tag",
+      "description": "Base persona description injected into prompts",
+      "position": "in_prompt",
+      "depth": 2,
+      "role": "system",
+      "lorebook": ""
+    },
+    {
+      "action": "edit",
+      "persona": "Existing Persona Name or avatar.png (omit for active persona)",
+      "ops": [
+        {"op": "set_description", "description": "Full updated base description"},
+        {"op": "patch_description", "patches": [{"anchor": "first || last", "replace": "new text"}]},
+        {"op": "add_scenario_note", "name": "5 Years Later", "description": "Route- or character-specific persona details", "activate": true},
+        {"op": "edit_scenario_note", "note": "5 Years Later", "new_name": "Optional renamed label", "description": "Full updated Scenario Note text"},
+        {"op": "patch_scenario_note", "note": "5 Years Later", "patches": [{"anchor": "first || last", "replace": "new text"}]},
+        {"op": "set_scenario_note_active", "note": "5 Years Later", "active": true},
+        {"op": "delete_scenario_note", "note": "Obsolete Note"},
         {"op": "set_name", "name": "New Name"},
         {"op": "set_position", "position": "in_prompt"},
         {"op": "set_depth", "depth": 2},
@@ -7615,9 +8075,17 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
   function buildPersonaAIInstructions(settings) {
       if (!settings || settings.personaEditAIEnabled === false) return '';
       const active = getPersona();
+      const hasScenarioNotes = supportsPersonaScenarioNotes();
+      const notesMeta = hasScenarioNotes && active && !active.error && Array.isArray(active.appendices)
+          ? `, scenario_notes=${active.appendices.length} (${active.activeAppendixIds?.length || 0} active for current character/group)`
+          : '';
       const activeSummary = active && !active.error
-          ? `Active persona: "${active.name}" (${active.avatarId}, position=${active.positionLabel}, depth=${active.depth}, role=${active.roleLabel}${active.isChatLocked ? ', locked to chat' : ''}).`
+          ? `Active persona: "${active.name}" (${active.avatarId}, position=${active.positionLabel}, depth=${active.depth}, role=${active.roleLabel}${active.isChatLocked ? ', locked to chat' : ''}${notesMeta}).`
           : 'Active persona: none detected.';
+
+      const scenarioNoteGuidance = hasScenarioNotes
+          ? `\nScenario Notes (SillyBunny): Personas can hold multiple modular Scenario Notes attached to a character/group without altering the base persona or static character scenario. Prefer \`add_scenario_note\` / \`edit_scenario_note\` / \`patch_scenario_note\` / \`set_scenario_note_active\` when adding route-, alternate-greeting-, or character-specific details for \`{{user}}\`. Optional \`target_character\` lets you activate/deactivate a note for a specific canon character.`
+          : '';
 
       const body = `<context>
 You can inspect, create, and edit the Human's user personas (\`{{user}}\` profiles). Use \`list_personas\` and \`get_persona\` to inspect existing personas before editing.
@@ -7625,13 +8093,13 @@ ${activeSummary}
 </context>
 
 <how_it_works>
-End your reply with a \`persona-changes\` JSON block. The Human reviews every change before it is applied, with automatic pre-write backup and 1-click Undo. New personas are NOT automatically switched to unless the Human opts in on the proposal card. Never attempt to delete persona avatar files.
+End your reply with a \`persona-changes\` JSON block. The Human reviews every change before it is applied, with automatic pre-write backup and 1-click Undo. New personas are NOT automatically switched to unless the Human opts in on the proposal card. Never attempt to delete persona avatar files.${scenarioNoteGuidance}
 Positions: \`in_prompt\` (0), \`top_an\` (2), \`bottom_an\` (3), \`at_depth\` (4), \`none\` (9).
 Roles: \`system\` (0), \`user\` (1), \`assistant\` (2).
 </how_it_works>
 
 <output_format>
-${PERSONA_FORMAT_BLOCK}
+${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
 </output_format>`;
 
       return _ensureWrapped(body, 'persona_management');
@@ -10866,6 +11334,7 @@ ${PRESET_CHANGES_FORMAT}
       const result = await new Promise(resolve => {
           const overlay = document.createElement('div');
           overlay.className = 'scp-dialog-overlay';
+          overlay.style.zIndex = '2147483050';
 
           const scopeOptions = [
               { val: 'global', text: 'Global (All chats & sessions)' },
@@ -11837,6 +12306,42 @@ ${scopeHtml}
       _personaInstrHook = fn;
   }
 
+  function buildUserPersonaPromptBlock(settings) {
+      if (!settings?.includeUserPersonality) return '';
+      const ctx = SillyTavern.getContext();
+      const userName = ctx.name1 || 'User';
+
+      if (settings.useAspectEvolutia) {
+          const aeUserFields = _getAspectEvolutiaPersonaFields();
+          if (aeUserFields && aeUserFields.length) {
+              const aeContent = aeUserFields
+                  .map(f => `<evolutia_user_field name="${escHtml(f.name)}">\n${f.content}\n</evolutia_user_field>`)
+                  .join('\n\n');
+              return `<user_persona name="${escHtml(userName)}">\n${aeContent}\n</user_persona>`;
+          }
+      }
+
+      return buildStructuredUserPersonaXml(null, getUserPersona());
+  }
+
+  function buildMacroContextBlock(settings, session = null) {
+      const ctx = SillyTavern.getContext();
+      const depth = Math.max(0, parseInt(settings?.contextDepth) || 0);
+      const hasPicked = !!(session?.pickedChatIndices && session.pickedChatIndices.length > 0);
+      const hasChatMessages = (depth > 0 || hasPicked) && Array.isArray(ctx.chat) && ctx.chat.length > 0;
+      const lines = [
+          'Character card fields are provided as raw stored text: `{{user}}` is a placeholder macro for the Human\'s roleplay character and `{{char}}` is a placeholder macro for each character card\'s own name. Keep literal `{{user}}` and `{{char}}` macros when editing card fields.',
+      ];
+      if (settings?.includeUserPersonality) {
+          lines.push('Active user persona details for `{{user}}` are provided in `<user_persona>`.');
+      } else if (hasChatMessages && ctx.name1) {
+          lines.push(`User persona details are omitted by user setting. In \`<roleplay_context>\` chat messages, \`{{user}}\` appears as "${ctx.name1}".`);
+      } else {
+          lines.push('User persona details are omitted by user setting; treat `{{user}}` as a generic placeholder for the Human\'s roleplay character.');
+      }
+      return `<macro_context>\n${lines.join('\n')}\n</macro_context>`;
+  }
+
   async function buildSystemContent(settings, preset = null, session = null) {
       const sess = session || getActiveSession(false);
       let sysPromptRaw = (typeof settings.systemPrompt === 'string' && settings.systemPrompt.trim()) ? settings.systemPrompt : DEFAULT_SYSTEM_PROMPT;
@@ -11895,26 +12400,11 @@ ${scopeHtml}
           parts.push(wsBlocks.workspaceIndexXml);
       }
 
-      {
-          const userName = ctx.name1 || 'User';
-          let inner = `Name: ${userName}`;
+      parts.push(`\n\n${buildMacroContextBlock(settings, sess)}`);
 
-          if (settings.includeUserPersonality) {
-              let hasEvolutia = false;
-              if (settings.useAspectEvolutia) {
-                  const aeUserFields = _getAspectEvolutiaPersonaFields();
-                  if (aeUserFields && aeUserFields.length) {
-                      const aeContent = aeUserFields.map(f => `<evolutia_user_field name="${escHtml(f.name)}">\n${f.content}\n</evolutia_user_field>`).join('\n\n');
-                      inner += `\n${aeContent}`;
-                      hasEvolutia = true;
-                  }
-              }
-              if (!hasEvolutia) {
-                  const personaContent = getUserPersona();
-                  if (personaContent) inner += `\n${personaContent}`;
-              }
-          }
-          parts.push(`\n\n<user_persona>\n${inner}\n</user_persona>`);
+      const userPersonaBlock = buildUserPersonaPromptBlock(settings);
+      if (userPersonaBlock) {
+          parts.push(`\n\n${userPersonaBlock}`);
       }
 
       if (wsBlocks.extraPersonaXml) {
@@ -12222,7 +12712,8 @@ ${scopeHtml}
           eff.includeSystemPrompt ? (SillyTavern.getContext().systemPrompt || '') : '',
           eff.includeActivePreset ? buildActivePresetBlock() : '',
           preset ? buildPresetContextBlock(preset) : '',
-          eff.includeUserPersonality ? getUserPersona() : '',
+          buildMacroContextBlock(eff, sess),
+          buildUserPersonaPromptBlock(eff),
           modules,
       ].filter(Boolean).join('\n');
 
@@ -15083,7 +15574,42 @@ ${scopeHtml}
       if (kind === 'unlock_from_chat') return 'Unlock persona from current chat';
       if (kind === 'lock_to_character') return 'Lock persona to current character';
       if (kind === 'unlock_from_character') return 'Unlock persona from current character';
+      if (kind === 'add_scenario_note') {
+          const name = op.name ?? op.label ?? 'Scenario Note';
+          const body = String(op.description ?? op.value ?? op.text ?? '');
+          const actStr = op.activate === false ? 'inactive' : (op.target_character ? `active for ${op.target_character}` : 'active for current character');
+          return `[${name}] (${actStr}): ${body.slice(0, 120)}${body.length > 120 ? '…' : ''}`;
+      }
+      if (kind === 'edit_scenario_note') {
+          const target = op.note || op.note_name || op.name || op.id || 'Scenario Note';
+          const renamePart = op.new_name ? ` → "${op.new_name}"` : '';
+          const body = op.description !== undefined ? String(op.description) : (op.value !== undefined ? String(op.value) : '');
+          return `[${target}${renamePart}]${body ? ': ' + body.slice(0, 110) + (body.length > 110 ? '…' : '') : ''}`;
+      }
+      if (kind === 'patch_scenario_note') {
+          const target = op.note || op.note_name || op.name || op.id || 'Scenario Note';
+          return `Patch note "${target}" (${(op.patches || []).length || 1} patch)`;
+      }
+      if (kind === 'delete_scenario_note') {
+          return `Delete Scenario Note "${op.note || op.note_name || op.name || op.id || ''}"`;
+      }
+      if (kind === 'set_scenario_note_active' || kind === 'activate_scenario_note' || kind === 'deactivate_scenario_note') {
+          const target = op.note || op.note_name || op.name || op.id || '';
+          const isAct = kind === 'activate_scenario_note' ? true : (kind === 'deactivate_scenario_note' ? false : Boolean(op.active ?? op.value ?? true));
+          const scope = op.target_character || op.character ? ` for ${op.target_character || op.character}` : ' for current character';
+          return `${isAct ? 'Activate' : 'Deactivate'} Scenario Note "${target}"${scope}`;
+      }
       return kind;
+  }
+
+  function _findNoteInInfo(info, op) {
+      const list = Array.isArray(info?.appendices) ? info.appendices : [];
+      const lookup = String(op.id || op.note || op.note_name || op.name || '').trim();
+      if (!lookup) return null;
+      const lower = lookup.toLowerCase();
+      return list.find(n => n.id === lookup || n.name === lookup)
+          || list.find(n => String(n.id || '').toLowerCase() === lower || String(n.name || '').toLowerCase() === lower)
+          || null;
   }
 
   function renderPersonaProposalCard(changes, msgEl) {
@@ -15094,6 +15620,7 @@ ${scopeHtml}
       const activeId = getActivePersonaId();
       let modifiesActive = false;
       let hasCreate = false;
+      let hasAddNote = false;
 
       const items = [];
       changes.forEach((raw, idx) => {
@@ -15119,15 +15646,28 @@ ${scopeHtml}
 
               (copy.ops || []).forEach((op, oi) => {
                   const kind = String(op.op || op.action || 'edit').toLowerCase();
+                  if (kind === 'add_scenario_note') hasAddNote = true;
+                  const actionBadge = kind === 'add_scenario_note' ? '+ Note'
+                      : kind === 'edit_scenario_note' ? '✎ Note'
+                      : kind === 'patch_scenario_note' ? '✂ Note'
+                      : kind === 'delete_scenario_note' ? '✕ Note'
+                      : (kind === 'set_scenario_note_active' || kind === 'activate_scenario_note' || kind === 'deactivate_scenario_note') ? '⚡ Toggle'
+                      : kind.replace(/_/g, ' ');
+                  const noteTitleSuffix = ['add_scenario_note', 'edit_scenario_note', 'patch_scenario_note', 'delete_scenario_note', 'set_scenario_note_active', 'activate_scenario_note', 'deactivate_scenario_note'].includes(kind)
+                      ? ` "${op.note || op.note_name || op.name || op.id || ''}"`
+                      : '';
                   items.push({
                       id: `persona_edit_${idx}_${oi}`,
-                      action: 'edit',
-                      actionLabel: kind.replace(/_/g, ' '),
-                      title: `${displayTarget}: ${kind.replace(/_/g, ' ')}`,
+                      action: kind === 'add_scenario_note' ? 'create' : (kind === 'delete_scenario_note' ? 'delete' : 'edit'),
+                      actionLabel: actionBadge,
+                      title: `${displayTarget}: ${kind.replace(/_/g, ' ')}${noteTitleSuffix}`,
                       subtitle: resolvedId || copy.persona || 'active persona',
                       preview: _describePersonaOp(op),
                       selected: true,
-                      hasDiff: ['set_description', 'overwrite', 'patch_description', 'replace', 'prepend_description', 'append_description'].includes(kind),
+                      hasDiff: [
+                          'set_description', 'overwrite', 'patch_description', 'replace', 'prepend_description', 'append_description',
+                          'add_scenario_note', 'edit_scenario_note', 'patch_scenario_note', 'delete_scenario_note',
+                      ].includes(kind),
                       data: { kind: 'edit', persona: copy.persona, resolvedId, op },
                   });
               });
@@ -15161,19 +15701,37 @@ ${scopeHtml}
           saveSessionsToMetadata();
       };
 
-      // Opt-in checkbox for switching to newly created persona (unchecked by default for mid-chat safety)
+      // Opt-in checkbox for switching to newly created persona (unchecked by default)
+      // and checked-by-default checkbox for activating newly added Scenario Notes for the current character.
       let switchAfterCreate = false;
+      let activateNewNotes = true;
       let headerExtraEl = null;
-      if (hasCreate) {
-          const lbl = document.createElement('label');
-          lbl.className = 'scp-sp-check';
-          lbl.style.cssText = 'font-size:11px;gap:5px;white-space:nowrap;';
-          const cb = document.createElement('input');
-          cb.type = 'checkbox';
-          cb.checked = false;
-          cb.addEventListener('change', () => { switchAfterCreate = cb.checked; });
-          lbl.append(cb, Object.assign(document.createElement('span'), { textContent: 'Switch to new persona' }));
-          headerExtraEl = lbl;
+      if (hasCreate || hasAddNote) {
+          const wrap = document.createElement('div');
+          wrap.style.cssText = 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;';
+          if (hasCreate) {
+              const lbl = document.createElement('label');
+              lbl.className = 'scp-sp-check';
+              lbl.style.cssText = 'font-size:11px;gap:5px;white-space:nowrap;';
+              const cb = document.createElement('input');
+              cb.type = 'checkbox';
+              cb.checked = false;
+              cb.addEventListener('change', () => { switchAfterCreate = cb.checked; });
+              lbl.append(cb, Object.assign(document.createElement('span'), { textContent: 'Switch to new persona' }));
+              wrap.appendChild(lbl);
+          }
+          if (hasAddNote) {
+              const lbl = document.createElement('label');
+              lbl.className = 'scp-sp-check';
+              lbl.style.cssText = 'font-size:11px;gap:5px;white-space:nowrap;';
+              const cb = document.createElement('input');
+              cb.type = 'checkbox';
+              cb.checked = true;
+              cb.addEventListener('change', () => { activateNewNotes = cb.checked; });
+              lbl.append(cb, Object.assign(document.createElement('span'), { textContent: 'Activate new note(s) for current character' }));
+              wrap.appendChild(lbl);
+          }
+          headerExtraEl = wrap;
       }
 
       const warningText = modifiesActive
@@ -15193,9 +15751,26 @@ ${scopeHtml}
           onDiff: (item) => {
               if (item.data.kind !== 'edit') return;
               const info = getPersona(item.data.persona);
-              const orig = info.error ? '' : (info.description || '');
               const op = item.data.op;
               const kind = String(op.op || op.action || '').toLowerCase();
+              if (kind === 'add_scenario_note') {
+                  openTextDiffModal(`New Scenario Note: "${op.name || 'Scenario Note'}"`, '', String(op.description ?? op.value ?? op.text ?? ''));
+                  return;
+              }
+              if (kind === 'edit_scenario_note' || kind === 'patch_scenario_note' || kind === 'delete_scenario_note') {
+                  const existing = _findNoteInInfo(info, op);
+                  const origNote = existing?.description || '';
+                  let nextNote = origNote;
+                  if (kind === 'delete_scenario_note') nextNote = '';
+                  else if (kind === 'edit_scenario_note') nextNote = op.description !== undefined ? String(op.description) : (op.value !== undefined ? String(op.value) : origNote);
+                  else if (kind === 'patch_scenario_note') {
+                      const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
+                      for (const p of patches) nextNote = applySearchReplaceToField(nextNote, p.search || p.anchor || '', p.replace ?? '').result;
+                  }
+                  openTextDiffModal(`Diff: Scenario Note "${existing?.name || op.note || op.name || ''}"`, origNote, nextNote);
+                  return;
+              }
+              const orig = info.error ? '' : (info.description || '');
               let next = orig;
               if (kind === 'set_description' || kind === 'overwrite') next = String(op.description ?? op.value ?? '');
               else if (kind === 'prepend_description') next = String(op.value ?? op.text ?? '') + (orig ? '\n\n' + orig : '');
@@ -15241,6 +15816,21 @@ ${scopeHtml}
                   inp.type = 'text'; inp.className = 'scp-lb-pe-input'; inp.value = String(op.name ?? op.value ?? '');
                   inp.addEventListener('input', () => { op.name = inp.value; });
                   container.appendChild(mkRow('Name', inp));
+              } else if (kind === 'add_scenario_note' || kind === 'edit_scenario_note') {
+                  const nameInp = document.createElement('input');
+                  nameInp.type = 'text'; nameInp.className = 'scp-lb-pe-input';
+                  nameInp.value = kind === 'add_scenario_note'
+                      ? String(op.name ?? op.label ?? '')
+                      : String(op.new_name ?? op.name ?? op.note ?? '');
+                  nameInp.addEventListener('input', () => {
+                      if (kind === 'add_scenario_note') op.name = nameInp.value;
+                      else op.new_name = nameInp.value;
+                  });
+                  const descTa = document.createElement('textarea');
+                  descTa.className = 'scp-lb-pe-textarea'; descTa.rows = 4;
+                  descTa.value = String(op.description ?? op.value ?? op.text ?? '');
+                  descTa.addEventListener('input', () => { op.description = descTa.value; });
+                  container.append(mkRow('Note Label', nameInp), mkRow('Note Text', descTa));
               } else {
                   container.textContent = _describePersonaOp(op);
               }
@@ -15275,20 +15865,28 @@ ${scopeHtml}
               }
 
               for (const { persona, items: bucketItems } of editBuckets.values()) {
-                  const ops = bucketItems.map(i => i.data.op);
+                  const ops = bucketItems.map(i => {
+                      const op = i.data.op;
+                      const kind = String(op?.op || op?.action || '').toLowerCase();
+                      if (kind === 'add_scenario_note') {
+                          return { ...op, activate: activateNewNotes && op.activate !== false };
+                      }
+                      return op;
+                  });
                   const res = await editPersona(persona, ops);
                   const appliedOps = new Set(res.applied);
                   const appliedThisBucket = [];
-                  for (const it of bucketItems) {
-                      if (appliedOps.has(it.data.op)) {
+                  bucketItems.forEach((it, bi) => {
+                      const sentOp = ops[bi];
+                      if (appliedOps.has(sentOp)) {
                           appliedOut.push({ item: it, summary: it.title });
                           pendingIds.delete(it.id);
-                          appliedThisBucket.push(it.data.op);
+                          appliedThisBucket.push(sentOp);
                       } else {
-                          const fRec = res.failed.find(f => f.op === it.data.op);
+                          const fRec = res.failed.find(f => f.op === sentOp);
                           failedOut.push({ item: it, error: fRec?.error || 'Failed to apply' });
                       }
-                  }
+                  });
                   if (appliedThisBucket.length) {
                       historyChanges.push({ action: 'edit', persona, ops: appliedThisBucket });
                   }
@@ -16302,7 +16900,7 @@ ${scopeHtml}
       _activeColorPop = pop;
 
       const rect = anchorEl.getBoundingClientRect();
-      pop.style.cssText += `position:fixed;z-index:999999;left:${rect.left}px;top:${rect.bottom + 6}px`;
+      pop.style.cssText += `position:fixed;z-index:2147483060;left:${rect.left}px;top:${rect.bottom + 6}px`;
       requestAnimationFrame(() => {
           const pr = pop.getBoundingClientRect();
           if (pr.right > window.innerWidth - 8) pop.style.left = `${window.innerWidth - pr.width - 8}px`;
@@ -16403,6 +17001,9 @@ ${scopeHtml}
       { key: 'windowMode', stId: null, spId: 'scp-sp-window-mode', type: 'select',
         fromSetting: s => s.windowMode || 'floating',
         onChange: val => Promise.resolve().then(function () { return uiWindow; }).then(m => m.applyWindowMode(val, { persist: false })) },
+      { key: 'chatMessageActionMode', stId: null, spId: 'scp-sp-chat-msg-action-mode', type: 'select',
+        fromSetting: s => s.chatMessageActionMode || 'bar',
+        onChange: () => Promise.resolve().then(function () { return featureMessageActions; }).then(m => m.syncChatMessageActionButtons()) },
       { key: 'changelogAutoShow',    stId: null, spId: 'scp-sp-changelog-auto', type: 'checkbox' },
       { key: 'includeSummaryception', stId: 'scp-include-summaryception', spId: 'scp-sp-include-summaryception', type: 'checkbox', fromSetting: s => s.includeSummaryception !== false },
       { key: 'useAspectEvolutia',    stId: 'scp-use-aspect-evolutia',    spId: 'scp-sp-use-aspect-evolutia',    type: 'checkbox', fromSetting: s => s.useAspectEvolutia !== false },
@@ -18473,16 +19074,27 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
               const targetLabel = !info.error ? info.name : (copy.persona || 'Active Persona');
               (copy.ops || []).forEach((op, oi) => {
                   const kind = String(op.op || op.action || 'edit').toLowerCase();
+                  const isNoteOp = ['add_scenario_note', 'edit_scenario_note', 'patch_scenario_note', 'delete_scenario_note', 'set_scenario_note_active', 'activate_scenario_note', 'deactivate_scenario_note'].includes(kind);
+                  const noteLabel = op.note || op.note_name || op.name || op.id || '';
+                  const actionLabel = kind === 'add_scenario_note' ? '+ Note'
+                      : kind === 'edit_scenario_note' ? '✎ Note'
+                      : kind === 'patch_scenario_note' ? '✂ Note'
+                      : kind === 'delete_scenario_note' ? '✕ Note'
+                      : (kind === 'set_scenario_note_active' || kind === 'activate_scenario_note' || kind === 'deactivate_scenario_note') ? '⚡ Toggle'
+                      : kind.replace(/_/g, ' ');
                   items.push({
                       id: `cs_persona_edit_${idx}_${oi}`,
                       group: `👤 Persona: ${targetLabel}`,
-                      action: 'edit',
-                      actionLabel: kind.replace(/_/g, ' '),
-                      title: kind.replace(/_/g, ' '),
+                      action: kind === 'add_scenario_note' ? 'create' : (kind === 'delete_scenario_note' ? 'delete' : 'edit'),
+                      actionLabel,
+                      title: isNoteOp && noteLabel ? `${kind.replace(/_/g, ' ')}: ${noteLabel}` : kind.replace(/_/g, ' '),
                       subtitle: resolvePersonaAvatarId(copy.persona) || 'active persona',
-                      preview: String(op.description ?? op.value ?? op.name ?? '').slice(0, 140),
+                      preview: String(op.description ?? op.value ?? op.name ?? op.note ?? '').slice(0, 140),
                       selected: true,
-                      hasDiff: ['set_description', 'overwrite', 'patch_description', 'replace', 'prepend_description', 'append_description'].includes(kind),
+                      hasDiff: [
+                          'set_description', 'overwrite', 'patch_description', 'replace', 'prepend_description', 'append_description',
+                          'add_scenario_note', 'edit_scenario_note', 'patch_scenario_note', 'delete_scenario_note',
+                      ].includes(kind),
                       data: { domain: 'persona', kind: 'edit', persona: copy.persona, op },
                   });
               });
@@ -18550,10 +19162,29 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
                   openDiffModal(item.data.change, origEntry);
               } else if (item.data.domain === 'persona' && item.data.kind === 'edit') {
                   const info = getPersona(item.data.persona);
-                  const orig = info.error ? '' : (info.description || '');
                   const op = item.data.op;
-                  let next = orig;
                   const kind = String(op.op || op.action || '').toLowerCase();
+                  if (kind === 'add_scenario_note') {
+                      openTextDiffModal(`New Scenario Note: "${op.name || 'Scenario Note'}"`, '', String(op.description ?? op.value ?? op.text ?? ''));
+                      return;
+                  }
+                  if (kind === 'edit_scenario_note' || kind === 'patch_scenario_note' || kind === 'delete_scenario_note') {
+                      const list = Array.isArray(info?.appendices) ? info.appendices : [];
+                      const lookup = String(op.id || op.note || op.note_name || op.name || '').trim().toLowerCase();
+                      const existing = list.find(n => String(n.id || '').toLowerCase() === lookup || String(n.name || '').toLowerCase() === lookup) || null;
+                      const origNote = existing?.description || '';
+                      let nextNote = origNote;
+                      if (kind === 'delete_scenario_note') nextNote = '';
+                      else if (kind === 'edit_scenario_note') nextNote = op.description !== undefined ? String(op.description) : (op.value !== undefined ? String(op.value) : origNote);
+                      else if (kind === 'patch_scenario_note') {
+                          const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
+                          for (const p of patches) nextNote = applySearchReplaceToField(nextNote, p.search || p.anchor || '', p.replace ?? '').result;
+                      }
+                      openTextDiffModal(`Diff: Scenario Note "${existing?.name || op.note || op.name || ''}"`, origNote, nextNote);
+                      return;
+                  }
+                  const orig = info.error ? '' : (info.description || '');
+                  let next = orig;
                   if (kind === 'set_description' || kind === 'overwrite') next = String(op.description ?? op.value ?? '');
                   else if (kind === 'prepend_description') next = String(op.value ?? op.text ?? '') + (orig ? '\n\n' + orig : '');
                   else if (kind === 'append_description') next = (orig ? orig + '\n\n' : '') + String(op.value ?? op.text ?? '');
@@ -19995,7 +20626,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           saveOnlyBtn.addEventListener('click', () => {
               const rawText = ta.value.trim();
               if (!rawText) return;
-              const newText = expandMacros(rawText);
+              const newText = getEffectiveSettings().autoExpandMacros ? expandMacros(rawText) : rawText;
               
               const msgObj = session.messages.find(m => m.id === msg.id);
               if (msgObj) { msgObj.content = newText; saveSessionsToMetadata(); }
@@ -20014,7 +20645,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       saveBtn.addEventListener('click', async () => {
           const rawText = ta.value.trim();
           if (!rawText) return;
-          const newText = expandMacros(rawText);
+          const newText = getEffectiveSettings().autoExpandMacros ? expandMacros(rawText) : rawText;
           
           const msgObj = session.messages.find(m => m.id === msg.id);
           if (msgObj) { msgObj.content = newText; saveSessionsToMetadata(); }
@@ -22272,15 +22903,26 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           _currentIsDirty = has;
       };
 
+      const personaNotesInfo = entity.isPersona ? getPersonaScenarioNotes(entity.avatar || null) : null;
+      const showScenarioNotesSection = entity.isPersona && (supportsPersonaScenarioNotes() || (personaNotesInfo?.notes?.length || 0) > 0);
+
       groups.forEach(group => {
           const section = document.createElement('div');
           section.className = 'scp-char-section';
           const h = document.createElement('div');
           h.className = 'scp-char-section-title';
-          h.textContent = group.title;
+          h.textContent = entity.isPersona && showScenarioNotesSection ? 'Base Persona' : group.title;
           section.appendChild(h);
           group.fields.forEach(f => {
-              section.appendChild(_buildFieldRow(f, () => getCharFieldValue(charRef, f.key), (val, initialVal) => {
+              const getFieldFn = () => {
+                  if (entity.isPersona && f.key === 'user_persona') {
+                      const info = getPersonaScenarioNotes(entity.avatar || null);
+                      if (info.baseDescription || info.notes.length > 0) return info.baseDescription;
+                      return getUserPersona();
+                  }
+                  return getCharFieldValue(charRef, f.key);
+              };
+              section.appendChild(_buildFieldRow(f, getFieldFn, (val, initialVal) => {
                   if (val === initialVal) delete dirty[f.key];
                   else dirty[f.key] = val;
                   updateBtns();
@@ -22288,6 +22930,134 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           });
           pane.appendChild(section);
       });
+
+      if (showScenarioNotesSection) {
+          const snSection = document.createElement('div');
+          snSection.className = 'scp-char-section';
+          const snHeader = document.createElement('div');
+          snHeader.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;gap:8px;';
+          const snTitle = document.createElement('div');
+          snTitle.className = 'scp-char-section-title';
+          snTitle.style.marginBottom = '0';
+          const addNoteBtn = document.createElement('button');
+          addNoteBtn.type = 'button';
+          addNoteBtn.className = 'scp-action-btn';
+          addNoteBtn.innerHTML = `${I.plus}<span>Add Scenario Note</span>`;
+          snHeader.append(snTitle, addNoteBtn);
+          snSection.appendChild(snHeader);
+
+          const snHint = document.createElement('div');
+          snHint.style.cssText = 'font-size:11px;color:var(--scp-text-muted);margin-bottom:8px;';
+          snHint.textContent = `Check notes to activate them for the current character/group (${personaNotesInfo?.scopeKey || '__default__'}).`;
+          snSection.appendChild(snHint);
+
+          const snList = document.createElement('div');
+          snList.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
+          snSection.appendChild(snList);
+
+          const renderNotes = () => {
+              const fresh = getPersonaScenarioNotes(entity.avatar || null);
+              snTitle.textContent = `Scenario Notes (${fresh.activeNotes.length}/${fresh.notes.length} active)`;
+              snList.innerHTML = '';
+              if (!fresh.notes.length) {
+                  const empty = document.createElement('div');
+                  empty.style.cssText = 'font-size:11px;color:var(--scp-text-muted);font-style:italic;';
+                  empty.textContent = 'No Scenario Notes yet. Add one for route-, alternate-greeting-, or character-specific persona details.';
+                  snList.appendChild(empty);
+                  return;
+              }
+              for (const note of fresh.notes) {
+                  const cardRow = document.createElement('div');
+                  cardRow.className = 'scp-char-field-row';
+                  const top = document.createElement('div');
+                  top.className = 'scp-char-field-label-row';
+
+                  const leftWrap = document.createElement('label');
+                  leftWrap.style.cssText = 'display:flex;align-items:center;gap:6px;cursor:pointer;flex:1;min-width:0;';
+                  const toggleCb = document.createElement('input');
+                  toggleCb.type = 'checkbox';
+                  toggleCb.checked = !!note.isActive;
+                  toggleCb.title = 'Toggle active for current character/group';
+                  toggleCb.addEventListener('change', async () => {
+                      await editPersona(entity.avatar || null, [{ op: 'set_scenario_note_active', id: note.id, active: toggleCb.checked }]);
+                      renderNotes();
+                  });
+
+                  const nameInp = document.createElement('input');
+                  nameInp.type = 'text';
+                  nameInp.className = 'scp-char-field-input';
+                  nameInp.style.cssText = 'flex:1;min-width:0;padding:3px 7px;font-size:12px;';
+                  nameInp.value = note.name;
+                  leftWrap.append(toggleCb, nameInp);
+
+                  const ctrls = document.createElement('div');
+                  ctrls.style.cssText = 'display:flex;gap:4px;flex-shrink:0;';
+
+                  const saveNoteBtn = document.createElement('button');
+                  saveNoteBtn.type = 'button';
+                  saveNoteBtn.className = 'scp-prop-mini-btn';
+                  saveNoteBtn.textContent = 'Save';
+                  saveNoteBtn.title = 'Save Scenario Note changes';
+
+                  const delNoteBtn = document.createElement('button');
+                  delNoteBtn.type = 'button';
+                  delNoteBtn.className = 'scp-prop-mini-btn';
+                  delNoteBtn.textContent = '✕';
+                  delNoteBtn.title = 'Delete Scenario Note';
+                  delNoteBtn.addEventListener('click', async () => {
+                      await editPersona(entity.avatar || null, [{ op: 'delete_scenario_note', id: note.id }]);
+                      toastr.info(`Deleted Scenario Note "${note.name}".`, EXT_DISPLAY);
+                      renderNotes();
+                  });
+
+                  ctrls.append(saveNoteBtn, delNoteBtn);
+                  top.append(leftWrap, ctrls);
+
+                  const ta = document.createElement('textarea');
+                  ta.rows = 3;
+                  ta.className = 'scp-char-field-textarea';
+                  ta.value = note.description;
+
+                  saveNoteBtn.addEventListener('click', async () => {
+                      const nextName = nameInp.value.trim() || note.name;
+                      const res = await editPersona(entity.avatar || null, [{
+                          op: 'edit_scenario_note',
+                          id: note.id,
+                          new_name: nextName,
+                          description: ta.value,
+                      }]);
+                      if (res.failed.length) {
+                          toastr.error(res.failed[0].error || 'Failed to save Scenario Note', EXT_DISPLAY);
+                      } else {
+                          toastr.success(`Saved Scenario Note "${nextName}".`, EXT_DISPLAY);
+                          renderNotes();
+                      }
+                  });
+
+                  cardRow.append(top, ta);
+                  snList.appendChild(cardRow);
+              }
+          };
+
+          addNoteBtn.addEventListener('click', async () => {
+              const fresh = getPersonaScenarioNotes(entity.avatar || null);
+              const defaultName = `Scenario Note ${fresh.notes.length + 1}`;
+              const res = await editPersona(entity.avatar || null, [{
+                  op: 'add_scenario_note',
+                  name: defaultName,
+                  description: '',
+                  activate: true,
+              }]);
+              if (res.failed.length) {
+                  toastr.error(res.failed[0].error || 'Failed to add Scenario Note', EXT_DISPLAY);
+              } else {
+                  renderNotes();
+              }
+          });
+
+          renderNotes();
+          pane.appendChild(snSection);
+      }
 
       // Dedicated Alternate Greetings list editor for character cards
       if (!entity.isPersona) {
@@ -24512,7 +25282,9 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
     _liveChatCompletionFields: _liveChatCompletionFields,
     assembleMessages: assembleMessages,
     buildContinuationRequest: buildContinuationRequest,
+    buildMacroContextBlock: buildMacroContextBlock,
     buildSystemContent: buildSystemContent,
+    buildUserPersonaPromptBlock: buildUserPersonaPromptBlock,
     cacheFullToolCalls: cacheFullToolCalls,
     callGenerate: callGenerate,
     deepExtract: deepExtract,
@@ -26421,6 +27193,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       }
       
       addWandButton();
+      Promise.resolve().then(function () { return featureMessageActions; }).then(m => m.initChatMessageActions()).catch(console.error);
       checkChangelogAutoShow();
       _takeProfileSnapshot();
       updateMemoryDot();
@@ -26467,6 +27240,366 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
   } else {
       setTimeout(init, 0);
   }
+
+  // "Ask Copilot" quick-action button & popover on SillyTavern & SillyBunny chat messages (v3.1).
+  // Supports configurable placement ('bar' | 'menu' | 'off') and 4 actions:
+  //   1. Ask custom question… (opens Copilot, references message, focuses composer)
+  //   2. Rewrite / Polish (immediately runs targeted rewrite prompt for that message)
+  //   3. Check Continuity (immediately runs continuity/canon check for that message)
+  //   4. Pin / Unpin to Picked Context (toggles mesid in session.pickedChatIndices)
+
+
+  const BTN_CLASS = 'scp-mes-ask-btn';
+  const POPOVER_ID = 'scp-mes-ask-popover';
+
+  let _observer = null;
+  let _syncTimer = null;
+  let _initialized = false;
+  let _activePopover = null;
+  let _outsideHandler = null;
+
+  function normalizeChatMessageActionMode(mode) {
+      const clean = String(mode || 'bar').trim().toLowerCase();
+      if (clean === 'menu' || clean === 'off' || clean === 'bar') return clean;
+      return 'bar';
+  }
+
+  function getChatMessageByIndex(mesIndex) {
+      const idx = Number(mesIndex);
+      if (!Number.isInteger(idx) || idx < 0) return null;
+      const ctx = getSTContext();
+      const chat = Array.isArray(ctx.chat) ? ctx.chat : [];
+      const msg = chat[idx];
+      if (!msg) return null;
+      return {
+          index: idx,
+          isUser: !!msg.is_user,
+          speaker: msg.is_user ? (ctx.name1 || 'User') : (msg.name || ctx.name2 || 'Character'),
+          text: typeof msg.mes === 'string' ? msg.mes : '',
+      };
+  }
+
+  function togglePickedMessageIndex(currentIndices, mesIndex) {
+      const idx = Number(mesIndex);
+      if (!Number.isInteger(idx) || idx < 0) return { next: Array.isArray(currentIndices) ? [...currentIndices] : [], pinned: false };
+      const set = new Set((Array.isArray(currentIndices) ? currentIndices : []).map(Number).filter(n => Number.isInteger(n) && n >= 0));
+      let pinned;
+      if (set.has(idx)) {
+          set.delete(idx);
+          pinned = false;
+      } else {
+          set.add(idx);
+          pinned = true;
+      }
+      return {
+          next: [...set].sort((a, b) => a - b),
+          pinned,
+      };
+  }
+
+  function buildMessageActionPrompt(action, msgInfo) {
+      if (!msgInfo) return '';
+      const num = msgInfo.index;
+      const who = msgInfo.speaker || (msgInfo.isUser ? 'User' : 'Character');
+      const raw = String(msgInfo.text || '').trim();
+      const snippet = raw.length > 180 ? `${raw.slice(0, 180).replace(/\s+/g, ' ')}…` : raw.replace(/\s+/g, ' ');
+      const refLine = `Regarding chat message #${num} (${who}): "${snippet}"`;
+
+      if (action === 'ask') {
+          return `Regarding chat message #${num} (${who}): `;
+      }
+      if (action === 'rewrite') {
+          return `${refLine}\n\nPlease polish and rewrite chat message #${num} while preserving its intent, voice, and continuity. Propose the updated message as a chat edit so I can review and apply it.`;
+      }
+      if (action === 'continuity') {
+          return `${refLine}\n\nCheck chat message #${num} for continuity, character-voice accuracy, and lore/canon consistency against the active character card(s), lorebooks, and any active Persona Scenario Notes. Flag contradictions and suggest targeted fixes if needed.`;
+      }
+      return refLine;
+  }
+
+  function _ensureMessageInContextWindow(mesIndex) {
+      const ctx = getSTContext();
+      const total = Array.isArray(ctx.chat) ? ctx.chat.length : 0;
+      const settings = getSettings();
+      const depth = Math.max(0, parseInt(settings.contextDepth) || 15);
+      const picked = getPickedChatIndices();
+
+      // If user already has picked messages OR target message falls outside current contextDepth, add it to pickedChatIndices
+      const inDefaultTail = depth > 0 && mesIndex >= Math.max(0, total - depth);
+      if (picked.length > 0 || !inDefaultTail) {
+          if (!picked.includes(mesIndex)) {
+              const { next } = togglePickedMessageIndex(picked, mesIndex);
+              setPickedChatIndices(next);
+              renderContextPills();
+          }
+      }
+  }
+
+  function closeAskCopilotPopover() {
+      if (_activePopover) {
+          _activePopover.remove();
+          _activePopover = null;
+      }
+      if (_outsideHandler) {
+          document.removeEventListener('pointerdown', _outsideHandler, true);
+          document.removeEventListener('keydown', _outsideHandler, true);
+          _outsideHandler = null;
+      }
+  }
+
+  async function _executeMessageAction(action, mesIndex) {
+      closeAskCopilotPopover();
+      const info = getChatMessageByIndex(mesIndex);
+      if (!info) {
+          if (typeof toastr !== 'undefined') toastr.warning(`Could not locate chat message #${mesIndex}.`, EXT_DISPLAY);
+          return;
+      }
+
+      if (action === 'pin') {
+          const picked = getPickedChatIndices();
+          const { next, pinned } = togglePickedMessageIndex(picked, info.index);
+          setPickedChatIndices(next);
+          renderContextPills();
+          updateMsgCount(getActiveSession(false));
+          if (typeof toastr !== 'undefined') {
+              toastr.info(
+                  pinned
+                      ? `Pinned message #${info.index} (${info.speaker}) to Copilot picked context (${next.length} picked).`
+                      : `Unpinned message #${info.index} from Copilot picked context (${next.length} picked).`,
+                  EXT_DISPLAY,
+                  { timeOut: 2200 }
+              );
+          }
+          return;
+      }
+
+      showWindow();
+      bringWindowToFront();
+      _ensureMessageInContextWindow(info.index);
+
+      const promptText = buildMessageActionPrompt(action, info);
+
+      if (action === 'ask') {
+          const input = document.getElementById('scp-input');
+          if (input) {
+              const existing = input.value.trim();
+              input.value = existing ? `${existing}\n${promptText}` : promptText;
+              input.focus();
+              input.setSelectionRange(input.value.length, input.value.length);
+              autoResize(input);
+              updateMsgCount(getActiveSession(false));
+          }
+          return;
+      }
+
+      // Immediate preset actions ('rewrite' | 'continuity')
+      try {
+          const apiMod = await Promise.resolve().then(function () { return api; });
+          const sess = getCurrentSession();
+          apiMod.runGenerate(sess, promptText, true, []).catch(console.error);
+      } catch (err) {
+          console.error(`[${EXT_DISPLAY}] Ask Copilot action failed:`, err);
+      }
+  }
+
+  function _openAskCopilotPopover(anchorEl, mesIndex) {
+      closeAskCopilotPopover();
+      const info = getChatMessageByIndex(mesIndex);
+      if (!info) return;
+
+      const picked = getPickedChatIndices();
+      const isPinned = picked.includes(info.index);
+
+      const pop = document.createElement('div');
+      pop.id = POPOVER_ID;
+      pop.className = 'scp-mes-ask-popover';
+      pop.style.zIndex = '2147483060';
+      pop.innerHTML = `
+        <div class="scp-mes-ask-hdr">
+            <span>Ask Copilot</span>
+            <small>#${info.index} · ${escHtml(info.speaker)}</small>
+        </div>
+        <button type="button" class="scp-mes-ask-item" data-act="ask">
+            <i class="fa-solid fa-comment-dots"></i>
+            <span>Ask custom question…</span>
+        </button>
+        <button type="button" class="scp-mes-ask-item" data-act="rewrite">
+            <i class="fa-solid fa-wand-magic-sparkles"></i>
+            <span>Rewrite / Polish</span>
+        </button>
+        <button type="button" class="scp-mes-ask-item" data-act="continuity">
+            <i class="fa-solid fa-magnifying-glass"></i>
+            <span>Check Continuity</span>
+        </button>
+        <div class="scp-mes-ask-sep"></div>
+        <button type="button" class="scp-mes-ask-item${isPinned ? ' active' : ''}" data-act="pin">
+            <i class="fa-solid fa-thumbtack"></i>
+            <span>${isPinned ? 'Unpin from Picked Context' : 'Pin to Picked Context'}</span>
+        </button>
+    `;
+
+      pop.querySelectorAll('.scp-mes-ask-item').forEach(btn => {
+          btn.addEventListener('click', (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              _executeMessageAction(btn.dataset.act, info.index);
+          });
+      });
+
+      document.body.appendChild(pop);
+      _activePopover = pop;
+
+      const rect = anchorEl.getBoundingClientRect();
+      const popRect = pop.getBoundingClientRect();
+      let left = rect.right - popRect.width;
+      let top = rect.bottom + 6;
+      if (left < 8) left = Math.max(8, rect.left);
+      if (left + popRect.width > window.innerWidth - 8) left = Math.max(8, window.innerWidth - popRect.width - 8);
+      if (top + popRect.height > window.innerHeight - 8) top = Math.max(8, rect.top - popRect.height - 6);
+
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+
+      _outsideHandler = (e) => {
+          if (e.type === 'keydown') {
+              if (e.key === 'Escape') closeAskCopilotPopover();
+              return;
+          }
+          if (pop.contains(e.target) || anchorEl.contains(e.target)) return;
+          closeAskCopilotPopover();
+      };
+      setTimeout(() => {
+          if (_activePopover === pop) {
+              document.addEventListener('pointerdown', _outsideHandler, true);
+              document.addEventListener('keydown', _outsideHandler, true);
+          }
+      }, 0);
+  }
+
+  function _createAskButton(mesIndex) {
+      const btn = document.createElement('div');
+      btn.className = `mes_button ${BTN_CLASS} fa-solid fa-wand-magic-sparkles`;
+      btn.title = 'Ask ST-Copilot about this message';
+      btn.setAttribute('role', 'button');
+      btn.setAttribute('tabindex', '0');
+      btn.setAttribute('aria-label', 'Ask ST-Copilot about this message');
+      btn.dataset.mesid = String(mesIndex);
+
+      const trigger = (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const mesEl = btn.closest('.mes');
+          const idx = Number(mesEl?.getAttribute('mesid') ?? btn.dataset.mesid);
+          if (!Number.isInteger(idx) || idx < 0) return;
+          if (_activePopover && _activePopover.dataset?.mesid === String(idx)) {
+              closeAskCopilotPopover();
+              return;
+          }
+          _openAskCopilotPopover(btn, idx);
+          if (_activePopover) _activePopover.dataset.mesid = String(idx);
+      };
+
+      btn.addEventListener('click', trigger);
+      btn.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') trigger(e);
+      });
+      return btn;
+  }
+
+  function syncChatMessageActionButtons() {
+      if (typeof document === 'undefined') return;
+      const s = getSettings();
+      const enabled = s.enabled !== false;
+      const mode = enabled ? normalizeChatMessageActionMode(s.chatMessageActionMode) : 'off';
+
+      const chatEl = document.getElementById('chat');
+      if (!chatEl) return;
+
+      const messages = chatEl.querySelectorAll('.mes[mesid]');
+      messages.forEach(mesEl => {
+          const mesid = Number(mesEl.getAttribute('mesid'));
+          const existing = mesEl.querySelector(`.${BTN_CLASS}`);
+
+          if (mode === 'off' || !Number.isInteger(mesid) || mesid < 0) {
+              existing?.remove();
+              return;
+          }
+
+          const targetBar = mode === 'menu'
+              ? mesEl.querySelector('.extraMesButtons')
+              : mesEl.querySelector('.mes_buttons');
+          if (!targetBar) return;
+
+          if (existing) {
+              existing.dataset.mesid = String(mesid);
+              if (existing.parentElement === targetBar) return;
+              existing.remove();
+          }
+
+          const btn = _createAskButton(mesid);
+          if (mode === 'bar') {
+              const editBtn = targetBar.querySelector('.mes_edit');
+              if (editBtn) targetBar.insertBefore(btn, editBtn);
+              else targetBar.appendChild(btn);
+          } else {
+              targetBar.appendChild(btn);
+          }
+      });
+  }
+
+  function _scheduleSync() {
+      clearTimeout(_syncTimer);
+      _syncTimer = setTimeout(syncChatMessageActionButtons, 60);
+  }
+
+  function initChatMessageActions() {
+      if (_initialized || typeof document === 'undefined') return;
+      _initialized = true;
+
+      const ctx = getSTContext();
+      const es = ctx.eventSource || (typeof window !== 'undefined' ? window.eventSource : null);
+      const et = ctx.event_types || (typeof window !== 'undefined' ? window.event_types : null) || {};
+      if (es && typeof es.on === 'function') {
+          const evts = [
+              et.CHAT_CHANGED || 'chat_id_changed',
+              et.MESSAGE_RECEIVED || 'message_received',
+              et.MESSAGE_SENT || 'message_sent',
+              et.MESSAGE_EDITED || 'message_edited',
+              et.MESSAGE_UPDATED || 'message_updated',
+              et.MESSAGE_SWIPED || 'message_swiped',
+              et.MORE_MESSAGES_LOADED || 'more_messages_loaded',
+          ];
+          evts.forEach(ev => {
+              if (ev) es.on(ev, _scheduleSync);
+          });
+      }
+
+      const chatEl = document.getElementById('chat');
+      if (chatEl && typeof MutationObserver !== 'undefined') {
+          _observer = new MutationObserver((mutations) => {
+              for (const m of mutations) {
+                  if (m.addedNodes && m.addedNodes.length > 0) {
+                      _scheduleSync();
+                      break;
+                  }
+              }
+          });
+          _observer.observe(chatEl, { childList: true });
+      }
+
+      syncChatMessageActionButtons();
+  }
+
+  var featureMessageActions = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    buildMessageActionPrompt: buildMessageActionPrompt,
+    closeAskCopilotPopover: closeAskCopilotPopover,
+    getChatMessageByIndex: getChatMessageByIndex,
+    initChatMessageActions: initChatMessageActions,
+    normalizeChatMessageActionMode: normalizeChatMessageActionMode,
+    syncChatMessageActionButtons: syncChatMessageActionButtons,
+    togglePickedMessageIndex: togglePickedMessageIndex
+  });
 
   exports.refreshSessionDropdown = refreshSessionDropdown;
   exports.updatePinButtonUI = updatePinButtonUI;

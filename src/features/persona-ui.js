@@ -65,7 +65,42 @@ function _describePersonaOp(op) {
     if (kind === 'unlock_from_chat') return 'Unlock persona from current chat';
     if (kind === 'lock_to_character') return 'Lock persona to current character';
     if (kind === 'unlock_from_character') return 'Unlock persona from current character';
+    if (kind === 'add_scenario_note') {
+        const name = op.name ?? op.label ?? 'Scenario Note';
+        const body = String(op.description ?? op.value ?? op.text ?? '');
+        const actStr = op.activate === false ? 'inactive' : (op.target_character ? `active for ${op.target_character}` : 'active for current character');
+        return `[${name}] (${actStr}): ${body.slice(0, 120)}${body.length > 120 ? '…' : ''}`;
+    }
+    if (kind === 'edit_scenario_note') {
+        const target = op.note || op.note_name || op.name || op.id || 'Scenario Note';
+        const renamePart = op.new_name ? ` → "${op.new_name}"` : '';
+        const body = op.description !== undefined ? String(op.description) : (op.value !== undefined ? String(op.value) : '');
+        return `[${target}${renamePart}]${body ? ': ' + body.slice(0, 110) + (body.length > 110 ? '…' : '') : ''}`;
+    }
+    if (kind === 'patch_scenario_note') {
+        const target = op.note || op.note_name || op.name || op.id || 'Scenario Note';
+        return `Patch note "${target}" (${(op.patches || []).length || 1} patch)`;
+    }
+    if (kind === 'delete_scenario_note') {
+        return `Delete Scenario Note "${op.note || op.note_name || op.name || op.id || ''}"`;
+    }
+    if (kind === 'set_scenario_note_active' || kind === 'activate_scenario_note' || kind === 'deactivate_scenario_note') {
+        const target = op.note || op.note_name || op.name || op.id || '';
+        const isAct = kind === 'activate_scenario_note' ? true : (kind === 'deactivate_scenario_note' ? false : Boolean(op.active ?? op.value ?? true));
+        const scope = op.target_character || op.character ? ` for ${op.target_character || op.character}` : ' for current character';
+        return `${isAct ? 'Activate' : 'Deactivate'} Scenario Note "${target}"${scope}`;
+    }
     return kind;
+}
+
+function _findNoteInInfo(info, op) {
+    const list = Array.isArray(info?.appendices) ? info.appendices : [];
+    const lookup = String(op.id || op.note || op.note_name || op.name || '').trim();
+    if (!lookup) return null;
+    const lower = lookup.toLowerCase();
+    return list.find(n => n.id === lookup || n.name === lookup)
+        || list.find(n => String(n.id || '').toLowerCase() === lower || String(n.name || '').toLowerCase() === lower)
+        || null;
 }
 
 export function renderPersonaProposalCard(changes, msgEl) {
@@ -76,6 +111,7 @@ export function renderPersonaProposalCard(changes, msgEl) {
     const activeId = getActivePersonaId();
     let modifiesActive = false;
     let hasCreate = false;
+    let hasAddNote = false;
 
     const items = [];
     changes.forEach((raw, idx) => {
@@ -101,15 +137,28 @@ export function renderPersonaProposalCard(changes, msgEl) {
 
             (copy.ops || []).forEach((op, oi) => {
                 const kind = String(op.op || op.action || 'edit').toLowerCase();
+                if (kind === 'add_scenario_note') hasAddNote = true;
+                const actionBadge = kind === 'add_scenario_note' ? '+ Note'
+                    : kind === 'edit_scenario_note' ? '✎ Note'
+                    : kind === 'patch_scenario_note' ? '✂ Note'
+                    : kind === 'delete_scenario_note' ? '✕ Note'
+                    : (kind === 'set_scenario_note_active' || kind === 'activate_scenario_note' || kind === 'deactivate_scenario_note') ? '⚡ Toggle'
+                    : kind.replace(/_/g, ' ');
+                const noteTitleSuffix = ['add_scenario_note', 'edit_scenario_note', 'patch_scenario_note', 'delete_scenario_note', 'set_scenario_note_active', 'activate_scenario_note', 'deactivate_scenario_note'].includes(kind)
+                    ? ` "${op.note || op.note_name || op.name || op.id || ''}"`
+                    : '';
                 items.push({
                     id: `persona_edit_${idx}_${oi}`,
-                    action: 'edit',
-                    actionLabel: kind.replace(/_/g, ' '),
-                    title: `${displayTarget}: ${kind.replace(/_/g, ' ')}`,
+                    action: kind === 'add_scenario_note' ? 'create' : (kind === 'delete_scenario_note' ? 'delete' : 'edit'),
+                    actionLabel: actionBadge,
+                    title: `${displayTarget}: ${kind.replace(/_/g, ' ')}${noteTitleSuffix}`,
                     subtitle: resolvedId || copy.persona || 'active persona',
                     preview: _describePersonaOp(op),
                     selected: true,
-                    hasDiff: ['set_description', 'overwrite', 'patch_description', 'replace', 'prepend_description', 'append_description'].includes(kind),
+                    hasDiff: [
+                        'set_description', 'overwrite', 'patch_description', 'replace', 'prepend_description', 'append_description',
+                        'add_scenario_note', 'edit_scenario_note', 'patch_scenario_note', 'delete_scenario_note',
+                    ].includes(kind),
                     data: { kind: 'edit', persona: copy.persona, resolvedId, op },
                 });
             });
@@ -143,19 +192,37 @@ export function renderPersonaProposalCard(changes, msgEl) {
         saveSessionsToMetadata();
     };
 
-    // Opt-in checkbox for switching to newly created persona (unchecked by default for mid-chat safety)
+    // Opt-in checkbox for switching to newly created persona (unchecked by default)
+    // and checked-by-default checkbox for activating newly added Scenario Notes for the current character.
     let switchAfterCreate = false;
+    let activateNewNotes = true;
     let headerExtraEl = null;
-    if (hasCreate) {
-        const lbl = document.createElement('label');
-        lbl.className = 'scp-sp-check';
-        lbl.style.cssText = 'font-size:11px;gap:5px;white-space:nowrap;';
-        const cb = document.createElement('input');
-        cb.type = 'checkbox';
-        cb.checked = false;
-        cb.addEventListener('change', () => { switchAfterCreate = cb.checked; });
-        lbl.append(cb, Object.assign(document.createElement('span'), { textContent: 'Switch to new persona' }));
-        headerExtraEl = lbl;
+    if (hasCreate || hasAddNote) {
+        const wrap = document.createElement('div');
+        wrap.style.cssText = 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;';
+        if (hasCreate) {
+            const lbl = document.createElement('label');
+            lbl.className = 'scp-sp-check';
+            lbl.style.cssText = 'font-size:11px;gap:5px;white-space:nowrap;';
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.checked = false;
+            cb.addEventListener('change', () => { switchAfterCreate = cb.checked; });
+            lbl.append(cb, Object.assign(document.createElement('span'), { textContent: 'Switch to new persona' }));
+            wrap.appendChild(lbl);
+        }
+        if (hasAddNote) {
+            const lbl = document.createElement('label');
+            lbl.className = 'scp-sp-check';
+            lbl.style.cssText = 'font-size:11px;gap:5px;white-space:nowrap;';
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.checked = true;
+            cb.addEventListener('change', () => { activateNewNotes = cb.checked; });
+            lbl.append(cb, Object.assign(document.createElement('span'), { textContent: 'Activate new note(s) for current character' }));
+            wrap.appendChild(lbl);
+        }
+        headerExtraEl = wrap;
     }
 
     const warningText = modifiesActive
@@ -175,9 +242,26 @@ export function renderPersonaProposalCard(changes, msgEl) {
         onDiff: (item) => {
             if (item.data.kind !== 'edit') return;
             const info = getPersona(item.data.persona);
-            const orig = info.error ? '' : (info.description || '');
             const op = item.data.op;
             const kind = String(op.op || op.action || '').toLowerCase();
+            if (kind === 'add_scenario_note') {
+                openTextDiffModal(`New Scenario Note: "${op.name || 'Scenario Note'}"`, '', String(op.description ?? op.value ?? op.text ?? ''));
+                return;
+            }
+            if (kind === 'edit_scenario_note' || kind === 'patch_scenario_note' || kind === 'delete_scenario_note') {
+                const existing = _findNoteInInfo(info, op);
+                const origNote = existing?.description || '';
+                let nextNote = origNote;
+                if (kind === 'delete_scenario_note') nextNote = '';
+                else if (kind === 'edit_scenario_note') nextNote = op.description !== undefined ? String(op.description) : (op.value !== undefined ? String(op.value) : origNote);
+                else if (kind === 'patch_scenario_note') {
+                    const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
+                    for (const p of patches) nextNote = applySearchReplaceToField(nextNote, p.search || p.anchor || '', p.replace ?? '').result;
+                }
+                openTextDiffModal(`Diff: Scenario Note "${existing?.name || op.note || op.name || ''}"`, origNote, nextNote);
+                return;
+            }
+            const orig = info.error ? '' : (info.description || '');
             let next = orig;
             if (kind === 'set_description' || kind === 'overwrite') next = String(op.description ?? op.value ?? '');
             else if (kind === 'prepend_description') next = String(op.value ?? op.text ?? '') + (orig ? '\n\n' + orig : '');
@@ -223,6 +307,21 @@ export function renderPersonaProposalCard(changes, msgEl) {
                 inp.type = 'text'; inp.className = 'scp-lb-pe-input'; inp.value = String(op.name ?? op.value ?? '');
                 inp.addEventListener('input', () => { op.name = inp.value; });
                 container.appendChild(mkRow('Name', inp));
+            } else if (kind === 'add_scenario_note' || kind === 'edit_scenario_note') {
+                const nameInp = document.createElement('input');
+                nameInp.type = 'text'; nameInp.className = 'scp-lb-pe-input';
+                nameInp.value = kind === 'add_scenario_note'
+                    ? String(op.name ?? op.label ?? '')
+                    : String(op.new_name ?? op.name ?? op.note ?? '');
+                nameInp.addEventListener('input', () => {
+                    if (kind === 'add_scenario_note') op.name = nameInp.value;
+                    else op.new_name = nameInp.value;
+                });
+                const descTa = document.createElement('textarea');
+                descTa.className = 'scp-lb-pe-textarea'; descTa.rows = 4;
+                descTa.value = String(op.description ?? op.value ?? op.text ?? '');
+                descTa.addEventListener('input', () => { op.description = descTa.value; });
+                container.append(mkRow('Note Label', nameInp), mkRow('Note Text', descTa));
             } else {
                 container.textContent = _describePersonaOp(op);
             }
@@ -257,20 +356,28 @@ export function renderPersonaProposalCard(changes, msgEl) {
             }
 
             for (const { persona, items: bucketItems } of editBuckets.values()) {
-                const ops = bucketItems.map(i => i.data.op);
+                const ops = bucketItems.map(i => {
+                    const op = i.data.op;
+                    const kind = String(op?.op || op?.action || '').toLowerCase();
+                    if (kind === 'add_scenario_note') {
+                        return { ...op, activate: activateNewNotes && op.activate !== false };
+                    }
+                    return op;
+                });
                 const res = await editPersona(persona, ops);
                 const appliedOps = new Set(res.applied);
                 const appliedThisBucket = [];
-                for (const it of bucketItems) {
-                    if (appliedOps.has(it.data.op)) {
+                bucketItems.forEach((it, bi) => {
+                    const sentOp = ops[bi];
+                    if (appliedOps.has(sentOp)) {
                         appliedOut.push({ item: it, summary: it.title });
                         pendingIds.delete(it.id);
-                        appliedThisBucket.push(it.data.op);
+                        appliedThisBucket.push(sentOp);
                     } else {
-                        const fRec = res.failed.find(f => f.op === it.data.op);
+                        const fRec = res.failed.find(f => f.op === sentOp);
                         failedOut.push({ item: it, error: fRec?.error || 'Failed to apply' });
                     }
-                }
+                });
                 if (appliedThisBucket.length) {
                     historyChanges.push({ action: 'edit', persona, ops: appliedThisBucket });
                 }

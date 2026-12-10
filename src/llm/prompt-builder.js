@@ -18,11 +18,48 @@ import { buildChatEditAIInstructions } from '../features/feature-chatedit-engine
 import { buildMemoryContextBlock, buildMemoryAIInstructions } from '../features/feature-memory.js';
 import { buildToolCallsSystemBlock } from '../features/feature-tools-engine.js';
 import { getSessionPreset, buildPresetContextBlock, buildPresetEditAIInstructions, transformOutsideVerbatim } from '../features/feature-preset-engine.js';
+import { buildStructuredUserPersonaXml } from '../features/persona-engine.js';
 import { buildWorkspaceContextBlocks, calculateTokenBreakdown } from '../core/workspace.js';
 
 let _personaInstrHook = null;
 export function registerPersonaPromptBuilder(fn) {
     _personaInstrHook = fn;
+}
+
+export function buildUserPersonaPromptBlock(settings) {
+    if (!settings?.includeUserPersonality) return '';
+    const ctx = SillyTavern.getContext();
+    const userName = ctx.name1 || 'User';
+
+    if (settings.useAspectEvolutia) {
+        const aeUserFields = _getAspectEvolutiaPersonaFields();
+        if (aeUserFields && aeUserFields.length) {
+            const aeContent = aeUserFields
+                .map(f => `<evolutia_user_field name="${escHtml(f.name)}">\n${f.content}\n</evolutia_user_field>`)
+                .join('\n\n');
+            return `<user_persona name="${escHtml(userName)}">\n${aeContent}\n</user_persona>`;
+        }
+    }
+
+    return buildStructuredUserPersonaXml(null, getUserPersona());
+}
+
+export function buildMacroContextBlock(settings, session = null) {
+    const ctx = SillyTavern.getContext();
+    const depth = Math.max(0, parseInt(settings?.contextDepth) || 0);
+    const hasPicked = !!(session?.pickedChatIndices && session.pickedChatIndices.length > 0);
+    const hasChatMessages = (depth > 0 || hasPicked) && Array.isArray(ctx.chat) && ctx.chat.length > 0;
+    const lines = [
+        'Character card fields are provided as raw stored text: `{{user}}` is a placeholder macro for the Human\'s roleplay character and `{{char}}` is a placeholder macro for each character card\'s own name. Keep literal `{{user}}` and `{{char}}` macros when editing card fields.',
+    ];
+    if (settings?.includeUserPersonality) {
+        lines.push('Active user persona details for `{{user}}` are provided in `<user_persona>`.');
+    } else if (hasChatMessages && ctx.name1) {
+        lines.push(`User persona details are omitted by user setting. In \`<roleplay_context>\` chat messages, \`{{user}}\` appears as "${ctx.name1}".`);
+    } else {
+        lines.push('User persona details are omitted by user setting; treat `{{user}}` as a generic placeholder for the Human\'s roleplay character.');
+    }
+    return `<macro_context>\n${lines.join('\n')}\n</macro_context>`;
 }
 
 export async function buildSystemContent(settings, preset = null, session = null) {
@@ -83,26 +120,11 @@ export async function buildSystemContent(settings, preset = null, session = null
         parts.push(wsBlocks.workspaceIndexXml);
     }
 
-    {
-        const userName = ctx.name1 || 'User';
-        let inner = `Name: ${userName}`;
+    parts.push(`\n\n${buildMacroContextBlock(settings, sess)}`);
 
-        if (settings.includeUserPersonality) {
-            let hasEvolutia = false;
-            if (settings.useAspectEvolutia) {
-                const aeUserFields = _getAspectEvolutiaPersonaFields();
-                if (aeUserFields && aeUserFields.length) {
-                    const aeContent = aeUserFields.map(f => `<evolutia_user_field name="${escHtml(f.name)}">\n${f.content}\n</evolutia_user_field>`).join('\n\n');
-                    inner += `\n${aeContent}`;
-                    hasEvolutia = true;
-                }
-            }
-            if (!hasEvolutia) {
-                const personaContent = getUserPersona();
-                if (personaContent) inner += `\n${personaContent}`;
-            }
-        }
-        parts.push(`\n\n<user_persona>\n${inner}\n</user_persona>`);
+    const userPersonaBlock = buildUserPersonaPromptBlock(settings);
+    if (userPersonaBlock) {
+        parts.push(`\n\n${userPersonaBlock}`);
     }
 
     if (wsBlocks.extraPersonaXml) {
@@ -410,7 +432,8 @@ export async function getPayloadTokenBreakdown(session = null, settings = null, 
         eff.includeSystemPrompt ? (SillyTavern.getContext().systemPrompt || '') : '',
         eff.includeActivePreset ? buildActivePresetBlock() : '',
         preset ? buildPresetContextBlock(preset) : '',
-        eff.includeUserPersonality ? getUserPersona() : '',
+        buildMacroContextBlock(eff, sess),
+        buildUserPersonaPromptBlock(eff),
         modules,
     ].filter(Boolean).join('\n');
 

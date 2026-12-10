@@ -3,7 +3,7 @@ import { getSettings, saveSettings, getActiveSession, getCurrentSession } from '
 import { applyCustomTheme, bringWindowToFront } from '../ui/ui-window.js';
 import { renderContextPills } from '../ui/ui-composer.js';
 import { getUserPersona } from '../utils/util-st.js';
-import { getActivePersonaId, getAllCharacters } from '../core/st-bridge.js';
+import { getActivePersonaId, getAllCharacters, supportsPersonaScenarioNotes } from '../core/st-bridge.js';
 import { listBackups } from '../core/backup.js';
 import {
     getEffectiveWorkspaceItems,
@@ -16,7 +16,7 @@ import {
     getEffectiveCharField, getCharFieldOverride, setCharFieldOverride,
     isCharacterExcluded, setCharacterExcluded, applyCardOpsEngine, undoCardEdit,
 } from './feature-character-engine.js';
-import { editPersona, undoPersonaEdit } from './persona-engine.js';
+import { editPersona, undoPersonaEdit, getPersonaScenarioNotes } from './persona-engine.js';
 
 const FIELD_GROUPS = [
     { title: 'Identity', fields: [
@@ -391,15 +391,26 @@ function _buildCurrentInfoTab(entity, saveBtn, revertBtn) {
         _currentIsDirty = has;
     };
 
+    const personaNotesInfo = entity.isPersona ? getPersonaScenarioNotes(entity.avatar || null) : null;
+    const showScenarioNotesSection = entity.isPersona && (supportsPersonaScenarioNotes() || (personaNotesInfo?.notes?.length || 0) > 0);
+
     groups.forEach(group => {
         const section = document.createElement('div');
         section.className = 'scp-char-section';
         const h = document.createElement('div');
         h.className = 'scp-char-section-title';
-        h.textContent = group.title;
+        h.textContent = entity.isPersona && showScenarioNotesSection ? 'Base Persona' : group.title;
         section.appendChild(h);
         group.fields.forEach(f => {
-            section.appendChild(_buildFieldRow(f, () => getCharFieldValue(charRef, f.key), (val, initialVal) => {
+            const getFieldFn = () => {
+                if (entity.isPersona && f.key === 'user_persona') {
+                    const info = getPersonaScenarioNotes(entity.avatar || null);
+                    if (info.baseDescription || info.notes.length > 0) return info.baseDescription;
+                    return getUserPersona();
+                }
+                return getCharFieldValue(charRef, f.key);
+            };
+            section.appendChild(_buildFieldRow(f, getFieldFn, (val, initialVal) => {
                 if (val === initialVal) delete dirty[f.key];
                 else dirty[f.key] = val;
                 updateBtns();
@@ -407,6 +418,134 @@ function _buildCurrentInfoTab(entity, saveBtn, revertBtn) {
         });
         pane.appendChild(section);
     });
+
+    if (showScenarioNotesSection) {
+        const snSection = document.createElement('div');
+        snSection.className = 'scp-char-section';
+        const snHeader = document.createElement('div');
+        snHeader.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;gap:8px;';
+        const snTitle = document.createElement('div');
+        snTitle.className = 'scp-char-section-title';
+        snTitle.style.marginBottom = '0';
+        const addNoteBtn = document.createElement('button');
+        addNoteBtn.type = 'button';
+        addNoteBtn.className = 'scp-action-btn';
+        addNoteBtn.innerHTML = `${I.plus}<span>Add Scenario Note</span>`;
+        snHeader.append(snTitle, addNoteBtn);
+        snSection.appendChild(snHeader);
+
+        const snHint = document.createElement('div');
+        snHint.style.cssText = 'font-size:11px;color:var(--scp-text-muted);margin-bottom:8px;';
+        snHint.textContent = `Check notes to activate them for the current character/group (${personaNotesInfo?.scopeKey || '__default__'}).`;
+        snSection.appendChild(snHint);
+
+        const snList = document.createElement('div');
+        snList.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
+        snSection.appendChild(snList);
+
+        const renderNotes = () => {
+            const fresh = getPersonaScenarioNotes(entity.avatar || null);
+            snTitle.textContent = `Scenario Notes (${fresh.activeNotes.length}/${fresh.notes.length} active)`;
+            snList.innerHTML = '';
+            if (!fresh.notes.length) {
+                const empty = document.createElement('div');
+                empty.style.cssText = 'font-size:11px;color:var(--scp-text-muted);font-style:italic;';
+                empty.textContent = 'No Scenario Notes yet. Add one for route-, alternate-greeting-, or character-specific persona details.';
+                snList.appendChild(empty);
+                return;
+            }
+            for (const note of fresh.notes) {
+                const cardRow = document.createElement('div');
+                cardRow.className = 'scp-char-field-row';
+                const top = document.createElement('div');
+                top.className = 'scp-char-field-label-row';
+
+                const leftWrap = document.createElement('label');
+                leftWrap.style.cssText = 'display:flex;align-items:center;gap:6px;cursor:pointer;flex:1;min-width:0;';
+                const toggleCb = document.createElement('input');
+                toggleCb.type = 'checkbox';
+                toggleCb.checked = !!note.isActive;
+                toggleCb.title = 'Toggle active for current character/group';
+                toggleCb.addEventListener('change', async () => {
+                    await editPersona(entity.avatar || null, [{ op: 'set_scenario_note_active', id: note.id, active: toggleCb.checked }]);
+                    renderNotes();
+                });
+
+                const nameInp = document.createElement('input');
+                nameInp.type = 'text';
+                nameInp.className = 'scp-char-field-input';
+                nameInp.style.cssText = 'flex:1;min-width:0;padding:3px 7px;font-size:12px;';
+                nameInp.value = note.name;
+                leftWrap.append(toggleCb, nameInp);
+
+                const ctrls = document.createElement('div');
+                ctrls.style.cssText = 'display:flex;gap:4px;flex-shrink:0;';
+
+                const saveNoteBtn = document.createElement('button');
+                saveNoteBtn.type = 'button';
+                saveNoteBtn.className = 'scp-prop-mini-btn';
+                saveNoteBtn.textContent = 'Save';
+                saveNoteBtn.title = 'Save Scenario Note changes';
+
+                const delNoteBtn = document.createElement('button');
+                delNoteBtn.type = 'button';
+                delNoteBtn.className = 'scp-prop-mini-btn';
+                delNoteBtn.textContent = '✕';
+                delNoteBtn.title = 'Delete Scenario Note';
+                delNoteBtn.addEventListener('click', async () => {
+                    await editPersona(entity.avatar || null, [{ op: 'delete_scenario_note', id: note.id }]);
+                    toastr.info(`Deleted Scenario Note "${note.name}".`, EXT_DISPLAY);
+                    renderNotes();
+                });
+
+                ctrls.append(saveNoteBtn, delNoteBtn);
+                top.append(leftWrap, ctrls);
+
+                const ta = document.createElement('textarea');
+                ta.rows = 3;
+                ta.className = 'scp-char-field-textarea';
+                ta.value = note.description;
+
+                saveNoteBtn.addEventListener('click', async () => {
+                    const nextName = nameInp.value.trim() || note.name;
+                    const res = await editPersona(entity.avatar || null, [{
+                        op: 'edit_scenario_note',
+                        id: note.id,
+                        new_name: nextName,
+                        description: ta.value,
+                    }]);
+                    if (res.failed.length) {
+                        toastr.error(res.failed[0].error || 'Failed to save Scenario Note', EXT_DISPLAY);
+                    } else {
+                        toastr.success(`Saved Scenario Note "${nextName}".`, EXT_DISPLAY);
+                        renderNotes();
+                    }
+                });
+
+                cardRow.append(top, ta);
+                snList.appendChild(cardRow);
+            }
+        };
+
+        addNoteBtn.addEventListener('click', async () => {
+            const fresh = getPersonaScenarioNotes(entity.avatar || null);
+            const defaultName = `Scenario Note ${fresh.notes.length + 1}`;
+            const res = await editPersona(entity.avatar || null, [{
+                op: 'add_scenario_note',
+                name: defaultName,
+                description: '',
+                activate: true,
+            }]);
+            if (res.failed.length) {
+                toastr.error(res.failed[0].error || 'Failed to add Scenario Note', EXT_DISPLAY);
+            } else {
+                renderNotes();
+            }
+        });
+
+        renderNotes();
+        pane.appendChild(snSection);
+    }
 
     // Dedicated Alternate Greetings list editor for character cards
     if (!entity.isPersona) {

@@ -1295,7 +1295,7 @@ export function handleEdit(wrapEl, msg) {
         saveOnlyBtn.addEventListener('click', () => {
             const rawText = ta.value.trim();
             if (!rawText) return;
-            const newText = expandMacros(rawText);
+            const newText = getEffectiveSettings().autoExpandMacros ? expandMacros(rawText) : rawText;
             
             const msgObj = session.messages.find(m => m.id === msg.id);
             if (msgObj) { msgObj.content = newText; saveSessionsToMetadata(); }
@@ -1314,7 +1314,7 @@ export function handleEdit(wrapEl, msg) {
     saveBtn.addEventListener('click', async () => {
         const rawText = ta.value.trim();
         if (!rawText) return;
-        const newText = expandMacros(rawText);
+        const newText = getEffectiveSettings().autoExpandMacros ? expandMacros(rawText) : rawText;
         
         const msgObj = session.messages.find(m => m.id === msg.id);
         if (msgObj) { msgObj.content = newText; saveSessionsToMetadata(); }

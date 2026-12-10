@@ -233,16 +233,27 @@ export function renderUnifiedChangesetCard({ charChanges = [], lbChanges = [], p
             const targetLabel = !info.error ? info.name : (copy.persona || 'Active Persona');
             (copy.ops || []).forEach((op, oi) => {
                 const kind = String(op.op || op.action || 'edit').toLowerCase();
+                const isNoteOp = ['add_scenario_note', 'edit_scenario_note', 'patch_scenario_note', 'delete_scenario_note', 'set_scenario_note_active', 'activate_scenario_note', 'deactivate_scenario_note'].includes(kind);
+                const noteLabel = op.note || op.note_name || op.name || op.id || '';
+                const actionLabel = kind === 'add_scenario_note' ? '+ Note'
+                    : kind === 'edit_scenario_note' ? '✎ Note'
+                    : kind === 'patch_scenario_note' ? '✂ Note'
+                    : kind === 'delete_scenario_note' ? '✕ Note'
+                    : (kind === 'set_scenario_note_active' || kind === 'activate_scenario_note' || kind === 'deactivate_scenario_note') ? '⚡ Toggle'
+                    : kind.replace(/_/g, ' ');
                 items.push({
                     id: `cs_persona_edit_${idx}_${oi}`,
                     group: `👤 Persona: ${targetLabel}`,
-                    action: 'edit',
-                    actionLabel: kind.replace(/_/g, ' '),
-                    title: kind.replace(/_/g, ' '),
+                    action: kind === 'add_scenario_note' ? 'create' : (kind === 'delete_scenario_note' ? 'delete' : 'edit'),
+                    actionLabel,
+                    title: isNoteOp && noteLabel ? `${kind.replace(/_/g, ' ')}: ${noteLabel}` : kind.replace(/_/g, ' '),
                     subtitle: resolvePersonaAvatarId(copy.persona) || 'active persona',
-                    preview: String(op.description ?? op.value ?? op.name ?? '').slice(0, 140),
+                    preview: String(op.description ?? op.value ?? op.name ?? op.note ?? '').slice(0, 140),
                     selected: true,
-                    hasDiff: ['set_description', 'overwrite', 'patch_description', 'replace', 'prepend_description', 'append_description'].includes(kind),
+                    hasDiff: [
+                        'set_description', 'overwrite', 'patch_description', 'replace', 'prepend_description', 'append_description',
+                        'add_scenario_note', 'edit_scenario_note', 'patch_scenario_note', 'delete_scenario_note',
+                    ].includes(kind),
                     data: { domain: 'persona', kind: 'edit', persona: copy.persona, op },
                 });
             });
@@ -310,10 +321,29 @@ export function renderUnifiedChangesetCard({ charChanges = [], lbChanges = [], p
                 openLBDiffModal(item.data.change, origEntry);
             } else if (item.data.domain === 'persona' && item.data.kind === 'edit') {
                 const info = getPersona(item.data.persona);
-                const orig = info.error ? '' : (info.description || '');
                 const op = item.data.op;
-                let next = orig;
                 const kind = String(op.op || op.action || '').toLowerCase();
+                if (kind === 'add_scenario_note') {
+                    openTextDiffModal(`New Scenario Note: "${op.name || 'Scenario Note'}"`, '', String(op.description ?? op.value ?? op.text ?? ''));
+                    return;
+                }
+                if (kind === 'edit_scenario_note' || kind === 'patch_scenario_note' || kind === 'delete_scenario_note') {
+                    const list = Array.isArray(info?.appendices) ? info.appendices : [];
+                    const lookup = String(op.id || op.note || op.note_name || op.name || '').trim().toLowerCase();
+                    const existing = list.find(n => String(n.id || '').toLowerCase() === lookup || String(n.name || '').toLowerCase() === lookup) || null;
+                    const origNote = existing?.description || '';
+                    let nextNote = origNote;
+                    if (kind === 'delete_scenario_note') nextNote = '';
+                    else if (kind === 'edit_scenario_note') nextNote = op.description !== undefined ? String(op.description) : (op.value !== undefined ? String(op.value) : origNote);
+                    else if (kind === 'patch_scenario_note') {
+                        const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
+                        for (const p of patches) nextNote = applySearchReplaceToField(nextNote, p.search || p.anchor || '', p.replace ?? '').result;
+                    }
+                    openTextDiffModal(`Diff: Scenario Note "${existing?.name || op.note || op.name || ''}"`, origNote, nextNote);
+                    return;
+                }
+                const orig = info.error ? '' : (info.description || '');
+                let next = orig;
                 if (kind === 'set_description' || kind === 'overwrite') next = String(op.description ?? op.value ?? '');
                 else if (kind === 'prepend_description') next = String(op.value ?? op.text ?? '') + (orig ? '\n\n' + orig : '');
                 else if (kind === 'append_description') next = (orig ? orig + '\n\n' : '') + String(op.value ?? op.text ?? '');

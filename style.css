@@ -755,7 +755,7 @@
     width: 100%; width: 100vw;
     height: 100vh; height: 100dvh;
     background: rgba(0,0,0,0.72);
-    backdrop-filter: blur(8px); z-index: 999999;
+    backdrop-filter: blur(8px); z-index: 2147483050;
     display: flex; align-items: center; justify-content: center;
     opacity: 0; transition: opacity 0.15s;
     box-sizing: border-box;
@@ -6305,7 +6305,8 @@ details.scp-cl-entry[open] .scp-cl-entry-summary::before { transform: rotate(90d
     .scp-tbtn,
     .scp-ctx-pill,
     .scp-mgr-ws-pill,
-    .scp-sp-rail .scp-sp-tab {
+    .scp-sp-rail .scp-sp-tab,
+    .scp-mes-ask-item {
         min-height: 38px;
     }
     .scp-hbtn,
@@ -6319,9 +6320,106 @@ details.scp-cl-entry[open] .scp-cl-entry-summary::before { transform: rotate(90d
     .scp-window *,
     .scp-settings-panel,
     .scp-settings-panel *,
+    .scp-mes-ask-popover,
     html.scp-docked-push body #sheld {
         transition-duration: 0.01ms !important;
         animation-duration: 0.01ms !important;
         animation-iteration-count: 1 !important;
     }
+}
+
+/* ── v3.1 "Ask Copilot" Chat Message Action Button & Popover ───────────────── */
+.scp-mes-ask-btn {
+    color: var(--scp-accent, #7c6dfa) !important;
+    opacity: 0.78;
+    transition: opacity 0.14s ease, transform 0.14s ease;
+}
+.scp-mes-ask-btn:hover,
+.scp-mes-ask-btn:focus-visible {
+    opacity: 1;
+    transform: scale(1.08);
+}
+
+.scp-mes-ask-popover {
+    position: fixed;
+    min-width: 224px;
+    max-width: min(290px, calc(100vw - 16px));
+    background: var(--scp-bg, rgba(16, 16, 22, 0.97));
+    color: var(--scp-text, #e8e8f0);
+    border: var(--scp-border, 1px solid rgba(255, 255, 255, 0.12));
+    border-radius: 10px;
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.58), 0 4px 12px rgba(0, 0, 0, 0.35);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    padding: 5px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-family: var(--scp-font, system-ui, sans-serif);
+    box-sizing: border-box;
+    animation: scp-panel-in 0.14s ease;
+}
+
+.scp-mes-ask-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px 6px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    margin-bottom: 2px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--scp-accent, #7c6dfa);
+}
+.scp-mes-ask-hdr small {
+    font-weight: 500;
+    color: var(--scp-text-muted, #8e8ea8);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 145px;
+}
+
+.scp-mes-ask-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 7px 9px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--scp-text, #e8e8f0);
+    font-size: 12px;
+    font-family: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+}
+.scp-mes-ask-item i {
+    width: 14px;
+    text-align: center;
+    color: var(--scp-text-muted, #8e8ea8);
+    flex-shrink: 0;
+}
+.scp-mes-ask-item:hover,
+.scp-mes-ask-item:focus-visible {
+    background: var(--scp-accent-bg, rgba(124, 109, 250, 0.16));
+    color: var(--scp-accent, #7c6dfa);
+    outline: none;
+}
+.scp-mes-ask-item:hover i,
+.scp-mes-ask-item.active i {
+    color: var(--scp-accent, #7c6dfa);
+}
+.scp-mes-ask-item.active {
+    color: var(--scp-accent, #7c6dfa);
+    font-weight: 600;
+}
+
+.scp-mes-ask-sep {
+    height: 1px;
+    background: rgba(255, 255, 255, 0.08);
+    margin: 3px 4px;
 }

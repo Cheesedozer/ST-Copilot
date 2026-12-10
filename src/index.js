@@ -719,6 +719,7 @@ async function init() {
     }
     
     addWandButton();
+    import('./features/feature-message-actions.js').then(m => m.initChatMessageActions()).catch(console.error);
     checkChangelogAutoShow();
     _takeProfileSnapshot();
     updateMemoryDot();

@@ -59,6 +59,7 @@ export function getSettings() {
         performanceMode: false,
         windowVisible: false,
         windowMode: 'floating',
+        chatMessageActionMode: 'bar',
         dockWidth: 420,
         sessionDropdownFilter: 'current',
         minimized: false,

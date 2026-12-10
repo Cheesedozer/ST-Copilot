@@ -570,6 +570,7 @@ export async function editMemoryDialog(id) {
     const result = await new Promise(resolve => {
         const overlay = document.createElement('div');
         overlay.className = 'scp-dialog-overlay';
+        overlay.style.zIndex = '2147483050';
 
         const scopeOptions = [
             { val: 'global', text: 'Global (All chats & sessions)' },

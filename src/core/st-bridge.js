@@ -91,6 +91,82 @@ export function getAllCharacters() {
     return Array.isArray(ctx.characters) ? ctx.characters : [];
 }
 
+export const PERSONA_APPENDICES_DEFAULT_SCOPE_KEY = '__default__';
+
+/**
+ * Detect whether ST-Copilot is running inside SillyBunny (which supports native Persona Scenario Notes).
+ */
+export function isSillyBunnyHost() {
+    const ctx = getSTContext();
+    if (ctx.isSillyBunny === true) return true;
+    if (typeof window !== 'undefined' && (window.__isSillyBunny || window.SillyBunny)) return true;
+    if (typeof document !== 'undefined') {
+        if (
+            document.getElementById('persona_appendices_heading')
+            || document.getElementById('persona_appendices_list')
+            || document.querySelector('[data-sillybunny], .sb-conversation-shell')
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * True when running on SillyBunny OR when existing persona descriptors already contain Scenario Notes metadata.
+ */
+export function supportsPersonaScenarioNotes() {
+    if (isSillyBunnyHost()) return true;
+    const pu = getPowerUserSettings();
+    const descs = pu.persona_descriptions;
+    if (descs && typeof descs === 'object') {
+        for (const d of Object.values(descs)) {
+            if (d && typeof d === 'object' && (Array.isArray(d.appendices) || (d.activeAppendices && typeof d.activeAppendices === 'object'))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/**
+ * Resolve SillyBunny's Scenario Note activation scope key (`selected_group || character.avatar || '__default__'`).
+ * When `targetCharacter` is supplied, resolves that character's avatar (or group ID) for cross-canon edits.
+ */
+export function getPersonaAppendixScopeKey(targetCharacter = null) {
+    const ctx = getSTContext();
+    if (targetCharacter) {
+        const clean = String(targetCharacter).trim();
+        if (clean === PERSONA_APPENDICES_DEFAULT_SCOPE_KEY || clean.toLowerCase() === 'default') {
+            return PERSONA_APPENDICES_DEFAULT_SCOPE_KEY;
+        }
+        const groups = Array.isArray(ctx.groups) ? ctx.groups : [];
+        const matchedGroup = groups.find(g => g && (String(g.id) === clean || String(g.name || '').toLowerCase() === clean.toLowerCase()));
+        if (matchedGroup?.id) return String(matchedGroup.id);
+
+        const resolved = resolveCharacterEntity(clean);
+        if (resolved?.avatar) return String(resolved.avatar);
+        return clean;
+    }
+
+    const groupId = ctx.groupId || (typeof window !== 'undefined' ? window.selected_group : null);
+    if (groupId) return String(groupId);
+
+    const activeChar = getActiveCharacter();
+    if (activeChar?.avatar) return String(activeChar.avatar);
+
+    return PERSONA_APPENDICES_DEFAULT_SCOPE_KEY;
+}
+
+export async function emitPersonaUpdated(avatarId) {
+    const ctx = getSTContext();
+    const es = ctx.eventSource || (typeof window !== 'undefined' ? window.eventSource : null);
+    const et = ctx.event_types || (typeof window !== 'undefined' ? window.event_types : null) || {};
+    if (es && typeof es.emit === 'function') {
+        try { await es.emit(et.PERSONA_UPDATED || 'persona_updated', avatarId); } catch (_) {}
+    }
+}
+
 export async function refreshCharacter(avatar) {
     const ctx = getSTContext();
     let refreshed = false;
