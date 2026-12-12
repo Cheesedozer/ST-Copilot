@@ -1,8 +1,8 @@
-import { DEFAULT_TOOLS_PROMPT, TOOL_DEFINITIONS } from '../constants.js';
+import { TOOL_DEFINITIONS } from '../constants.js';
 import { escHtml } from '../utils/util-dom.js';
 import { _dbgAdd } from '../utils/util-debug.js';
 import { getSettings, saveSettings } from '../session.js';
-import { openSettingsPanel } from '../ui/ui-settings.js';
+import { getToolsSystemPromptText } from './feature-tools-engine.js';
 
 // Results can be huge (read_preset returns whole prompts). The panel only shows a small
 // scrolling box, so cap what goes into the DOM.
@@ -85,44 +85,18 @@ export function postProcessToolCalls(containerEl, toolCalls) {
     }
 }
 
-let _toolsUiBound = false;
-
 export function setupToolsSettingsUI() {
     const s = getSettings();
     const listEl = document.getElementById('scp-sp-tools-list');
     if (!listEl) return;
-    
+
     const ta = document.getElementById('scp-sp-tools-prompt');
-    if (ta) ta.value = s.toolsSystemPrompt || '';
+    if (ta) ta.value = getToolsSystemPromptText(s);
 
     const setC = (id, val) => { const el = document.getElementById(id); if (el) el.checked = !!val; };
     const setV = (id, val) => { const el = document.getElementById(id); if (el) el.value = val ?? ''; };
     setC('scp-sp-tools-enabled', s.toolsEnabled);
     setV('scp-sp-tools-max-rounds', s.toolsMaxRounds ?? 5);
-
-    if (!_toolsUiBound) {
-        _toolsUiBound = true;
-        ta?.addEventListener('input', () => { getSettings().toolsSystemPrompt = ta.value; saveSettings(); });
-        document.getElementById('scp-sp-tools-reset')?.addEventListener('click', () => {
-            getSettings().toolsSystemPrompt = ''; saveSettings();
-            const taNow = document.getElementById('scp-sp-tools-prompt');
-            if (taNow) taNow.value = DEFAULT_TOOLS_PROMPT;
-        });
-        document.getElementById('scp-sp-tools-enabled')?.addEventListener('change', e => {
-            getSettings().toolsEnabled = e.target.checked; saveSettings();
-            const stEl = document.getElementById('scp-tools-enabled'); if (stEl) stEl.checked = e.target.checked;
-        });
-        document.getElementById('scp-sp-tools-max-rounds')?.addEventListener('input', e => {
-            getSettings().toolsMaxRounds = parseInt(e.target.value) || 5; saveSettings();
-        });
-        document.getElementById('scp-open-tools-settings')?.addEventListener('click', () => {
-            openSettingsPanel();
-            setTimeout(() => {
-                const tab = document.querySelector('[data-sptab="tools"]');
-                if (tab) tab.click();
-            }, 80);
-        });
-    }
 
     const streamingOff = s.forceStreaming === 'off';
 

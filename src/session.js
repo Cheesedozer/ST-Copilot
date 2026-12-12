@@ -152,6 +152,7 @@ export function getSettings() {
         memoryNotify: true,
         memories: {},
         toolsEnabled: true,
+        toolsSystemPrompt: '',
         toolsMaxRounds: 5,
         toolsEnabled_search_chat: true,
         toolsEnabled_search_lorebook: true,

@@ -149,6 +149,11 @@ const _SETTINGS_DEF = [
 
     // ── Tools ─────────────────────────────────────────────────────────────────
     { key: 'toolsEnabled', stId: 'scp-tools-enabled', spId: 'scp-sp-tools-enabled', type: 'checkbox', updCtx: true },
+    { key: 'toolsMaxRounds', stId: null, spId: 'scp-sp-tools-max-rounds', type: 'input',
+      fromSetting: s => s.toolsMaxRounds ?? 5, toVal: v => parseInt(v) || 5 },
+    { key: 'toolsSystemPrompt', stId: null, spId: 'scp-sp-tools-prompt', type: 'textarea', updCtx: true,
+      fromSetting: s => (typeof s.toolsSystemPrompt === 'string' && s.toolsSystemPrompt.trim()) ? s.toolsSystemPrompt : DEFAULT_TOOLS_PROMPT,
+      toVal: v => (!v.trim() || v.trim() === DEFAULT_TOOLS_PROMPT.trim()) ? '' : v },
 
     // ── Misc ──────────────────────────────────────────────────────────────────
     { key: 'pickerPreviewLines',     stId: 'scp-picker-lines',      spId: 'scp-sp-picker-lines',      type: 'input', toVal: v => parseInt(v) || 1 },
@@ -1283,6 +1288,7 @@ export function setupSettingsPanelListeners() {
         const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Prompt', message: 'Reset tools prompt to default?' }); if (!ok) return;
         getSettings().toolsSystemPrompt = ''; saveSettings();
         const ta = document.getElementById('scp-sp-tools-prompt'); if (ta) ta.value = DEFAULT_TOOLS_PROMPT;
+        import('./ui-chat.js').then(m => m.updateMsgCount(getCurrentSession()));
         toastr.success('Tools prompt reset.', EXT_DISPLAY);
     });
 

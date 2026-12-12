@@ -37,6 +37,12 @@ export const GET_CARD_CRAFT_GUIDE_TOOL = {
     schema: { type: 'object', properties: {} },
 };
 
+export function getToolsSystemPromptText(settings) {
+    return (typeof settings?.toolsSystemPrompt === 'string' && settings.toolsSystemPrompt.trim())
+        ? settings.toolsSystemPrompt
+        : DEFAULT_TOOLS_PROMPT;
+}
+
 function _sessionHasPreset() {
     try { return !!getSessionPreset(getCurrentSession()); } catch (_) { return false; }
 }
@@ -753,7 +759,7 @@ export function buildToolCallsSystemBlock() {
         `- **${t.name}**${formatSignature(t.schema)} — ${t.description}`
     ).join('\n');
 
-    let prompt = s.toolsSystemPrompt || DEFAULT_TOOLS_PROMPT;
+    let prompt = getToolsSystemPromptText(s);
     if (!prompt.includes('{{tools_list}}')) {
         prompt += '\n\nTools available:\n{{tools_list}}';
     }

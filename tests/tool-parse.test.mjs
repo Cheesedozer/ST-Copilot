@@ -30,3 +30,37 @@ test('mentionsToolCall flags replies that tried to call a tool', () => {
     assert.ok(mentionsToolCall(`${T}tool_code\nfoo()\n${T}`));
     assert.ok(!mentionsToolCall('Here is my review.'));
 });
+
+test('getToolsSystemPromptText and UI wiring keep DEFAULT_TOOLS_PROMPT visible when unset, empty, or whitespace', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { DEFAULT_TOOLS_PROMPT } = await import('../src/constants.js');
+    const { getToolsSystemPromptText, buildToolCallsSystemBlock } = await import('../src/features/feature-tools-engine.js');
+
+    assert.equal(getToolsSystemPromptText({}), DEFAULT_TOOLS_PROMPT);
+    assert.equal(getToolsSystemPromptText({ toolsSystemPrompt: '' }), DEFAULT_TOOLS_PROMPT);
+    assert.equal(getToolsSystemPromptText({ toolsSystemPrompt: '   \n  ' }), DEFAULT_TOOLS_PROMPT);
+    assert.equal(getToolsSystemPromptText({ toolsSystemPrompt: 'Custom prompt' }), 'Custom prompt');
+
+    const prevCtx = globalThis.__stContext;
+    try {
+        globalThis.__stContext = {
+            characters: [], name1: 'User',
+            extensionSettings: { st_copilot: { toolsEnabled: true, toolsSystemPrompt: '   \n  ' } },
+            saveSettingsDebounced() {},
+        };
+        assert.ok(buildToolCallsSystemBlock().includes('You can call tools to look things up'));
+
+        globalThis.__stContext.extensionSettings.st_copilot.toolsSystemPrompt = 'Custom tools instructions {{tools_list}} {{tool_call_format}}';
+        assert.ok(buildToolCallsSystemBlock().includes('Custom tools instructions'));
+    } finally {
+        globalThis.__stContext = prevCtx;
+    }
+
+    const toolsUiSrc = readFileSync(new URL('../src/features/feature-tools-ui.js', import.meta.url), 'utf8');
+    assert.match(toolsUiSrc, /ta\.value\s*=\s*getToolsSystemPromptText\(s\)/);
+    assert.doesNotMatch(toolsUiSrc, /s\.toolsSystemPrompt\s*\|\|\s*''/);
+    assert.doesNotMatch(toolsUiSrc, /scp-sp-tools-reset/);
+
+    const settingsUiSrc = readFileSync(new URL('../src/ui/ui-settings.js', import.meta.url), 'utf8');
+    assert.match(settingsUiSrc, /key:\s*'toolsSystemPrompt'[\s\S]*?DEFAULT_TOOLS_PROMPT/);
+});
