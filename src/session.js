@@ -207,12 +207,38 @@ function _fillCharEditFields(s) {
 
 // Existing installs keep their saved quick prompt list, so the Card Review prompt is
 // added once. A flag records that, so a user who deletes it doesn't get it back.
+// Unmodified copies of an older shipped Card Review prompt are upgraded in place.
 function _migrateCardReviewQuickPrompt(s) {
-    if (s.cardReviewQPAdded) return;
-    s.cardReviewQPAdded = true;
-    if (!Array.isArray(s.quickPrompts)) return;
-    if (!s.quickPrompts.some(q => q && q.id === CARD_REVIEW_QUICK_PROMPT.id)) {
-        s.quickPrompts.push({ ...CARD_REVIEW_QUICK_PROMPT, command: 'card-review' });
+    if (!s.cardReviewQPAdded) {
+        s.cardReviewQPAdded = true;
+        if (Array.isArray(s.quickPrompts) && !s.quickPrompts.some(q => q && q.id === CARD_REVIEW_QUICK_PROMPT.id)) {
+            s.quickPrompts.push({ ...CARD_REVIEW_QUICK_PROMPT, command: 'card-review' });
+        }
+    }
+    const lists = [
+        ...(Array.isArray(s.quickPrompts) ? [s.quickPrompts] : []),
+        ...Object.values(s.quickPromptSets || {}).filter(Array.isArray),
+    ];
+    let known = null;
+    let upgraded = false;
+    for (const list of lists) {
+        for (const q of list) {
+            if (
+                q && q.id === CARD_REVIEW_QUICK_PROMPT.id
+                && typeof q.text === 'string'
+                && q.text !== CARD_REVIEW_QUICK_PROMPT.text
+            ) {
+                if (!known) known = new Set(KNOWN_DEFAULT_PROMPT_HASHES);
+                if (known.has(promptHash(q.text))) {
+                    q.text = CARD_REVIEW_QUICK_PROMPT.text;
+                    upgraded = true;
+                }
+            }
+        }
+    }
+    if (upgraded) {
+        _dbgAdd('QUICK_PROMPT_DEFAULTS_MIGRATED', { id: CARD_REVIEW_QUICK_PROMPT.id });
+        SillyTavern.getContext().saveSettingsDebounced?.();
     }
 }
 

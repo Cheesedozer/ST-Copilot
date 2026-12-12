@@ -91,3 +91,51 @@ test('creator notes field aliases resolve, and V1 creatorcomment is read', () =>
     assert.equal(getCharFieldValue({ creatorcomment: 'old notes', data: {} }, 'creator_notes'), 'old notes');
     assert.equal(getCharFieldValue({ data: { creator_notes: 'v2 notes' } }, 'creator_notes'), 'v2 notes');
 });
+
+test('shipped card, lorebook, and review prompts avoid token-scarcity and cut-by-default triggers', async () => {
+    const { DEFAULT_LB_MANAGE_PROMPT, DEFAULT_CHAR_EDIT_DIRECTIVE } = await import('../src/constants.js');
+    assert.ok(KNOWN_DEFAULT_PROMPT_HASHES.includes(promptHash(CARD_REVIEW_QUICK_PROMPT.text)));
+
+    assert.doesNotMatch(DEFAULT_CARD_GUIDE_PROMPT, /costs attention as well as tokens/i);
+    assert.doesNotMatch(DEFAULT_CARD_GUIDE_PROMPT, /If no, cut it/i);
+    assert.doesNotMatch(DEFAULT_CARD_GUIDE_PROMPT, /2,000 tokens/i);
+    assert.doesNotMatch(DEFAULT_CARD_GUIDE_PROMPT, /150[–-]400 words/i);
+    assert.doesNotMatch(DEFAULT_CARD_GUIDE_PROMPT, /no backstory/i);
+    assert.match(DEFAULT_CARD_GUIDE_PROMPT, /Depth vs\. real bloat/);
+
+    assert.doesNotMatch(DEFAULT_LB_MANAGE_PROMPT, /every token is injected/i);
+    assert.doesNotMatch(DEFAULT_LB_MANAGE_PROMPT, /Keep entries dense and factual/i);
+    assert.match(DEFAULT_LB_MANAGE_PROMPT, /play-ready entries/i);
+
+    assert.doesNotMatch(DEFAULT_CHAR_EDIT_DIRECTIVE, /the factual core/i);
+    assert.match(DEFAULT_CHAR_EDIT_DIRECTIVE, /Preserve existing nuance/i);
+
+    assert.doesNotMatch(CARD_REVIEW_QUICK_PROMPT.text, /token bloat/i);
+    assert.match(CARD_REVIEW_QUICK_PROMPT.text, /do not recommend cutting rich texture/i);
+});
+
+test('existing installs auto-upgrade unmodified Card Review quick prompts while preserving custom edits', () => {
+    const oldDefaultText = `Review {{char}}'s character card in two phases. This is phase 1: report only. Do not output a character-changes block yet.
+
+1. Card type: what kind of card is this (single character, companion/romance, NSFW-focused, scenario, world/narrator, group member)? If it's unclear, ask me.
+2. Description, voice and personality/behavior: is each clearly defined? If one is thin, offer 2–3 options built from what is already in the card and anything I've told you.
+3. If a card craft guide is in your instructions, compare the card with it, adapted to the card's type. For each finding, quote the line it comes from and rate it: changes how it plays / minor / matter of taste. "Works as is" is a valid verdict; say so for the parts that are fine.
+4. Any other problems you notice, such as contradictions between fields, acting or speaking for the persona, token bloat, or details that would work better as lorebook entries.
+5. List the questions you need answered, at most five, most important first.
+
+Then wait. We'll go back and forth until we agree on the character. When I say "rewrite", propose the changes: keep lines that already work word for word, and if creator_notes is an editable field, record the agreed decisions there.`;
+
+    const saved = {
+        cardReviewQPAdded: true,
+        quickPrompts: [{ id: CARD_REVIEW_QUICK_PROMPT.id, label: 'Card Review', icon: '🩺', command: 'card-review', text: oldDefaultText }],
+        quickPromptSets: {
+            BackupSet: [{ id: CARD_REVIEW_QUICK_PROMPT.id, label: 'Card Review', icon: '🩺', text: oldDefaultText }],
+            CustomSet: [{ id: CARD_REVIEW_QUICK_PROMPT.id, label: 'Card Review', icon: '🩺', text: 'My custom review prompt.' }],
+        },
+    };
+    freshContext(saved);
+    const s = S.getSettings();
+    assert.equal(s.quickPrompts[0].text, CARD_REVIEW_QUICK_PROMPT.text);
+    assert.equal(s.quickPromptSets.BackupSet[0].text, CARD_REVIEW_QUICK_PROMPT.text);
+    assert.equal(s.quickPromptSets.CustomSet[0].text, 'My custom review prompt.');
+});
