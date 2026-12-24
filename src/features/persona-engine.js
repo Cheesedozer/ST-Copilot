@@ -319,6 +319,20 @@ function _syncActivePersonaMirrors(avatarId, name, descObj) {
 }
 
 /**
+ * Copilot 3.1.0 and older could leave a nameless persona filed under the avatar "undefined".
+ * No avatar file can have that name, so the entry is always junk.
+ */
+export function removeJunkPersona() {
+    const { personas, persona_descriptions: descriptions } = getPowerUserSettings();
+    const found = [personas, descriptions].filter(map => map && Object.hasOwn(map, 'undefined'));
+    if (!found.length) return false;
+    for (const map of found) delete map.undefined;
+    _savePowerUser();
+    _dbgAdd('PERSONA_JUNK_REMOVED', {});
+    return true;
+}
+
+/**
  * List all configured personas with summary metadata, active indicator, Scenario Notes counts, and chat/character locks.
  */
 export function listPersonas() {
@@ -515,7 +529,6 @@ export async function createPersona({
 
     const hostMod = getHostPersonasModule();
     try { await hostMod?.getUserAvatars?.(false); } catch (_) {}
-    try { hostMod?.initPersona?.(); } catch (_) {}
 
     if (switchTo === true) {
         try {
@@ -809,7 +822,6 @@ export async function editPersona(identifier, ops) {
         if (chatLockMutated && typeof ctx.saveMetadata === 'function') {
             try { await ctx.saveMetadata(); } catch (_) {}
         }
-        try { getHostPersonasModule()?.initPersona?.(); } catch (_) {}
     }
 
     return {
@@ -849,7 +861,6 @@ export async function undoPersonaEdit(avatarId, backupId) {
             try { await ctx.saveMetadata(); } catch (_) {}
         }
     }
-    try { getHostPersonasModule()?.initPersona?.(); } catch (_) {}
     return true;
 }
 

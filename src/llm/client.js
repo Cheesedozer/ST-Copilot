@@ -6,6 +6,7 @@ import { state } from '../state.js';
 import { _dbgAdd } from '../utils/util-debug.js';
 import { diagnoseResponse, isMaxTokensReason } from '../utils/util-stream-diag.js';
 import { assembleMessages } from './prompt-builder.js';
+import { tapRequest } from './request-tap.js';
 
 // Chat-completion sources whose model setting is not stored under `${source}_model`.
 const CC_MODEL_KEYS = { makersuite: 'google_model' };
@@ -394,21 +395,22 @@ export async function callGenerate(session, settings, pendingText, onChunk) {
                 max_tokens: maxTokens,
                 stream,
                 ...liveCC,
-                ...(reasoningParams.mode !== 'follow_st' ? reasoningParams.fields : {}),
+                ...reasoningParams.fields,
+                ...tap.fields,
             }, { presetName: live.settings?.preset_settings_openai }, false, abort.signal);
         }
         if (live.mainApi === 'textgenerationwebui' && ctx.TextCompletionService) {
             return ctx.TextCompletionService.processRequest({
                 prompt: messages,
                 max_tokens: maxTokens,
-                stream
+                stream,
+                ...tap.fields,
             }, { presetName: live.settings?.preset_settings_textgenerationwebui }, false, abort.signal);
         }
         throw new Error('No active API connection found. Please select a profile in Connection Manager or configure the main API.');
     };
 
     let asyncGeneratorFn;
-    const origFetch = window.fetch;
     // Background read of a clone of the provider response, to learn why it stopped.
     let diagPromise = null;
     const withDiag = async result => {
@@ -428,87 +430,60 @@ export async function callGenerate(session, settings, pendingText, onChunk) {
         return result;
     };
 
-    window.fetch = async function(...args) {
-        let requestUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url ? args[0].url : '');
-        if ((requestUrl.includes('/generate') || requestUrl.includes('/caption-image')) && args[1] && typeof args[1].body === 'string') {
-            try {
-                let reqBody = JSON.parse(args[1].body);
-                let changed = false;
-
-                // Apply Copilot's explicit Thinking Effort override if set; leave SillyTavern's
-                // own reasoning_effort ('auto' / 'min' / 'max' / etc.) untouched when 'follow_st'.
-                if (requestUrl.includes('/chat-completions/generate')) {
-                    if (reasoningParams.mode === 'off') {
-                        reqBody.include_reasoning = false;
-                        if (reqBody.reasoning_effort !== undefined) delete reqBody.reasoning_effort;
-                        if (reqBody.reasoning !== undefined) delete reqBody.reasoning;
-                        changed = true;
-                    } else if (reasoningParams.mode === 'override') {
-                        reqBody.reasoning_effort = reasoningParams.effort;
-                        reqBody.include_reasoning = true;
-                        if (reqBody.reasoning && typeof reqBody.reasoning === 'object') {
-                            reqBody.reasoning.effort = reasoningParams.effort;
-                        }
-                        changed = true;
-                    }
-                }
-
-                // Applying the saved preset can put the preset's own source/model back in.
-                if (requestUrl.includes('/chat-completions/generate') && liveCC.chat_completion_source) {
-                    for (const [k, v] of Object.entries(liveCC)) {
-                        if (reqBody[k] !== v) { reqBody[k] = v; changed = true; }
-                    }
-                }
-
-                if (reqBody.custom_prompt_post_processing === '') { delete reqBody.custom_prompt_post_processing; changed = true; }
-                if (reqBody.request_image_resolution === '') { delete reqBody.request_image_resolution; changed = true; }
-                if (reqBody.request_image_aspect_ratio === '') { delete reqBody.request_image_aspect_ratio; changed = true; }
-
-                if (reqBody.chat_completion_source === 'zai' || (typeof reqBody.model === 'string' && reqBody.model.toLowerCase().includes('glm'))) {
-                    if (reqBody.reasoning_effort !== undefined) { delete reqBody.reasoning_effort; changed = true; }
-                    if (reqBody.reasoning !== undefined) { delete reqBody.reasoning; changed = true; }
-                    if (Array.isArray(reqBody.messages)) {
-                        reqBody.messages.forEach(m => { if (m.name !== undefined) { delete m.name; changed = true; } });
-                    }
-                }
-
-                if (changed) args[1].body = JSON.stringify(reqBody);
-            } catch (_) {}
+    // Runs on Copilot's own request only (see request-tap.js).
+    const adjustRequest = (body, url) => {
+        if (url.includes('/chat-completions/generate')) {
+            // The preset can bring its own reasoning settings; an explicit Thinking Effort wins.
+            // With 'follow_st', SillyTavern's own reasoning_effort stays as it is.
+            if (reasoningParams.mode === 'off') {
+                body.include_reasoning = false;
+                delete body.reasoning_effort;
+                delete body.reasoning;
+            } else if (reasoningParams.mode === 'override') {
+                body.reasoning_effort = reasoningParams.effort;
+                body.include_reasoning = true;
+                if (body.reasoning && typeof body.reasoning === 'object') body.reasoning.effort = reasoningParams.effort;
+            }
+            // Applying the saved preset can put the preset's own source/model back in.
+            if (liveCC.chat_completion_source) Object.assign(body, liveCC);
         }
-        const res = await origFetch.apply(this, args);
-        if (requestUrl.includes('/generate')) {
-            try { diagPromise = diagnoseResponse(res.clone()); } catch (_) {}
+
+        for (const key of ['custom_prompt_post_processing', 'request_image_resolution', 'request_image_aspect_ratio']) {
+            if (body[key] === '') delete body[key];
         }
-        return res;
+
+        if (body.chat_completion_source === 'zai' || (typeof body.model === 'string' && body.model.toLowerCase().includes('glm'))) {
+            delete body.reasoning_effort;
+            delete body.reasoning;
+            if (Array.isArray(body.messages)) body.messages.forEach(m => { delete m.name; });
+        }
+    };
+    const tap = tapRequest({
+        transform: adjustRequest,
+        onResponse: response => { diagPromise = diagnoseResponse(response); },
+    });
+
+    const send = stream => {
+        if (useConnectionManager && service && typeof service.sendRequest === 'function') {
+            return service.sendRequest(profileId, messages, maxTokens, {
+                stream,
+                signal: abort.signal,
+                extractData: false,
+                includePreset: true,
+            }, { ...reasoningParams.fields, ...tap.fields });
+        }
+        return sendLive(stream);
     };
 
     try {
-        if (useConnectionManager && service && typeof service.sendRequest === 'function') {
-            asyncGeneratorFn = await service.sendRequest(profileId, messages, maxTokens, {
-                stream: useStream,
-                signal: abort.signal,
-                extractData: false,
-                includePreset: true
-            });
-        } else {
-            asyncGeneratorFn = await sendLive(useStream);
-        }
+        asyncGeneratorFn = await send(useStream);
     } catch (e) {
         if (useStream && !abort.signal.aborted && e?.name !== 'AbortError' && e?.message !== 'userStopped') {
             console.warn(`[${EXT_DISPLAY}] Streaming failed, falling back to non-streaming:`, e);
             _dbgAdd('GEN_STREAM_FALLBACK', { error: e.message || String(e) });
             useStream = false;
             try {
-                if (useConnectionManager && service && typeof service.sendRequest === 'function') {
-                    asyncGeneratorFn = await service.sendRequest(profileId, messages, maxTokens, {
-                        stream: false,
-                        signal: abort.signal,
-                        extractData: false,
-                        includePreset: true
-                    });
-                } else {
-                    asyncGeneratorFn = await sendLive(false);
-                }
+                asyncGeneratorFn = await send(false);
             } catch (err2) {
                 state.abortController = null;
                 if (abort.signal.aborted || err2?.name === 'AbortError' || err2?.message === 'userStopped') return null;
@@ -522,7 +497,7 @@ export async function callGenerate(session, settings, pendingText, onChunk) {
             throw e;
         }
     } finally {
-        window.fetch = origFetch;
+        tap.release();
     }
 
     let text = '';

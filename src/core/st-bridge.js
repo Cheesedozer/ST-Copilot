@@ -18,6 +18,13 @@ export async function initHostModules() {
     }
 }
 
+/** Lets tests stand in for the host's modules, which only exist in the browser. */
+export function _setHostModulesForTests({ worldInfo = null, utils = null, personas = null } = {}) {
+    _stWorldInfo = worldInfo;
+    _stUtils = utils;
+    _stPersonas = personas;
+}
+
 export function getHostWorldInfoModule() { return _stWorldInfo; }
 export function getHostUtilsModule() { return _stUtils; }
 export function getHostPersonasModule() { return _stPersonas; }
@@ -44,35 +51,21 @@ export function getCurrentChatId() {
  * Replaces 5 duplicate lookups previously scattered across the codebase.
  */
 export function getActivePersonaId() {
+    // The personas module holds the live value on both hosts. SillyBunny also has it on the
+    // context; SillyTavern does not.
     const ctx = getSTContext();
-    let avatar = (typeof window !== 'undefined' && window.user_avatar)
-        || ctx.user_avatar
-        || ctx.userAvatar
-        || ctx.personaId
-        || ctx.activePersonaId
-        || ctx.active_persona_id
-        || ctx.powerUserSettings?.default_persona
-        || null;
+    let avatar = _stPersonas?.user_avatar || ctx.userAvatar || '';
 
     if (!avatar && typeof document !== 'undefined') {
-        const selected = document.querySelector(
-            '#user_avatar_block .avatar-container.selected, #persona_container .avatar-container.selected, .persona_selected'
-        );
-        if (selected) {
-            avatar = selected.getAttribute('data-avatar-id') || selected.dataset?.avatarId || null;
-        }
+        avatar = document.querySelector('#user_avatar_block .avatar-container.selected')?.getAttribute('data-avatar-id') || '';
     }
 
-    if (typeof avatar === 'object' && avatar !== null) {
-        avatar = avatar.avatarId || avatar.avatar_id || avatar.user_avatar || avatar.userAvatar || avatar.id || null;
+    const personas = ctx.powerUserSettings?.personas;
+    if (!avatar && personas && ctx.name1) {
+        avatar = Object.keys(personas).find(id => personas[id] === ctx.name1) || '';
     }
 
-    if (!avatar && ctx.powerUserSettings?.personas && ctx.name1) {
-        const match = Object.entries(ctx.powerUserSettings.personas).find(([, name]) => name === ctx.name1);
-        if (match) avatar = match[0];
-    }
-
-    return avatar ? String(avatar) : '';
+    return String(avatar || ctx.powerUserSettings?.default_persona || '');
 }
 
 export function getPowerUserSettings() {
@@ -95,21 +88,12 @@ export const PERSONA_APPENDICES_DEFAULT_SCOPE_KEY = '__default__';
 
 /**
  * Detect whether ST-Copilot is running inside SillyBunny (which supports native Persona Scenario Notes).
+ * Asks for the host functions behind the feature rather than for page markup, which changes between releases.
  */
 export function isSillyBunnyHost() {
-    const ctx = getSTContext();
-    if (ctx.isSillyBunny === true) return true;
-    if (typeof window !== 'undefined' && (window.__isSillyBunny || window.SillyBunny)) return true;
-    if (typeof document !== 'undefined') {
-        if (
-            document.getElementById('persona_appendices_heading')
-            || document.getElementById('persona_appendices_list')
-            || document.querySelector('[data-sillybunny], .sb-conversation-shell')
-        ) {
-            return true;
-        }
-    }
-    return false;
+    return typeof _stPersonas?.normalizePersonaAppendixSelections === 'function'
+        || typeof _stPersonas?.getPersonaAppendixList === 'function'
+        || 'groupTurnRouting' in getSTContext();
 }
 
 /**

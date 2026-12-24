@@ -107,7 +107,7 @@ function setupCanonHost() {
         characterId: 0, // Only Alice is active; Bob is a non-active canon character!
         name1: 'Alex',
         name2: 'Alice',
-        user_avatar: 'alex.png',
+        userAvatar: 'alex.png',
         chat: [],
         chatId: 'chat_canon_1',
         chatMetadata: {},

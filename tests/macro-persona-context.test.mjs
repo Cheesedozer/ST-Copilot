@@ -21,11 +21,11 @@ const SERAPHINA = {
 beforeEach(async () => {
     S.resetSessionStoreForTests();
     globalThis.__stContext = {
-        isSillyBunny: true,
+        groupTurnRouting: {},
         characters: [SERAPHINA],
         characterId: 0,
         name1: 'Alex',
-        user_avatar: 'alex.png',
+        userAvatar: 'alex.png',
         chat: [],
         chatMetadata: {},
         extensionSettings: globalThis.__ext || (globalThis.__ext = {}),

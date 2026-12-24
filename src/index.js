@@ -8,6 +8,7 @@ import {
 } from './session.js';
 import { _dbgSetupGlobalErrorHandlers, _dbgAdd, dbgDownload, _dbgSnapshotSettings } from './utils/util-debug.js';
 import { showCustomDialog, escHtml, autoResize, copyText } from './utils/util-dom.js';
+import { removeJunkPersona } from './features/persona-engine.js';
 import { setupExternalWIChangeListener } from './features/feature-lorebook-engine.js';
 
 import { restoreWindowState, applyCustomTheme, applyWindowBackground, applyWindowMode, toggleWindowMode, syncDockedLayout, hideWindow, showWindow, minimize, toggleVisibility, makeDraggable, makeResizable, makeIconDraggable, updateIconVisibility, toggleGhostMode, setupGhostHotkey, setupHotkey, bringWindowToFront } from './ui/ui-window.js';
@@ -629,6 +630,7 @@ async function init() {
     await loadManifestVersion();
     
     getSettings();
+    removeJunkPersona();
     _dbgSnapshotSettings();
     await injectUI();
     

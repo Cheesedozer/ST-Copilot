@@ -12,11 +12,11 @@ let emittedEvents = [];
 beforeEach(() => {
     emittedEvents = [];
     globalThis.__stContext = {
-        isSillyBunny: true,
+        groupTurnRouting: {},
         characters: [SERAPHINA, MARCUS],
         characterId: 0,
         name1: 'Alex',
-        user_avatar: 'alex.png',
+        userAvatar: 'alex.png',
         chatMetadata: {},
         extensionSettings: {},
         powerUserSettings: {
@@ -131,7 +131,7 @@ test('buildPersonaAIInstructions advertises Scenario Note ops on SillyBunny and 
     assert.match(sbInstr, /Scenario Notes \(SillyBunny\)/);
 
     // Switch host to vanilla SillyTavern with no appendices on any persona
-    globalThis.__stContext.isSillyBunny = false;
+    delete globalThis.__stContext.groupTurnRouting;
     delete globalThis.__stContext.powerUserSettings.persona_descriptions['alex.png'].appendices;
     delete globalThis.__stContext.powerUserSettings.persona_descriptions['alex.png'].activeAppendices;
 

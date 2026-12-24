@@ -52,12 +52,10 @@ function setupPersonaHost() {
 
     globalThis.window = {
         addEventListener() {},
-        user_avatar: 'alex.png',
-        power_user: pu,
     };
     globalThis.__stContext = {
         name1: 'Alex',
-        user_avatar: 'alex.png',
+        userAvatar: 'alex.png',
         characters: [{ name: 'Aria', avatar: 'aria.png', data: {} }],
         characterId: 0,
         chatMetadata: {},
@@ -127,7 +125,7 @@ test('createPersona uploads PNG via /api/avatars/upload, registers power_user me
     assert.equal(host.pu.persona_descriptions['new_hero.png'].lorebook, 'ThievesGuild');
 
     // Active persona must remain untouched unless switchTo === true
-    assert.equal(globalThis.window.user_avatar, 'alex.png');
+    assert.equal(globalThis.__stContext.userAvatar, 'alex.png');
     assert.equal(host.pu.persona_description, 'Alex is a calm detective.');
 
     // Verify /api/avatars/upload called and /api/avatars/delete NEVER called
