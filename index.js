@@ -1,4 +1,4 @@
-var STCopilot = (function (exports) {
+(function () {
   'use strict';
 
   const EXT_NAME = 'st_copilot';
@@ -3386,2749 +3386,6 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
     unlinkEntityFromSession: unlinkEntityFromSession
   });
 
-  // Single SillyTavern & SillyBunny API gateway.
-  // Centralizes context reads, persona ID resolution, file I/O, world-info calls,
-  // and character refreshes so feature modules stay decoupled from DOM & host internals.
-
-  let _stWorldInfo = null;
-  let _stUtils = null;
-  let _stPersonas = null;
-
-  async function initHostModules() {
-      if (!_stWorldInfo) {
-          try { _stWorldInfo = await import('/scripts/world-info.js'); } catch (_) {}
-      }
-      if (!_stUtils) {
-          try { _stUtils = await import('/scripts/utils.js'); } catch (_) {}
-      }
-      if (!_stPersonas) {
-          try { _stPersonas = await import('/scripts/personas.js'); } catch (_) {}
-      }
-  }
-
-  function getHostPersonasModule() { return _stPersonas; }
-
-  function getSTContext() {
-      return typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : {};
-  }
-
-  function getRequestHeaders() {
-      const ctx = getSTContext();
-      return typeof ctx.getRequestHeaders === 'function' ? ctx.getRequestHeaders() : {};
-  }
-
-  /**
-   * Resolve the currently active persona avatar ID across SillyTavern & SillyBunny.
-   * Replaces 5 duplicate lookups previously scattered across the codebase.
-   */
-  function getActivePersonaId() {
-      // The personas module holds the live value on both hosts. SillyBunny also has it on the
-      // context; SillyTavern does not.
-      const ctx = getSTContext();
-      let avatar = _stPersonas?.user_avatar || ctx.userAvatar || '';
-
-      if (!avatar && typeof document !== 'undefined') {
-          avatar = document.querySelector('#user_avatar_block .avatar-container.selected')?.getAttribute('data-avatar-id') || '';
-      }
-
-      const personas = ctx.powerUserSettings?.personas;
-      if (!avatar && personas && ctx.name1) {
-          avatar = Object.keys(personas).find(id => personas[id] === ctx.name1) || '';
-      }
-
-      return String(avatar || ctx.powerUserSettings?.default_persona || '');
-  }
-
-  function getPowerUserSettings() {
-      const ctx = getSTContext();
-      return ctx.powerUserSettings || {};
-  }
-
-  function getActiveCharacter() {
-      const ctx = getSTContext();
-      if (ctx.characterId === undefined || ctx.characterId === null) return null;
-      return ctx.characters?.[ctx.characterId] || null;
-  }
-
-  function getAllCharacters() {
-      const ctx = getSTContext();
-      return Array.isArray(ctx.characters) ? ctx.characters : [];
-  }
-
-  const PERSONA_APPENDICES_DEFAULT_SCOPE_KEY = '__default__';
-
-  /**
-   * Detect whether ST-Copilot is running inside SillyBunny (which supports native Persona Scenario Notes).
-   * Asks for the host functions behind the feature rather than for page markup, which changes between releases.
-   */
-  function isSillyBunnyHost() {
-      return typeof _stPersonas?.normalizePersonaAppendixSelections === 'function'
-          || typeof _stPersonas?.getPersonaAppendixList === 'function'
-          || 'groupTurnRouting' in getSTContext();
-  }
-
-  /**
-   * True when running on SillyBunny OR when existing persona descriptors already contain Scenario Notes metadata.
-   */
-  function supportsPersonaScenarioNotes() {
-      if (isSillyBunnyHost()) return true;
-      const pu = getPowerUserSettings();
-      const descs = pu.persona_descriptions;
-      if (descs && typeof descs === 'object') {
-          for (const d of Object.values(descs)) {
-              if (d && typeof d === 'object' && (Array.isArray(d.appendices) || (d.activeAppendices && typeof d.activeAppendices === 'object'))) {
-                  return true;
-              }
-          }
-      }
-      return false;
-  }
-
-  /**
-   * Resolve SillyBunny's Scenario Note activation scope key (`selected_group || character.avatar || '__default__'`).
-   * When `targetCharacter` is supplied, resolves that character's avatar (or group ID) for cross-canon edits.
-   */
-  function getPersonaAppendixScopeKey(targetCharacter = null) {
-      const ctx = getSTContext();
-      if (targetCharacter) {
-          const clean = String(targetCharacter).trim();
-          if (clean === PERSONA_APPENDICES_DEFAULT_SCOPE_KEY || clean.toLowerCase() === 'default') {
-              return PERSONA_APPENDICES_DEFAULT_SCOPE_KEY;
-          }
-          const groups = Array.isArray(ctx.groups) ? ctx.groups : [];
-          const matchedGroup = groups.find(g => g && (String(g.id) === clean || String(g.name || '').toLowerCase() === clean.toLowerCase()));
-          if (matchedGroup?.id) return String(matchedGroup.id);
-
-          const resolved = resolveCharacterEntity(clean);
-          if (resolved?.avatar) return String(resolved.avatar);
-          return clean;
-      }
-
-      const groupId = ctx.groupId;
-      if (groupId) return String(groupId);
-
-      const activeChar = getActiveCharacter();
-      if (activeChar?.avatar) return String(activeChar.avatar);
-
-      return PERSONA_APPENDICES_DEFAULT_SCOPE_KEY;
-  }
-
-  async function emitPersonaUpdated(avatarId) {
-      const ctx = getSTContext();
-      const es = ctx.eventSource;
-      const et = ctx.event_types || {};
-      if (es && typeof es.emit === 'function') {
-          try { await es.emit(et.PERSONA_UPDATED || 'persona_updated', avatarId); } catch (_) {}
-      }
-  }
-
-  async function refreshCharacter(avatar) {
-      const ctx = getSTContext();
-      let refreshed = false;
-      if (avatar && typeof ctx.getOneCharacter === 'function') {
-          try { await ctx.getOneCharacter(avatar); refreshed = true; } catch (_) {}
-      }
-      if (!refreshed && typeof ctx.getCharacters === 'function') {
-          try { await ctx.getCharacters(); refreshed = true; } catch (_) {}
-      }
-
-      // Repopulate SillyTavern / SillyBunny's open Character Editor form (#form_create)
-      // when the edited card is the currently active solo character. Without this,
-      // getOneCharacter() only updates characters[] in memory while the open editor keeps
-      // stale textareas that overwrite disk if the user clicks Save or triggers auto-save.
-      if (refreshed && avatar && !ctx.groupId) {
-          const freshCtx = getSTContext();
-          const activeIdx = freshCtx.characterId;
-          const activeChar = !freshCtx.groupId && activeIdx !== undefined && activeIdx !== null && String(activeIdx) !== ''
-              ? freshCtx.characters?.[activeIdx]
-              : null;
-          if (activeChar && activeChar.avatar === avatar && typeof freshCtx.selectCharacterById === 'function') {
-              try {
-                  await freshCtx.selectCharacterById(String(activeIdx), { switchMenu: false });
-              } catch (_) {}
-          }
-      }
-
-      return refreshed;
-  }
-
-  function getWorldNames() {
-      const ctx = getSTContext();
-      const names = typeof ctx.getWorldInfoNames === 'function' ? ctx.getWorldInfoNames() : _stWorldInfo?.world_names;
-      return Array.isArray(names) ? [...names] : [];
-  }
-
-  /** Lorebooks switched on for every chat. */
-  function getGlobalLorebooks() {
-      const books = _stWorldInfo?.selected_world_info ?? getSTContext().worldInfoSettings?.globalSelect;
-      return Array.isArray(books) ? books.filter(Boolean) : [];
-  }
-
-  /** Lorebook bound to the current chat, or null. */
-  function getChatLorebook() {
-      const name = getSTContext().chatMetadata?.[_stWorldInfo?.METADATA_KEY || 'world_info'];
-      return typeof name === 'string' && name ? name : null;
-  }
-
-  /** Lorebook bound to the active persona, or null. */
-  function getPersonaLorebook() {
-      const pu = getPowerUserSettings();
-      return pu.persona_description_lorebook || pu.persona_descriptions?.[getActivePersonaId()]?.lorebook || null;
-  }
-
-  async function loadWorldInfoBook(name) {
-      return await getSTContext().loadWorldInfo(name);
-  }
-
-  async function saveWorldInfoBook$1(name, data, immediately = true) {
-      const clean = { ...data };
-      delete clean._ts;
-      delete clean._embedded;
-      await getSTContext().saveWorldInfo(name, clean, immediately);
-      return true;
-  }
-
-  function createWorldInfoEntry(name, data) {
-      const create = getSTContext().createWorldInfoEntry ?? _stWorldInfo?.createWorldInfoEntry;
-      return typeof create === 'function' ? create(name, data) : null;
-  }
-
-  function reloadWorldInfoEditor(name) {
-      const ctx = getSTContext();
-      try {
-          ctx.reloadWorldInfoEditor?.(name, true);
-      } catch (_) {}
-  }
-
-  function resolveCharacterEntity(charOrAvatar) {
-      if (!charOrAvatar) return getActiveCharacter();
-      const chars = getAllCharacters();
-      if (typeof charOrAvatar === 'object' && charOrAvatar.avatar) {
-          return chars.find(c => c === charOrAvatar || c?.avatar === charOrAvatar.avatar) || charOrAvatar;
-      }
-      const q = String(charOrAvatar).trim();
-      if (!q) return getActiveCharacter();
-      const qLow = q.toLowerCase();
-      const qNoExt = qLow.replace(/\.[^/.]+$/, '');
-      return chars.find(c => c?.avatar === q)
-          || chars.find(c => String(c?.avatar || '').toLowerCase() === qLow)
-          || chars.find(c => String(c?.avatar || '').toLowerCase().replace(/\.[^/.]+$/, '') === qNoExt)
-          || chars.find(c => String(c?.name || '').trim().toLowerCase() === qLow)
-          || null;
-  }
-
-  function getCharaFilenameForAvatar(avatar, charIdx = null) {
-      if (!avatar) return '';
-      if (typeof _stUtils?.getCharaFilename === 'function') {
-          try {
-              const fn = _stUtils.getCharaFilename(charIdx, { manualAvatarKey: avatar });
-              if (fn) return fn;
-          } catch (_) {}
-      }
-      return String(avatar).replace(/\.[^/.]+$/, '');
-  }
-
-  function _getWorldInfoSettingsContainer() {
-      return _stWorldInfo?.world_info ?? getSTContext().worldInfoSettings ?? { charLore: [] };
-  }
-
-  async function createWorldInfoBook(name, initialData = { entries: {} }) {
-      const bookName = String(name || '').trim();
-      if (!bookName) throw new Error('Lorebook name cannot be empty');
-
-      const ctx = getSTContext();
-      const existing = getWorldNames();
-      const alreadyExisted = existing.some(n => String(n).toLowerCase() === bookName.toLowerCase());
-      const resolvedName = alreadyExisted
-          ? existing.find(n => String(n).toLowerCase() === bookName.toLowerCase())
-          : bookName;
-
-      if (!alreadyExisted) {
-          let createdViaHost = false;
-          if (typeof ctx.createNewWorldInfo === 'function') {
-              await ctx.createNewWorldInfo(resolvedName, { interactive: false });
-              createdViaHost = true;
-          } else if (typeof _stWorldInfo?.createNewWorldInfo === 'function') {
-              await _stWorldInfo.createNewWorldInfo(resolvedName, { interactive: false });
-              createdViaHost = true;
-          }
-
-          const payload = {
-              entries: (initialData && typeof initialData.entries === 'object') ? { ...initialData.entries } : {},
-              extensions: (initialData && typeof initialData.extensions === 'object') ? { ...initialData.extensions } : {},
-          };
-
-          if (!createdViaHost || Object.keys(payload.entries).length > 0) {
-              await saveWorldInfoBook$1(resolvedName, payload, true);
-          }
-          if (typeof ctx.updateWorldInfoList === 'function') {
-              try { await ctx.updateWorldInfoList(); } catch (_) {}
-          }
-      } else if (initialData && initialData.entries && Object.keys(initialData.entries).length > 0) {
-          await saveWorldInfoBook$1(resolvedName, initialData, true);
-      }
-
-      return { ok: true, name: resolvedName, created: !alreadyExisted, alreadyExisted };
-  }
-
-  async function deleteWorldInfoBook(name) {
-      const bookName = String(name || '').trim();
-      if (!bookName) return false;
-      const ctx = getSTContext();
-      try {
-          if (typeof _stWorldInfo?.deleteWorldInfo === 'function') {
-              // The host also drops the book from its own caches and editor.
-              if (!await _stWorldInfo.deleteWorldInfo(bookName)) return false;
-          } else {
-              const res = await fetch('/api/worldinfo/delete', {
-                  method: 'POST',
-                  headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ name: bookName }),
-              });
-              if (!res.ok && res.status !== 404) return false;
-          }
-          if (typeof ctx.updateWorldInfoList === 'function') {
-              try { await ctx.updateWorldInfoList(); } catch (_) {}
-          }
-          return true;
-      } catch (_) {
-          return false;
-      }
-  }
-
-  function getCharacterLorebookBindings(charOrAvatar) {
-      const char = resolveCharacterEntity(charOrAvatar);
-      if (!char || !char.avatar) return null;
-      const charaFileName = getCharaFilenameForAvatar(char.avatar);
-      const primary = String(char.data?.extensions?.world ?? char.world ?? '').trim();
-      const wiSettings = _getWorldInfoSettingsContainer();
-      const charLore = Array.isArray(wiSettings.charLore) ? wiSettings.charLore : [];
-      const rec = charLore.find(e => e && (e.name === charaFileName || e.name === char.avatar));
-      const extraBooks = Array.isArray(rec?.extraBooks) ? [...rec.extraBooks] : [];
-      return { char, avatar: char.avatar, charaFileName, primary, extraBooks };
-  }
-
-  function _persistExtraBooksForChar(char, nextExtraBooks) {
-      const ctx = getSTContext();
-      const charaFileName = getCharaFilenameForAvatar(char.avatar);
-      const wiSettings = _getWorldInfoSettingsContainer();
-      if (!Array.isArray(wiSettings.charLore)) wiSettings.charLore = [];
-      const cleanNext = [...new Set((nextExtraBooks || []).map(b => String(b || '').trim()).filter(Boolean))];
-
-      // Remove any existing records under either stem or full avatar name, then re-insert cleanly if non-empty
-      wiSettings.charLore = wiSettings.charLore.filter(e => e && e.name !== charaFileName && e.name !== char.avatar);
-      if (cleanNext.length > 0) {
-          wiSettings.charLore.push({ name: charaFileName, extraBooks: cleanNext });
-      }
-
-      ctx.saveSettingsDebounced?.();
-  }
-
-  async function _persistPrimaryBookForChar(char, nextPrimary) {
-      const worldVal = String(nextPrimary || '').trim();
-      const existingExt = (char.data?.extensions && typeof char.data.extensions === 'object')
-          ? { ...char.data.extensions }
-          : {};
-      existingExt.world = worldVal;
-
-      const mergePayload = {
-          avatar: char.avatar,
-          world: worldVal,
-          data: {
-              extensions: existingExt,
-          },
-      };
-      const res = await fetch('/api/characters/merge-attributes', {
-          method: 'POST',
-          headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify(mergePayload),
-      });
-      if (!res.ok) {
-          const errText = await res.text().catch(() => res.statusText);
-          throw new Error(`Failed to update character primary lorebook: HTTP ${res.status}: ${errText}`);
-      }
-      if (!char.data) char.data = {};
-      char.data.extensions = existingExt;
-      char.world = worldVal;
-      await refreshCharacter(char.avatar);
-  }
-
-  async function bindLorebookToCharacter(charOrAvatar, bookName, { slot = 'primary', action = 'bind' } = {}) {
-      const cleanBook = String(bookName || '').trim();
-      if (!cleanBook) throw new Error('Lorebook name is required for character binding');
-      const bindings = getCharacterLorebookBindings(charOrAvatar);
-      if (!bindings) throw new Error(`Target character "${charOrAvatar || '(active)'}" not found`);
-
-      const { char, primary: prevPrimary, extraBooks: prevExtraBooks } = bindings;
-      const normSlot = String(slot || 'primary').toLowerCase() === 'extra' ? 'extra' : 'primary';
-      const normAct = String(action || 'bind').toLowerCase() === 'unbind' ? 'unbind' : 'bind';
-
-      if (normSlot === 'primary') {
-          const nextPrimary = normAct === 'unbind'
-              ? (prevPrimary === cleanBook ? '' : prevPrimary)
-              : cleanBook;
-          await _persistPrimaryBookForChar(char, nextPrimary);
-      } else {
-          const nextExtra = normAct === 'unbind'
-              ? prevExtraBooks.filter(b => b !== cleanBook)
-              : (prevExtraBooks.includes(cleanBook) ? prevExtraBooks : [...prevExtraBooks, cleanBook]);
-          _persistExtraBooksForChar(char, nextExtra);
-      }
-
-      return {
-          ok: true,
-          avatar: char.avatar,
-          charName: char.name || char.avatar,
-          bookName: cleanBook,
-          slot: normSlot,
-          action: normAct,
-          prevPrimary,
-          prevExtraBooks,
-      };
-  }
-
-  async function restoreCharacterLorebookBindings(charOrAvatar, { prevPrimary, prevExtraBooks } = {}) {
-      const bindings = getCharacterLorebookBindings(charOrAvatar);
-      if (!bindings) return false;
-      const { char } = bindings;
-      if (prevPrimary !== undefined) {
-          await _persistPrimaryBookForChar(char, prevPrimary);
-      }
-      if (Array.isArray(prevExtraBooks)) {
-          _persistExtraBooksForChar(char, prevExtraBooks);
-      }
-      return true;
-  }
-
-  async function uploadUserFile(fileName, content, { isBase64 = false, keepalive = false } = {}) {
-      const data = isBase64
-          ? content
-          : btoa(unescape(encodeURIComponent(typeof content === 'string' ? content : JSON.stringify(content))));
-      const res = await fetch('/api/files/upload', {
-          method: 'POST',
-          headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: fileName, data }),
-          keepalive,
-      });
-      return res.ok;
-  }
-
-  async function readUserFile(fileName) {
-      const cleanName = String(fileName).replace(/^\/?user\/files\//, '');
-      const res = await fetch(`/user/files/${cleanName}`);
-      if (res.status === 404) return null;
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return await res.text();
-  }
-
-  // Pre-write backup ring buffer with lazy server persistence for 1-click Undo.
-  // Stores the last MAX_PER_RESOURCE snapshots per resource key:
-  //   - "card:<avatar>"
-  //   - "lorebook:<bookName>"
-  //   - "persona:<avatarId>"
-  // Never writes to disk until createBackup() is actually called.
-
-
-  const BACKUP_FILE_NAME = 'copilot_backups.json';
-  const MAX_PER_RESOURCE = 10;
-  const MAX_CHANGESETS = 25;
-
-  let _store = {}; // { [resourceKey]: Array<{ id, ts, label, snapshot }> }
-  let _changesets = []; // Array<{ id, ts, label, steps: Array<object>, undone?: boolean }>
-  let _loadedFromDisk = false;
-  let _persistTimer = null;
-
-  const _undoStepHandlers = new Map();
-
-  // Built-in structural handlers via st-bridge
-  _undoStepHandlers.set('lorebook_created', async (step) => {
-      if (!step?.bookName) return false;
-      return await deleteWorldInfoBook(step.bookName);
-  });
-
-  _undoStepHandlers.set('lorebook_binding', async (step) => {
-      if (!step?.avatar) return false;
-      return await restoreCharacterLorebookBindings(step.avatar, {
-          prevPrimary: step.prevPrimary,
-          prevExtraBooks: step.prevExtraBooks,
-      });
-  });
-
-  function registerUndoStepHandler(kind, handlerFn) {
-      if (kind && typeof handlerFn === 'function') {
-          _undoStepHandlers.set(kind, handlerFn);
-      }
-  }
-
-  function _clone(val) {
-      return JSON.parse(JSON.stringify(val));
-  }
-
-  async function loadPersistedBackups() {
-      if (_loadedFromDisk) return _store;
-      _loadedFromDisk = true;
-      try {
-          const text = await readUserFile(BACKUP_FILE_NAME);
-          if (!text || !text.trim() || text.trim().startsWith('<')) return _store;
-          const parsed = JSON.parse(text);
-          if (parsed && typeof parsed === 'object') {
-              if (parsed.resources && typeof parsed.resources === 'object') {
-                  for (const [k, list] of Object.entries(parsed.resources)) {
-                      if (!Array.isArray(list)) continue;
-                      const existing = _store[k] || [];
-                      const seen = new Set(existing.map(b => b.id));
-                      const merged = [...existing, ...list.filter(b => b && b.id && !seen.has(b.id))]
-                          .sort((a, b) => (b.ts || 0) - (a.ts || 0))
-                          .slice(0, MAX_PER_RESOURCE);
-                      _store[k] = merged;
-                  }
-              }
-              if (Array.isArray(parsed.changesets)) {
-                  const seenCs = new Set(_changesets.map(c => c.id));
-                  _changesets = [
-                      ..._changesets,
-                      ...parsed.changesets.filter(c => c && c.id && !seenCs.has(c.id)),
-                  ]
-                      .sort((a, b) => (b.ts || 0) - (a.ts || 0))
-                      .slice(0, MAX_CHANGESETS);
-              }
-          }
-      } catch (_) {
-          // Non-fatal: in-memory backups still work even if disk read fails.
-      }
-      return _store;
-  }
-
-  function _schedulePersist() {
-      if (_persistTimer) clearTimeout(_persistTimer);
-      _persistTimer = setTimeout(async () => {
-          _persistTimer = null;
-          try {
-              await uploadUserFile(BACKUP_FILE_NAME, {
-                  _version: 2,
-                  updatedAt: Date.now(),
-                  resources: _store,
-                  changesets: _changesets,
-              });
-          } catch (_) {}
-      }, 600);
-  }
-
-  /**
-   * Capture a pre-write snapshot and return its backupId.
-   * @param {string} resourceKey e.g. `card:Alice.png`, `lorebook:MyWorld`, `persona:user.png`
-   * @param {string} label Human-readable description of the edit about to happen
-   * @param {any} snapshot JSON-serializable state to restore on Undo
-   * @returns {string} backupId
-   */
-  function createBackup(resourceKey, label, snapshot) {
-      if (!resourceKey) return '';
-      const id = `bk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      if (!Array.isArray(_store[resourceKey])) _store[resourceKey] = [];
-      _store[resourceKey].unshift({
-          id,
-          ts: Date.now(),
-          label: String(label || 'Pre-edit snapshot'),
-          snapshot: _clone(snapshot),
-      });
-      if (_store[resourceKey].length > MAX_PER_RESOURCE) {
-          _store[resourceKey].length = MAX_PER_RESOURCE;
-      }
-      _schedulePersist();
-      return id;
-  }
-
-  function getBackup(resourceKey, backupId) {
-      const list = _store[resourceKey];
-      if (!Array.isArray(list)) return null;
-      const found = backupId ? list.find(b => b.id === backupId) : list[0];
-      return found ? _clone(found) : null;
-  }
-
-  function listBackups(resourceKey) {
-      const list = _store[resourceKey];
-      if (!Array.isArray(list)) return [];
-      return list.map(b => ({ id: b.id, ts: b.ts, label: b.label }));
-  }
-
-  /**
-   * Record a multi-entity transactional changeset so a single click can undo
-   * character edits across multiple cards, lorebook edits, newly created books,
-   * character-lorebook bindings, and persona edits together.
-   *
-   * @param {string} label
-   * @param {Array<object>} steps Ordered list of applied steps (undone in reverse order)
-   * @returns {string} changesetId
-   */
-  function createChangeset(label, steps = []) {
-      const validSteps = Array.isArray(steps) ? steps.filter(s => s && typeof s === 'object' && s.kind) : [];
-      if (!validSteps.length) return '';
-      const id = `cs_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      _changesets.unshift({
-          id,
-          ts: Date.now(),
-          label: String(label || 'Multi-entity changeset'),
-          steps: _clone(validSteps),
-          undone: false,
-      });
-      if (_changesets.length > MAX_CHANGESETS) {
-          _changesets.length = MAX_CHANGESETS;
-      }
-      _schedulePersist();
-      return id;
-  }
-
-  /**
-   * Atomically undo every step in a changeset in reverse chronological order.
-   * @param {string} changesetId
-   * @returns {Promise<{ ok: boolean, undoneSteps: number, failedSteps: Array<object> }>}
-   */
-  async function undoChangeset(changesetId) {
-      await loadPersistedBackups();
-      const cs = _changesets.find(c => c.id === changesetId);
-      if (!cs || !Array.isArray(cs.steps) || !cs.steps.length) {
-          return { ok: false, undoneSteps: 0, failedSteps: [{ error: 'Changeset not found' }] };
-      }
-
-      const createdBooksInSet = new Set(
-          cs.steps
-              .filter(s => s.kind === 'lorebook_created' && s.bookName)
-              .map(s => s.bookName)
-      );
-
-      let undoneSteps = 0;
-      const failedSteps = [];
-
-      for (let i = cs.steps.length - 1; i >= 0; i--) {
-          const step = cs.steps[i];
-          // Skip restoring an empty snapshot onto a book that was created in this same changeset
-          // and is about to be deleted by its `lorebook_created` step.
-          if (step.kind === 'lorebook_edit' && step.bookName && createdBooksInSet.has(step.bookName)) {
-              undoneSteps++;
-              continue;
-          }
-          const handler = _undoStepHandlers.get(step.kind);
-          if (!handler) {
-              failedSteps.push({ step, error: `No undo handler registered for "${step.kind}"` });
-              continue;
-          }
-          try {
-              const ok = await handler(step);
-              if (ok) undoneSteps++;
-              else failedSteps.push({ step, error: `Undo returned false for "${step.kind}"` });
-          } catch (err) {
-              failedSteps.push({ step, error: err?.message || String(err) });
-          }
-      }
-
-      if (failedSteps.length === 0) {
-          cs.undone = true;
-          _schedulePersist();
-      }
-
-      return {
-          ok: failedSteps.length === 0,
-          undoneSteps,
-          failedSteps,
-      };
-  }
-
-  // Persona management engine for SillyTavern & SillyBunny.
-  // Reads/writes power_user.personas, power_user.persona_descriptions, active mirrors,
-  // chat/character locks, and uploads new avatars via POST /api/avatars/upload.
-  // NEVER calls /api/avatars/delete so user avatar files are never destroyed.
-
-
-  const PERSONA_POSITION_LABELS = {
-      0: 'in_prompt',
-      2: 'top_an',
-      3: 'bottom_an',
-      4: 'at_depth',
-      9: 'none',
-  };
-
-  const PERSONA_ROLE_LABELS = {
-      0: 'system',
-      1: 'user',
-      2: 'assistant',
-  };
-
-  const POS_NAME_TO_NUM = {
-      in_prompt: 0, after_char: 0, prompt: 0,
-      top_an: 2, before_an: 2, an_top: 2,
-      bottom_an: 3, after_an: 3, an_bottom: 3,
-      at_depth: 4, depth: 4,
-      none: 9, disabled: 9,
-  };
-
-  const ROLE_NAME_TO_NUM = {
-      system: 0,
-      user: 1,
-      assistant: 2,
-  };
-
-  function normalizePersonaPosition(pos) {
-      if (pos === undefined || pos === null || pos === '') return undefined;
-      if (typeof pos === 'number' && Number.isFinite(pos)) return pos;
-      const s = String(pos).trim().toLowerCase();
-      if (/^\d+$/.test(s)) return Number(s);
-      return POS_NAME_TO_NUM[s];
-  }
-
-  function normalizePersonaRole(role) {
-      if (role === undefined || role === null || role === '') return undefined;
-      if (typeof role === 'number' && Number.isFinite(role)) return role;
-      const s = String(role).trim().toLowerCase();
-      if (/^\d+$/.test(s)) return Number(s);
-      return ROLE_NAME_TO_NUM[s];
-  }
-
-  function _deepClone(v) {
-      try { return JSON.parse(JSON.stringify(v)); } catch (_) { return {}; }
-  }
-
-  // Valid minimal 1x1 transparent PNG (67 bytes) used as fallback avatar when creating a persona without a supplied image.
-  const MINIMAL_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
-
-  function _base64ToBlob(base64, mime = 'image/png') {
-      const clean = String(base64 || MINIMAL_PNG_BASE64).replace(/^data:[^;]+;base64,/, '');
-      const bin = atob(clean);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      return new Blob([bytes], { type: mime });
-  }
-
-  let _noteIdSeq = 0;
-  function createScenarioNoteId(name = 'appendix') {
-      const slug = String(name || 'appendix')
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-')
-          .replace(/^-+|-+$/g, '')
-          .slice(0, 48) || 'appendix';
-      _noteIdSeq = (_noteIdSeq + 1) % 1000;
-      return `${slug}-${Date.now()}${_noteIdSeq ? `-${_noteIdSeq}` : ''}`;
-  }
-
-  function _normalizeAppendicesList(rawList) {
-      if (!Array.isArray(rawList)) return [];
-      const usedIds = new Set();
-      return rawList.map((item, idx) => {
-          const name = String(item?.name || `Scenario Note ${idx + 1}`).trim() || `Scenario Note ${idx + 1}`;
-          const fallbackId = `${createScenarioNoteId(name)}-${idx}`;
-          let id = String(item?.id || fallbackId).trim() || fallbackId;
-          while (usedIds.has(id)) id = `${id}-${idx}`;
-          usedIds.add(id);
-          return {
-              id,
-              name,
-              description: String(item?.description ?? ''),
-          };
-      });
-  }
-
-  function _normalizeActiveAppendicesMap(rawMap, validIds = null) {
-      const out = {};
-      if (rawMap && typeof rawMap === 'object' && !Array.isArray(rawMap)) {
-          for (const [scopeKey, ids] of Object.entries(rawMap)) {
-              if (!Array.isArray(ids)) continue;
-              const cleanScope = String(scopeKey || PERSONA_APPENDICES_DEFAULT_SCOPE_KEY);
-              out[cleanScope] = ids
-                  .map(String)
-                  .filter((id, i, arr) => id && arr.indexOf(id) === i && (!validIds || validIds.has(id)));
-          }
-      }
-      return out;
-  }
-
-  function _normalizeDescObj(raw) {
-      if (typeof raw === 'string') {
-          return { description: raw, position: 0, depth: 2, role: 0, lorebook: '', title: '', connections: [] };
-      }
-      if (raw && typeof raw === 'object') {
-          // Preserve unknown host fields (e.g., SillyBunny appendices, activeAppendices, future keys)
-          const base = _deepClone(raw);
-          const normalized = {
-              ...base,
-              description: String(raw.description || ''),
-              position: raw.position ?? 0,
-              depth: raw.depth ?? 2,
-              role: raw.role ?? 0,
-              lorebook: String(raw.lorebook || ''),
-              title: String(raw.title || ''),
-              connections: Array.isArray(raw.connections) ? _deepClone(raw.connections) : [],
-          };
-          if (Array.isArray(raw.appendices)) {
-              normalized.appendices = _normalizeAppendicesList(raw.appendices);
-              const validIds = new Set(normalized.appendices.map(a => a.id));
-              if (raw.activeAppendices && typeof raw.activeAppendices === 'object') {
-                  normalized.activeAppendices = _normalizeActiveAppendicesMap(raw.activeAppendices, validIds);
-              }
-          } else if (raw.activeAppendices && typeof raw.activeAppendices === 'object') {
-              normalized.activeAppendices = _normalizeActiveAppendicesMap(raw.activeAppendices, null);
-          }
-          return normalized;
-      }
-      return { description: '', position: 0, depth: 2, role: 0, lorebook: '', title: '', connections: [] };
-  }
-
-  function _getLegacyActiveIds(avatarId) {
-      const ctx = getSTContext();
-      const meta = ctx.chatMetadata?.persona_appendices;
-      if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return [];
-      return Array.isArray(meta[avatarId]) ? meta[avatarId].map(String) : [];
-  }
-
-  function _getActiveAppendixIdsForDesc(avatarId, descObj, scopeKey = null) {
-      const key = scopeKey || getPersonaAppendixScopeKey();
-      const notes = Array.isArray(descObj?.appendices) ? descObj.appendices : [];
-      const validIds = new Set(notes.map(n => n.id));
-      const selections = (descObj?.activeAppendices && typeof descObj.activeAppendices === 'object')
-          ? descObj.activeAppendices
-          : {};
-      const rawIds = Object.prototype.hasOwnProperty.call(selections, key)
-          ? (Array.isArray(selections[key]) ? selections[key] : [])
-          : _getLegacyActiveIds(avatarId);
-      return rawIds.map(String).filter((id, idx, arr) => validIds.has(id) && arr.indexOf(id) === idx);
-  }
-
-  /**
-   * Retrieve structured SillyBunny Scenario Notes (appendices) and per-scope active status for a persona.
-   */
-  function getPersonaScenarioNotes(identifier = null, { targetCharacter = null } = {}) {
-      const ctx = getSTContext();
-      const pu = getPowerUserSettings();
-      const avatarId = resolvePersonaAvatarId(identifier);
-      const scopeKey = getPersonaAppendixScopeKey(targetCharacter);
-      if (!avatarId) {
-          return {
-              avatarId: null,
-              name: ctx.name1 || 'User',
-              baseDescription: '',
-              scopeKey,
-              notes: [],
-              activeIds: [],
-              activeNotes: [],
-              inactiveNotes: [],
-          };
-      }
-      const activeAvatar = getActivePersonaId();
-      const name = pu.personas?.[avatarId] || (avatarId === activeAvatar ? (ctx.name1 || avatarId) : avatarId.replace(/\.[^/.]+$/, ''));
-      const d = _normalizeDescObj(pu.persona_descriptions?.[avatarId]);
-      const notes = Array.isArray(d.appendices) ? d.appendices : [];
-      const activeIds = _getActiveAppendixIdsForDesc(avatarId, d, scopeKey);
-      const activeSet = new Set(activeIds);
-      const annotated = notes.map(n => ({
-          id: n.id,
-          name: n.name,
-          description: n.description,
-          isActive: activeSet.has(n.id),
-      }));
-      const activeNotes = annotated.filter(n => n.isActive);
-      const inactiveNotes = annotated.filter(n => !n.isActive);
-      return {
-          avatarId,
-          name,
-          baseDescription: d.description || '',
-          scopeKey,
-          notes: annotated,
-          activeIds,
-          activeNotes,
-          inactiveNotes,
-      };
-  }
-
-  /**
-   * Compose the effective persona description matching SillyBunny's `composePersonaDescription(avatarId)`:
-   * base description followed by active Scenario Notes wrapped as `(Note Name)\nNote text`.
-   */
-  function composePersonaDescription(avatarId = null, scopeKey = null) {
-      const pu = getPowerUserSettings();
-      const resolvedId = resolvePersonaAvatarId(avatarId);
-      if (!resolvedId) return '';
-      const d = _normalizeDescObj(pu.persona_descriptions?.[resolvedId]);
-      const chunks = [];
-      const baseDesc = String(d.description || '').trim();
-      if (baseDesc) chunks.push(baseDesc);
-
-      const activeIds = new Set(_getActiveAppendixIdsForDesc(resolvedId, d, scopeKey));
-      const notes = Array.isArray(d.appendices) ? d.appendices : [];
-      for (const note of notes) {
-          if (!activeIds.has(note.id)) continue;
-          const body = String(note.description || '').trim();
-          if (body) chunks.push(`(${note.name})\n${body}`);
-      }
-      return chunks.join('\n\n');
-  }
-
-  /**
-   * Build the structured `<user_persona>` XML block separating base persona description,
-   * active Scenario Notes (full text), and inactive Scenario Notes (compact title-only index).
-   */
-  function buildStructuredUserPersonaXml(identifier = null, fallbackText = '') {
-      const ctx = getSTContext();
-      const info = getPersonaScenarioNotes(identifier);
-      const displayName = info.name || ctx.name1 || 'User';
-      const baseDesc = String(info.baseDescription || '').trim();
-      const hasNotes = info.notes.length > 0;
-
-      if (!hasNotes) {
-          const body = baseDesc || String(fallbackText || '').trim();
-          const inner = body ? `<base_description>\n${body}\n</base_description>` : '';
-          return inner
-              ? `<user_persona name="${escHtml(displayName)}">\n${inner}\n</user_persona>`
-              : `<user_persona name="${escHtml(displayName)}">\n</user_persona>`;
-      }
-
-      const sections = [];
-      if (baseDesc) {
-          sections.push(`<base_description>\n${baseDesc}\n</base_description>`);
-      }
-      if (info.activeNotes.length) {
-          const activeXml = info.activeNotes.map(n =>
-              `  <scenario_note id="${escHtml(n.id)}" name="${escHtml(n.name)}">\n${n.description}\n  </scenario_note>`
-          ).join('\n');
-          sections.push(`<active_scenario_notes scope="${escHtml(info.scopeKey)}">\n${activeXml}\n</active_scenario_notes>`);
-      }
-      if (info.inactiveNotes.length) {
-          const idxLines = info.inactiveNotes.map(n =>
-              `  - "${n.name}" (id="${n.id}", ${n.description.length} chars) — call \`get_persona\` to read full text`
-          ).join('\n');
-          sections.push(`<inactive_scenario_notes>\n${idxLines}\n</inactive_scenario_notes>`);
-      }
-
-      return `<user_persona name="${escHtml(displayName)}">\n${sections.join('\n\n')}\n</user_persona>`;
-  }
-
-  function _savePowerUser() {
-      const ctx = getSTContext();
-      if (typeof ctx.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
-  }
-
-  function _syncActivePersonaMirrors(avatarId, name, descObj) {
-      const ctx = getSTContext();
-      const pu = getPowerUserSettings();
-      const activeId = getActivePersonaId();
-      if (!activeId || activeId !== avatarId) return;
-
-      const hasNotes = Array.isArray(descObj?.appendices) && descObj.appendices.length > 0;
-      pu.persona_description = hasNotes ? composePersonaDescription(avatarId) : descObj.description;
-      pu.persona_description_position = descObj.position;
-      pu.persona_description_depth = descObj.depth;
-      pu.persona_description_role = descObj.role;
-      pu.persona_description_lorebook = descObj.lorebook;
-
-      if (name && ctx) {
-          try { ctx.name1 = name; } catch (_) {}
-      }
-
-      if (typeof document !== 'undefined') {
-          const previewEl = document.getElementById('persona_effective_description_preview');
-          if (previewEl) previewEl.textContent = pu.persona_description || '[No description]';
-      }
-
-      const hostMod = getHostPersonasModule();
-      try { hostMod?.setPersonaDescription?.(); } catch (_) {}
-      emitPersonaUpdated(avatarId);
-  }
-
-  /**
-   * Copilot 3.1.0 and older could leave a nameless persona filed under the avatar "undefined".
-   * No avatar file can have that name, so the entry is always junk.
-   */
-  function removeJunkPersona() {
-      const { personas, persona_descriptions: descriptions } = getPowerUserSettings();
-      const found = [personas, descriptions].filter(map => map && Object.hasOwn(map, 'undefined'));
-      if (!found.length) return false;
-      for (const map of found) delete map.undefined;
-      _savePowerUser();
-      _dbgAdd('PERSONA_JUNK_REMOVED', {});
-      return true;
-  }
-
-  /**
-   * List all configured personas with summary metadata, active indicator, Scenario Notes counts, and chat/character locks.
-   */
-  function listPersonas() {
-      const ctx = getSTContext();
-      const pu = getPowerUserSettings();
-      const personasMap = pu.personas && typeof pu.personas === 'object' ? pu.personas : {};
-      const descsMap = pu.persona_descriptions && typeof pu.persona_descriptions === 'object' ? pu.persona_descriptions : {};
-      const activeAvatar = getActivePersonaId();
-      const chatLockedAvatar = ctx.chatMetadata?.persona || null;
-      const scopeKey = getPersonaAppendixScopeKey();
-
-      const allIds = new Set([...Object.keys(personasMap), ...Object.keys(descsMap)]);
-      if (activeAvatar) allIds.add(activeAvatar);
-
-      const personas = [];
-      for (const avatarId of allIds) {
-          const name = personasMap[avatarId] || (avatarId === activeAvatar ? (ctx.name1 || avatarId) : avatarId.replace(/\.[^/.]+$/, ''));
-          const d = _normalizeDescObj(descsMap[avatarId]);
-          const descText = d.description || (avatarId === activeAvatar ? (pu.persona_description || '') : '');
-          const notes = Array.isArray(d.appendices) ? d.appendices : [];
-          const activeIds = _getActiveAppendixIdsForDesc(avatarId, d, scopeKey);
-          const item = {
-              avatarId,
-              name,
-              title: d.title || '',
-              descriptionPreview: descText.length > 140 ? descText.slice(0, 140) + '…' : descText,
-              charCount: descText.length,
-              position: d.position,
-              positionLabel: PERSONA_POSITION_LABELS[d.position] || String(d.position),
-              depth: d.depth,
-              role: d.role,
-              roleLabel: PERSONA_ROLE_LABELS[d.role] || String(d.role),
-              lorebook: d.lorebook || '',
-              isActive: avatarId === activeAvatar,
-              isChatLocked: avatarId === chatLockedAvatar,
-              connectionsCount: d.connections.length,
-          };
-          if (notes.length > 0 || supportsPersonaScenarioNotes()) {
-              item.scenarioNotesCount = notes.length;
-              item.activeScenarioNotesCount = activeIds.length;
-              item.scenarioNoteNames = notes.map(n => n.name);
-          }
-          personas.push(item);
-      }
-
-      return {
-          activeAvatar: activeAvatar || null,
-          chatLockedAvatar,
-          currentScopeKey: scopeKey,
-          supportsScenarioNotes: supportsPersonaScenarioNotes(),
-          total: personas.length,
-          personas,
-      };
-  }
-
-  /**
-   * Resolve a persona by avatarId or display name (defaults to the active persona).
-   */
-  function resolvePersonaAvatarId(identifier) {
-      const pu = getPowerUserSettings();
-      const personasMap = pu.personas && typeof pu.personas === 'object' ? pu.personas : {};
-      const descsMap = pu.persona_descriptions && typeof pu.persona_descriptions === 'object' ? pu.persona_descriptions : {};
-
-      if (!identifier) return getActivePersonaId() || null;
-      const raw = String(identifier).trim();
-      if (!raw) return getActivePersonaId() || null;
-      if (personasMap[raw] !== undefined || descsMap[raw] !== undefined) return raw;
-
-      const lower = raw.toLowerCase();
-      for (const [id, name] of Object.entries(personasMap)) {
-          if (String(id).toLowerCase() === lower || String(name || '').trim().toLowerCase() === lower) {
-              return id;
-          }
-      }
-      for (const id of Object.keys(descsMap)) {
-          if (String(id).toLowerCase() === lower) return id;
-      }
-      return null;
-  }
-
-  /**
-   * Fetch full details of a single persona (by avatarId or name; defaults to active persona).
-   */
-  function getPersona(identifier = null) {
-      const ctx = getSTContext();
-      const pu = getPowerUserSettings();
-      const avatarId = resolvePersonaAvatarId(identifier);
-      if (!avatarId) return { error: identifier ? `Persona "${identifier}" not found.` : 'No active persona found.' };
-
-      const activeAvatar = getActivePersonaId();
-      const chatLockedAvatar = ctx.chatMetadata?.persona || null;
-      const name = pu.personas?.[avatarId] || (avatarId === activeAvatar ? (ctx.name1 || avatarId) : avatarId.replace(/\.[^/.]+$/, ''));
-      const d = _normalizeDescObj(pu.persona_descriptions?.[avatarId]);
-      if (!d.description && avatarId === activeAvatar && pu.persona_description && !(Array.isArray(d.appendices) && d.appendices.length)) {
-          d.description = String(pu.persona_description);
-      }
-
-      const scopeKey = getPersonaAppendixScopeKey();
-      const notes = Array.isArray(d.appendices) ? d.appendices : [];
-      const activeIds = _getActiveAppendixIdsForDesc(avatarId, d, scopeKey);
-      const activeSet = new Set(activeIds);
-
-      const out = {
-          avatarId,
-          name,
-          title: d.title,
-          description: d.description,
-          position: d.position,
-          positionLabel: PERSONA_POSITION_LABELS[d.position] || String(d.position),
-          depth: d.depth,
-          role: d.role,
-          roleLabel: PERSONA_ROLE_LABELS[d.role] || String(d.role),
-          lorebook: d.lorebook,
-          connections: d.connections,
-          isActive: avatarId === activeAvatar,
-          isChatLocked: avatarId === chatLockedAvatar,
-      };
-
-      if (notes.length > 0 || supportsPersonaScenarioNotes()) {
-          out.currentScopeKey = scopeKey;
-          out.activeAppendixIds = activeIds;
-          out.appendices = notes.map(n => ({
-              id: n.id,
-              name: n.name,
-              description: n.description,
-              isActive: activeSet.has(n.id),
-          }));
-      }
-
-      return out;
-  }
-
-  /**
-   * Create a new persona by uploading an avatar PNG via POST /api/avatars/upload
-   * and registering its name + description metadata in power_user.
-   * Only switches to the new persona if switchTo === true.
-   * NEVER calls /api/avatars/delete.
-   */
-  async function createPersona({
-      name,
-      description = '',
-      position = 0,
-      depth = 2,
-      role = 0,
-      lorebook = '',
-      title = '',
-      avatarBase64 = null,
-      switchTo = false,
-  } = {}) {
-      const cleanName = String(name || '').trim();
-      if (!cleanName) throw new Error('Persona name is required.');
-
-      const pu = getPowerUserSettings();
-      if (!pu.personas || typeof pu.personas !== 'object') pu.personas = {};
-      if (!pu.persona_descriptions || typeof pu.persona_descriptions !== 'object') pu.persona_descriptions = {};
-
-      const slug = cleanName.toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'persona';
-      const baseName = `${slug}_${Date.now().toString(36)}.png`;
-
-      const formData = new FormData();
-      formData.append('avatar', _base64ToBlob(avatarBase64), baseName);
-      formData.append('overwrite_name', baseName);
-
-      const headers = { ...getRequestHeaders() };
-      delete headers['Content-Type'];
-
-      const res = await fetch('/api/avatars/upload', {
-          method: 'POST',
-          headers,
-          body: formData,
-      });
-      if (!res.ok) {
-          const errText = await res.text().catch(() => res.statusText);
-          throw new Error(`Avatar upload failed: HTTP ${res.status}: ${errText}`);
-      }
-      const body = await res.json().catch(() => ({}));
-      const avatarId = String(body?.path || body?.avatar || baseName).replace(/^\/?User Avatars\//i, '').trim() || baseName;
-
-      const normPos = normalizePersonaPosition(position) ?? 0;
-      const normRole = normalizePersonaRole(role) ?? 0;
-      const normDepth = Number.isFinite(Number(depth)) ? Math.max(0, Number(depth)) : 2;
-
-      pu.personas[avatarId] = cleanName;
-      pu.persona_descriptions[avatarId] = {
-          description: String(description || ''),
-          position: normPos,
-          depth: normDepth,
-          role: normRole,
-          lorebook: String(lorebook || ''),
-          title: String(title || ''),
-          connections: [],
-      };
-      _savePowerUser();
-
-      const hostMod = getHostPersonasModule();
-      try { await hostMod?.getUserAvatars?.(false); } catch (_) {}
-
-      if (switchTo === true) {
-          try {
-              await hostMod.setUserAvatar(avatarId);
-          } catch (e) {
-              _dbgAdd('PERSONA_SWITCH_FAILED', { avatarId, error: e.message });
-          }
-      }
-
-      return {
-          avatarId,
-          name: cleanName,
-          switched: switchTo === true,
-          metadata: pu.persona_descriptions[avatarId],
-      };
-  }
-
-  function _findScenarioNote(notes, identifier) {
-      if (!Array.isArray(notes) || !notes.length || !identifier) return null;
-      const raw = String(identifier).trim();
-      if (!raw) return null;
-      let found = notes.find(n => n.id === raw);
-      if (found) return found;
-      found = notes.find(n => n.name === raw);
-      if (found) return found;
-      const lower = raw.toLowerCase();
-      found = notes.find(n => String(n.id || '').toLowerCase() === lower || String(n.name || '').trim().toLowerCase() === lower);
-      if (found) return found;
-      const partials = notes.filter(n => String(n.name || '').toLowerCase().includes(lower));
-      return partials.length === 1 ? partials[0] : null;
-  }
-
-  function _ensureAppendicesState(descObj, avatarId, scopeKey) {
-      if (!Array.isArray(descObj.appendices)) descObj.appendices = [];
-      if (!descObj.activeAppendices || typeof descObj.activeAppendices !== 'object' || Array.isArray(descObj.activeAppendices)) {
-          descObj.activeAppendices = {};
-      }
-      if (scopeKey && !Object.prototype.hasOwnProperty.call(descObj.activeAppendices, scopeKey)) {
-          const validIds = new Set(descObj.appendices.map(n => n.id));
-          const legacy = _getLegacyActiveIds(avatarId).filter(id => validIds.has(id));
-          descObj.activeAppendices[scopeKey] = legacy;
-      }
-  }
-
-  /**
-   * Edit an existing persona with pre-write backup for 1-click Undo.
-   * Syncs live active-persona mirrors when editing the active persona.
-   */
-  async function editPersona(identifier, ops) {
-      if (!Array.isArray(ops) || !ops.length) {
-          return { applied: [], failed: [], backupId: null, avatarId: null };
-      }
-
-      const ctx = getSTContext();
-      const pu = getPowerUserSettings();
-      const avatarId = resolvePersonaAvatarId(identifier);
-      if (!avatarId) {
-          return {
-              applied: [],
-              failed: ops.map(op => ({ op, error: `Persona "${identifier || '(active)'}" not found` })),
-              backupId: null,
-              avatarId: null,
-          };
-      }
-
-      if (!pu.personas || typeof pu.personas !== 'object') pu.personas = {};
-      if (!pu.persona_descriptions || typeof pu.persona_descriptions !== 'object') pu.persona_descriptions = {};
-
-      const origName = pu.personas[avatarId] ?? (avatarId === getActivePersonaId() ? (ctx.name1 || '') : '');
-      const origDesc = _normalizeDescObj(pu.persona_descriptions[avatarId]);
-      if (!origDesc.description && avatarId === getActivePersonaId() && pu.persona_description && !(Array.isArray(origDesc.appendices) && origDesc.appendices.length)) {
-          origDesc.description = String(pu.persona_description);
-      }
-      const origChatLock = ctx.chatMetadata?.persona ?? null;
-      const origLegacyAppendices = ctx.chatMetadata?.persona_appendices
-          ? _deepClone(ctx.chatMetadata.persona_appendices)
-          : undefined;
-
-      const backupId = createBackup(
-          `persona:${avatarId}`,
-          `${ops.length} edit(s) to persona "${origName || avatarId}"`,
-          {
-              avatarId,
-              name: origName,
-              descObj: _deepClone(origDesc),
-              chatLock: origChatLock,
-              legacyAppendices: origLegacyAppendices,
-          }
-      );
-
-      const nextDesc = _deepClone(origDesc);
-      let nextName = origName;
-      let chatLockMutated = false;
-      const applied = [];
-      const failed = [];
-
-      for (const rawOp of ops) {
-          const op = rawOp && typeof rawOp === 'object' ? rawOp : null;
-          if (!op) { failed.push({ op: rawOp, error: 'Invalid op' }); continue; }
-          const kind = String(op.op || op.action || '').trim().toLowerCase();
-          try {
-              switch (kind) {
-                  case 'set_name': {
-                      const n = String(op.name ?? op.value ?? '').trim();
-                      if (!n) throw new Error('Persona name cannot be empty');
-                      nextName = n;
-                      break;
-                  }
-                  case 'set_description':
-                  case 'overwrite':
-                      nextDesc.description = String(op.description ?? op.value ?? '');
-                      break;
-                  case 'prepend_description':
-                      nextDesc.description = String(op.value ?? op.text ?? '') + (nextDesc.description ? '\n\n' + nextDesc.description : '');
-                      break;
-                  case 'append_description':
-                      nextDesc.description = (nextDesc.description ? nextDesc.description + '\n\n' : '') + String(op.value ?? op.text ?? '');
-                      break;
-                  case 'patch_description':
-                  case 'replace': {
-                      let cur = nextDesc.description || '';
-                      const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
-                      if (!patches.length) throw new Error('No patches supplied');
-                      for (const p of patches) {
-                          const needle = p.search || p.anchor || '';
-                          const { result, matched } = applySearchReplaceToField(cur, needle, p.replace ?? '');
-                          if (!matched) throw new Error(`Anchor not found in persona description: "${needle.slice(0, 60)}"`);
-                          cur = result;
-                      }
-                      nextDesc.description = cur;
-                      break;
-                  }
-                  case 'set_position': {
-                      const p = normalizePersonaPosition(op.position ?? op.value);
-                      if (p === undefined) throw new Error(`Invalid persona position "${op.position ?? op.value}"`);
-                      nextDesc.position = p;
-                      break;
-                  }
-                  case 'set_depth': {
-                      const d = Number(op.depth ?? op.value);
-                      if (!Number.isFinite(d) || d < 0) throw new Error(`Invalid depth "${op.depth ?? op.value}"`);
-                      nextDesc.depth = Math.floor(d);
-                      break;
-                  }
-                  case 'set_role': {
-                      const r = normalizePersonaRole(op.role ?? op.value);
-                      if (r === undefined) throw new Error(`Invalid role "${op.role ?? op.value}"`);
-                      nextDesc.role = r;
-                      break;
-                  }
-                  case 'set_lorebook':
-                      nextDesc.lorebook = String(op.lorebook ?? op.value ?? '');
-                      break;
-                  case 'set_title':
-                      nextDesc.title = String(op.title ?? op.value ?? '');
-                      break;
-                  case 'lock_to_chat':
-                      if (!ctx.chatMetadata) ctx.chatMetadata = {};
-                      ctx.chatMetadata.persona = avatarId;
-                      chatLockMutated = true;
-                      break;
-                  case 'unlock_from_chat':
-                      if (ctx.chatMetadata && ctx.chatMetadata.persona === avatarId) {
-                          delete ctx.chatMetadata.persona;
-                          chatLockMutated = true;
-                      }
-                      break;
-                  case 'lock_to_character': {
-                      const charAvatar = String(op.character_avatar || op.avatar || ctx.characters?.[ctx.characterId]?.avatar || '').trim();
-                      if (!charAvatar) throw new Error('No target character avatar to lock persona to');
-                      if (!nextDesc.connections.some(c => c.type === 'character' && c.id === charAvatar)) {
-                          nextDesc.connections.push({ type: 'character', id: charAvatar });
-                      }
-                      break;
-                  }
-                  case 'unlock_from_character': {
-                      const charAvatar = String(op.character_avatar || op.avatar || ctx.characters?.[ctx.characterId]?.avatar || '').trim();
-                      nextDesc.connections = nextDesc.connections.filter(c => !(c.type === 'character' && c.id === charAvatar));
-                      break;
-                  }
-                  case 'add_scenario_note': {
-                      const noteName = String(op.name ?? op.label ?? '').trim();
-                      if (!noteName) throw new Error('Scenario Note name is required');
-                      const noteDesc = String(op.description ?? op.value ?? op.text ?? '');
-                      const scopeKey = getPersonaAppendixScopeKey(op.target_character || op.character || null);
-                      _ensureAppendicesState(nextDesc, avatarId, scopeKey);
-                      let noteId = String(op.id || createScenarioNoteId(noteName)).trim();
-                      const existingIds = new Set(nextDesc.appendices.map(n => n.id));
-                      while (existingIds.has(noteId)) noteId = `${noteId}-${nextDesc.appendices.length}`;
-                      nextDesc.appendices.push({ id: noteId, name: noteName, description: noteDesc });
-                      if (op.activate !== false) {
-                          const list = Array.isArray(nextDesc.activeAppendices[scopeKey]) ? nextDesc.activeAppendices[scopeKey] : [];
-                          if (!list.includes(noteId)) list.push(noteId);
-                          nextDesc.activeAppendices[scopeKey] = list;
-                      }
-                      break;
-                  }
-                  case 'edit_scenario_note': {
-                      const lookup = op.id || op.note || op.note_name || op.name;
-                      const target = _findScenarioNote(nextDesc.appendices, lookup);
-                      if (!target) throw new Error(`Scenario Note "${lookup || '(unspecified)'}" not found`);
-                      const nextLabel = op.new_name !== undefined
-                          ? String(op.new_name).trim()
-                          : ((op.id || op.note) && op.name !== undefined ? String(op.name).trim() : null);
-                      if (nextLabel !== null) {
-                          if (!nextLabel) throw new Error('Scenario Note name cannot be empty');
-                          target.name = nextLabel;
-                      }
-                      if (op.description !== undefined || op.value !== undefined || op.text !== undefined) {
-                          target.description = String(op.description ?? op.value ?? op.text ?? '');
-                      }
-                      break;
-                  }
-                  case 'patch_scenario_note': {
-                      const lookup = op.id || op.note || op.note_name || op.name;
-                      const target = _findScenarioNote(nextDesc.appendices, lookup);
-                      if (!target) throw new Error(`Scenario Note "${lookup || '(unspecified)'}" not found`);
-                      let cur = target.description || '';
-                      const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
-                      if (!patches.length) throw new Error('No patches supplied for Scenario Note');
-                      for (const p of patches) {
-                          const needle = p.search || p.anchor || '';
-                          const { result, matched } = applySearchReplaceToField(cur, needle, p.replace ?? '');
-                          if (!matched) throw new Error(`Anchor not found in Scenario Note "${target.name}": "${needle.slice(0, 60)}"`);
-                          cur = result;
-                      }
-                      target.description = cur;
-                      break;
-                  }
-                  case 'delete_scenario_note': {
-                      const lookup = op.id || op.note || op.note_name || op.name;
-                      const target = _findScenarioNote(nextDesc.appendices, lookup);
-                      if (!target) throw new Error(`Scenario Note "${lookup || '(unspecified)'}" not found`);
-                      nextDesc.appendices = nextDesc.appendices.filter(n => n.id !== target.id);
-                      if (nextDesc.activeAppendices && typeof nextDesc.activeAppendices === 'object') {
-                          for (const [sKey, ids] of Object.entries(nextDesc.activeAppendices)) {
-                              if (Array.isArray(ids)) {
-                                  nextDesc.activeAppendices[sKey] = ids.filter(id => id !== target.id);
-                              }
-                          }
-                      }
-                      if (ctx.chatMetadata?.persona_appendices && Array.isArray(ctx.chatMetadata.persona_appendices[avatarId])) {
-                          ctx.chatMetadata.persona_appendices[avatarId] = ctx.chatMetadata.persona_appendices[avatarId].filter(id => id !== target.id);
-                          chatLockMutated = true;
-                      }
-                      break;
-                  }
-                  case 'set_scenario_note_active':
-                  case 'activate_scenario_note':
-                  case 'deactivate_scenario_note': {
-                      const lookup = op.id || op.note || op.note_name || op.name;
-                      const target = _findScenarioNote(nextDesc.appendices, lookup);
-                      if (!target) throw new Error(`Scenario Note "${lookup || '(unspecified)'}" not found`);
-                      const shouldActivate = kind === 'activate_scenario_note'
-                          ? true
-                          : kind === 'deactivate_scenario_note'
-                              ? false
-                              : Boolean(op.active ?? op.value ?? true);
-                      const scopeKey = getPersonaAppendixScopeKey(op.target_character || op.character || null);
-                      _ensureAppendicesState(nextDesc, avatarId, scopeKey);
-                      const list = Array.isArray(nextDesc.activeAppendices[scopeKey]) ? nextDesc.activeAppendices[scopeKey] : [];
-                      if (shouldActivate) {
-                          if (!list.includes(target.id)) list.push(target.id);
-                          nextDesc.activeAppendices[scopeKey] = list;
-                      } else {
-                          nextDesc.activeAppendices[scopeKey] = list.filter(id => id !== target.id);
-                      }
-                      break;
-                  }
-                  default:
-                      throw new Error(`Unknown persona op "${kind}"`);
-              }
-              applied.push(op);
-          } catch (err) {
-              failed.push({ op, error: err.message });
-          }
-      }
-
-      if (applied.length > 0) {
-          if (nextName) pu.personas[avatarId] = nextName;
-          pu.persona_descriptions[avatarId] = nextDesc;
-          _syncActivePersonaMirrors(avatarId, nextName, nextDesc);
-          _savePowerUser();
-          if (chatLockMutated && typeof ctx.saveMetadata === 'function') {
-              try { await ctx.saveMetadata(); } catch (_) {}
-          }
-      }
-
-      return {
-          applied,
-          failed,
-          backupId: applied.length > 0 ? backupId : null,
-          avatarId,
-      };
-  }
-
-  /**
-   * Restore a persona to its exact pre-edit snapshot from backup.
-   */
-  async function undoPersonaEdit(avatarId, backupId) {
-      if (!avatarId || !backupId) return false;
-      const record = getBackup(`persona:${avatarId}`, backupId);
-      if (!record || !record.snapshot) return false;
-
-      const ctx = getSTContext();
-      const pu = getPowerUserSettings();
-      const snap = record.snapshot;
-      if (!pu.personas || typeof pu.personas !== 'object') pu.personas = {};
-      if (!pu.persona_descriptions || typeof pu.persona_descriptions !== 'object') pu.persona_descriptions = {};
-
-      if (snap.name) pu.personas[avatarId] = snap.name;
-      pu.persona_descriptions[avatarId] = _deepClone(snap.descObj);
-      _syncActivePersonaMirrors(avatarId, snap.name, pu.persona_descriptions[avatarId]);
-      _savePowerUser();
-
-      if (ctx.chatMetadata) {
-          if (snap.chatLock === null || snap.chatLock === undefined) delete ctx.chatMetadata.persona;
-          else ctx.chatMetadata.persona = snap.chatLock;
-          if (snap.legacyAppendices !== undefined) {
-              ctx.chatMetadata.persona_appendices = _deepClone(snap.legacyAppendices);
-          }
-          if (typeof ctx.saveMetadata === 'function') {
-              try { await ctx.saveMetadata(); } catch (_) {}
-          }
-      }
-      return true;
-  }
-
-  registerUndoStepHandler('persona', async (step) => {
-      if (!step?.avatarId || !step?.backupId) return false;
-      return await undoPersonaEdit(step.avatarId, step.backupId);
-  });
-
-  // ─── Proposal Block Parsing & AI Instructions ────────────────────────────────
-
-  const PERSONA_FORMAT_BLOCK = `\`\`\`persona-changes
-{
-  "changes": [
-    {
-      "action": "create",
-      "name": "Persona Name",
-      "title": "Optional short tag",
-      "description": "Persona description injected into prompts",
-      "position": "in_prompt",
-      "depth": 2,
-      "role": "system",
-      "lorebook": ""
-    },
-    {
-      "action": "edit",
-      "persona": "Existing Persona Name or avatar.png (omit for active persona)",
-      "ops": [
-        {"op": "set_description", "description": "Full updated description"},
-        {"op": "patch_description", "patches": [{"anchor": "first || last", "replace": "new text"}]},
-        {"op": "set_name", "name": "New Name"},
-        {"op": "set_position", "position": "in_prompt"},
-        {"op": "set_depth", "depth": 2},
-        {"op": "set_role", "role": "system"},
-        {"op": "set_lorebook", "lorebook": "OptionalLorebookName"},
-        {"op": "lock_to_chat"}
-      ]
-    }
-  ]
-}
-\`\`\``;
-
-  const PERSONA_SCENARIO_NOTES_FORMAT_BLOCK = `\`\`\`persona-changes
-{
-  "changes": [
-    {
-      "action": "create",
-      "name": "Persona Name",
-      "title": "Optional short tag",
-      "description": "Base persona description injected into prompts",
-      "position": "in_prompt",
-      "depth": 2,
-      "role": "system",
-      "lorebook": ""
-    },
-    {
-      "action": "edit",
-      "persona": "Existing Persona Name or avatar.png (omit for active persona)",
-      "ops": [
-        {"op": "set_description", "description": "Full updated base description"},
-        {"op": "patch_description", "patches": [{"anchor": "first || last", "replace": "new text"}]},
-        {"op": "add_scenario_note", "name": "5 Years Later", "description": "Route- or character-specific persona details", "activate": true},
-        {"op": "edit_scenario_note", "note": "5 Years Later", "new_name": "Optional renamed label", "description": "Full updated Scenario Note text"},
-        {"op": "patch_scenario_note", "note": "5 Years Later", "patches": [{"anchor": "first || last", "replace": "new text"}]},
-        {"op": "set_scenario_note_active", "note": "5 Years Later", "active": true},
-        {"op": "delete_scenario_note", "note": "Obsolete Note"},
-        {"op": "set_name", "name": "New Name"},
-        {"op": "set_position", "position": "in_prompt"},
-        {"op": "set_depth", "depth": 2},
-        {"op": "set_role", "role": "system"},
-        {"op": "set_lorebook", "lorebook": "OptionalLorebookName"},
-        {"op": "lock_to_chat"}
-      ]
-    }
-  ]
-}
-\`\`\``;
-
-  function parsePersonaChangesFromText(text) {
-      if (typeof text !== 'string' || !text) return null;
-      const strict = text.match(/```persona-changes[^\S\r\n]*\r?\n?([\s\S]*?)```/i);
-      const open = !strict ? text.match(/```persona-changes[^\S\r\n]*\r?\n?([\s\S]*)$/i) : null;
-      const raw = (strict ? strict[1] : open?.[1])?.trim();
-      if (!raw) return null;
-
-      let parsed = null;
-      try { parsed = JSON.parse(raw); } catch (_) {
-          try { parsed = JSON.parse(_repairJSON(raw)); } catch (_2) { return null; }
-      }
-      if (!parsed || typeof parsed !== 'object') return null;
-
-      const list = Array.isArray(parsed)
-          ? parsed
-          : (Array.isArray(parsed.changes) ? parsed.changes : [parsed]);
-
-      const valid = [];
-      for (const item of list) {
-          if (!item || typeof item !== 'object') continue;
-          const act = String(item.action || '').trim().toLowerCase();
-          if (act === 'create') {
-              if (!String(item.name || '').trim()) continue;
-              valid.push({
-                  action: 'create',
-                  name: String(item.name).trim(),
-                  title: String(item.title || ''),
-                  description: String(item.description || ''),
-                  position: item.position ?? 'in_prompt',
-                  depth: item.depth ?? 2,
-                  role: item.role ?? 'system',
-                  lorebook: String(item.lorebook || ''),
-                  switchTo: false,
-              });
-          } else if (act === 'edit' || Array.isArray(item.ops)) {
-              const ops = Array.isArray(item.ops) ? item.ops.filter(o => o && typeof o === 'object') : [];
-              if (!ops.length) continue;
-              valid.push({
-                  action: 'edit',
-                  persona: item.persona || item.avatarId || item.name || null,
-                  ops,
-              });
-          }
-      }
-      return valid.length ? valid : null;
-  }
-
-  function stripPersonaChangesBlock(text) {
-      if (typeof text !== 'string') return '';
-      return text
-          .replace(/```persona-changes[\s\S]*?```/gi, '')
-          .replace(/```persona-changes[\s\S]*/gi, '')
-          .trim();
-  }
-
-  function buildPersonaAIInstructions(settings) {
-      if (!settings || settings.personaEditAIEnabled === false) return '';
-      const active = getPersona();
-      const hasScenarioNotes = supportsPersonaScenarioNotes();
-      const notesMeta = hasScenarioNotes && active && !active.error && Array.isArray(active.appendices)
-          ? `, scenario_notes=${active.appendices.length} (${active.activeAppendixIds?.length || 0} active for current character/group)`
-          : '';
-      const activeSummary = active && !active.error
-          ? `Active persona: "${active.name}" (${active.avatarId}, position=${active.positionLabel}, depth=${active.depth}, role=${active.roleLabel}${active.isChatLocked ? ', locked to chat' : ''}${notesMeta}).`
-          : 'Active persona: none detected.';
-
-      const scenarioNoteGuidance = hasScenarioNotes
-          ? `\nScenario Notes (SillyBunny): Personas can hold multiple modular Scenario Notes attached to a character/group without altering the base persona or static character scenario. Prefer \`add_scenario_note\` / \`edit_scenario_note\` / \`patch_scenario_note\` / \`set_scenario_note_active\` when adding route-, alternate-greeting-, or character-specific details for \`{{user}}\`. Optional \`target_character\` lets you activate/deactivate a note for a specific canon character.`
-          : '';
-
-      const body = `<context>
-You can inspect, create, and edit the Human's user personas (\`{{user}}\` profiles). Use \`list_personas\` and \`get_persona\` to inspect existing personas before editing.
-${activeSummary}
-</context>
-
-<how_it_works>
-End your reply with a \`persona-changes\` JSON block. The Human reviews every change before it is applied, with automatic pre-write backup and 1-click Undo. New personas are NOT automatically switched to unless the Human opts in on the proposal card. Never attempt to delete persona avatar files.${scenarioNoteGuidance}
-Positions: \`in_prompt\` (0), \`top_an\` (2), \`bottom_an\` (3), \`at_depth\` (4), \`none\` (9).
-Roles: \`system\` (0), \`user\` (1), \`assistant\` (2).
-</how_it_works>
-
-<output_format>
-${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
-</output_format>`;
-
-      return _ensureWrapped(body, 'persona_management');
-  }
-
-  const wiCache = {};
-  const wiPromises = {}; 
-  let lastActiveEntries = [];
-  function clearLastActiveEntries() {
-      lastActiveEntries = [];
-  }
-
-  const _bookLocks = new Map();
-  async function withBookLock(bookName, fn) {
-      const key = String(bookName || '__default__');
-      const prev = _bookLocks.get(key) || Promise.resolve();
-      let release;
-      const next = new Promise(resolve => { release = resolve; });
-      const tail = prev.then(() => next);
-      _bookLocks.set(key, tail);
-      await prev;
-      try {
-          return await fn();
-      } finally {
-          release();
-          if (_bookLocks.get(key) === tail) _bookLocks.delete(key);
-      }
-  }
-
-  function isEntryOutlet(entry) {
-      if (!entry || typeof entry !== 'object') return false;
-      const outletField = (entry.outlet || entry.outlet_name || entry.outletName || entry.automation_id || entry.automationId || entry.extensions?.outlet_name || '').trim();
-      const isOutletPos = String(entry.position).toLowerCase() === 'outlet' || String(entry.position) === '7';
-      return isOutletPos || outletField !== '';
-  }
-
-  function getEntryOutletName(entry) {
-      if (!entry || typeof entry !== 'object') return '';
-      const outletField = (entry.outlet || entry.outlet_name || entry.outletName || entry.automation_id || entry.automationId || entry.extensions?.outlet_name || '').trim();
-      const isOutletPos = String(entry.position).toLowerCase() === 'outlet' || String(entry.position) === '7';
-      return outletField || (isOutletPos ? (entry.group || '').trim() : '');
-  }
-
-  const POSITION_NAME_MAP = {
-      before_char: 0, before: 0,
-      after_char: 1, after: 1,
-      before_an: 2, an_top: 2,
-      after_an: 3, an_bottom: 3,
-      at_depth: 4, depth: 4,
-      before_em: 5, em_top: 5,
-      after_em: 6, em_bottom: 6,
-      outlet: 7,
-  };
-
-  function normalizeLBPosition(pos) {
-      if (pos === undefined || pos === null || pos === '') return undefined;
-      if (typeof pos === 'number' && Number.isFinite(pos)) return pos;
-      const str = String(pos).trim().toLowerCase();
-      if (/^\d+$/.test(str)) return Number(str);
-      return POSITION_NAME_MAP[str];
-  }
-
-  let _wiExternalListenerBound = false;
-  function setupExternalWIChangeListener() {
-      if (_wiExternalListenerBound) return;
-      _wiExternalListenerBound = true;
-      const ctx = SillyTavern.getContext();
-      const es = ctx.eventSource;
-      const et = ctx.event_types || {};
-      if (!es) return;
-      es.on(et.WORLDINFO_UPDATED || 'worldinfo_updated', (name) => {
-          if (name) delete wiCache[name];
-      });
-      es.on(et.WORLDINFO_SETTINGS_UPDATED || 'worldinfo_settings_updated', () => {
-          for (const key of Object.keys(wiCache)) delete wiCache[key];
-      });
-  }
-
-  async function fetchWorldInfoBook(name) {
-      if (name === EMBEDDED_BOOK_KEY) return getEmbeddedCharBook();
-      
-      if (wiCache[name] && Date.now() - (wiCache[name]._ts || 0) < 30000) return wiCache[name];
-      if (wiPromises[name]) return wiPromises[name];
-
-      wiPromises[name] = (async () => {
-          try {
-              const data = await loadWorldInfoBook(name);
-              if (!data) return null;
-              data._ts = Date.now();
-              wiCache[name] = data;
-              return data;
-          } catch (e) {
-              _dbgAdd('LB_LOAD_FILE_FAILED', { bookName: name, error: e.message });
-              console.error(`[${EXT_DISPLAY}] WI load failed for "${name}":`, e);
-              return null;
-          } finally {
-              delete wiPromises[name];
-          }
-      })();
-
-      return wiPromises[name];
-  }
-
-  function getEmbeddedCharBook() {
-      const ctx = SillyTavern.getContext();
-      const char = ctx.characters?.[ctx.characterId];
-      const book = char?.data?.character_book;
-      if (!book?.entries?.length) return null;
-      
-      const data = { entries: {}, _embedded: true, _ts: Date.now() };
-
-      (book.entries || []).forEach((e, idx) => {
-          const uid = e.id ?? idx;
-          const keys = Array.isArray(e.keys) ? e.keys : (e.key || []);
-          const outlet = e.automation_id || e.automationId || e.extensions?.outlet_name || e.outletName || e.outlet_name || e.outlet || '';
-          const isOutlet = Boolean(outlet); 
-          const isForceConstant = e.selective === false; 
-
-          data.entries[uid] = {
-              uid,
-              key: keys,
-              keysecondary: [],
-              content: e.content || '',
-              comment: e.name || '',
-              disable: false,
-              selective: true,
-              constant: !isOutlet && (e.constant === true || isForceConstant),
-              position: isOutlet ? 7 : (e.position ?? 0),
-              displayIndex: uid,
-              automation_id: outlet,
-              outletName: outlet,
-              outlet: e.outlet || e.outlet_name || e.outletName || '',
-              group: e.group || (isOutlet ? outlet : ''),
-              role: null,
-              extensions: { outlet_name: outlet },
-              order: e.order ?? 100,
-              probability: e.probability ?? 100,
-              groupWeight: e.groupWeight ?? 100,
-              depth: 4,
-              useProbability: true,
-              addMemo: true,
-              groupOverride: false,
-              sticky: 0,
-              cooldown: 0,
-              delay: 0,
-              excludeRecursion: false,
-              preventRecursion: false,
-              delayUntilRecursion: false,
-              ignoreBudget: false,
-              vectorized: false,
-              scanDepth: null,
-              caseSensitive: null,
-              matchWholeWords: null,
-              useGroupScoring: null,
-              matchPersonaDescription: false,
-              matchCharacterDescription: false,
-              matchCharacterPersonality: false,
-              matchCharacterDepthPrompt: false,
-              matchScenario: false,
-              matchCreatorNotes: false
-          };
-      });
-
-      return data;
-  }
-
-  async function saveWorldInfoBook(name, data) {
-      if (data._embedded) { toastr.warning('Cannot save embedded character books directly.', EXT_DISPLAY); return; }
-      try {
-          await saveWorldInfoBook$1(name, data, false);
-      } catch (e) {
-          _dbgAdd('LB_SAVE_FILE_FAILED', { bookName: name, error: e.message });
-          console.error(`[${EXT_DISPLAY}] saveWorldInfoBook failed for "${name}":`, e);
-          throw e;
-      }
-      delete wiCache[name];
-      reloadWorldInfoEditor(name);
-  }
-
-  function getDisplayName(name) {
-      if (name === EMBEDDED_BOOK_KEY) {
-          const ctx = SillyTavern.getContext();
-          const char = ctx.characters?.[ctx.characterId];
-          return `[${char?.name || 'Character'} Book]`;
-      }
-      return name;
-  }
-
-  function _activeCharacterBooks() {
-      const ctx = SillyTavern.getContext();
-      const char = ctx.characters?.[ctx.characterId];
-      const bindings = char ? getCharacterLorebookBindings(char) : null;
-      return bindings ? [bindings.primary, ...bindings.extraBooks].filter(Boolean) : [];
-  }
-
-  function getActiveLorebookNames() {
-      const names = [...getGlobalLorebooks(), ..._activeCharacterBooks(), getChatLorebook(), getPersonaLorebook()];
-      return [...new Set(names.filter(Boolean))];
-  }
-
-  function getBookSourceType(name) {
-      if (name === EMBEDDED_BOOK_KEY) return 'embedded';
-      if (getGlobalLorebooks().includes(name)) return 'global';
-      if (_activeCharacterBooks().includes(name)) return 'character';
-      if (getChatLorebook() === name) return 'chat';
-      if (getPersonaLorebook() === name) return 'persona';
-      return 'manual';
-  }
-
-  function wiEntriesToArray(data) {
-      if (!data?.entries) return [];
-      return Object.values(data.entries).sort((a, b) => (a.displayIndex ?? a.uid) - (b.displayIndex ?? b.uid));
-  }
-
-  function keywordMatchEntry(keys, text) {
-      if (!keys?.length || !text) return false;
-      const lower = text.toLowerCase();
-      return keys.some(k => {
-          if (!k) return false;
-          try {
-              const m = k.match(/^\/(.+)\/([gimsuy]*)$/);
-              if (m) return new RegExp(m[1], m[2]).test(text);
-          } catch (_) {}
-          return lower.includes(k.toLowerCase());
-      });
-  }
-
-  function getKeywordTriggeredEntries(allBooksData, text1, text2) {
-      const scanText = [text1, text2].filter(Boolean).join('\n');
-      const results = {};
-      for (const [bookName, data] of Object.entries(allBooksData)) {
-          const entries = wiEntriesToArray(data);
-          const matched = entries.filter(e => !e.disable && (keywordMatchEntry(e.key, scanText) || keywordMatchEntry(e.keysecondary, scanText)));
-          if (matched.length) results[bookName] = matched;
-      }
-      return results;
-  }
-
-  function getEntryOverrideKey(bookName, entry) {
-      let entryName = String(entry.comment || entry.name || '').trim();
-      if (!entryName && entry.key && entry.key.length) {
-          entryName = entry.key.join('_').slice(0, 40);
-      }
-      entryName = String(entryName).replace(/[\r\n]+/g, ' ').trim();
-      return entryName ? `${bookName}_${entryName}` : `${bookName}_${entry.uid}`;
-  }
-
-  async function buildLorebookContextBlock(settings) {
-      lastActiveEntries = [];
-      const selectedBooks = settings.lorebookSelectedBooks || [];
-      const excludedBooks = new Set(settings.lorebookExcludedBooks || []);
-      try {
-          const activeSess = getActiveSession(false);
-          for (const it of (activeSess?.workspace?.items || [])) {
-              if (it?.type === 'lorebook' && it.mode === 'muted' && it.id) {
-                  excludedBooks.add(it.id);
-              }
-          }
-      } catch (_) {}
-      const overrides = settings.lorebookEntryOverrides || {};
-      const loadedBooks = {};
-      const _activeNamesSet = new Set(getActiveLorebookNames());
-
-      if (!_activeNamesSet.size) return '';
-
-      await Promise.all([..._activeNamesSet].map(async name => {
-          if (excludedBooks.has(name)) return;
-          const data = await fetchWorldInfoBook(name);
-          if (data) loadedBooks[name] = data;
-      }));
-
-      if (!Object.keys(loadedBooks).length) return '';
-
-      let keywordEntries = {};
-      if (settings.lorebookAutoKeyword) {
-          const ctx = SillyTavern.getContext();
-          const msgs = ctx.chat || [];
-          let lastUser = '', lastChar = '';
-
-          try {
-              const session = getActiveSession(false);
-              const picked = session?.pickedChatIndices;
-              if (picked && picked.length > 0) {
-                  const pickedMsgs = picked.filter(i => i >= 0 && i < msgs.length).map(i => msgs[i]);
-                  lastUser = pickedMsgs.filter(m => m.is_user).map(m => m.mes).join('\n');
-                  lastChar = pickedMsgs.filter(m => !m.is_user).map(m => m.mes).join('\n');
-              } else {
-                  const stDepth = Math.max(1, settings.lorebookSTScanDepth ?? 5);
-                  const recentMsgs = msgs.slice(-stDepth);
-                  lastUser = recentMsgs.filter(m => m.is_user).map(m => m.mes).join('\n');
-                  lastChar = recentMsgs.filter(m => !m.is_user).map(m => m.mes).join('\n');
-              }
-          } catch (_) {
-              const stDepth = Math.max(1, settings.lorebookSTScanDepth ?? 5);
-              const recentMsgs = msgs.slice(-stDepth);
-              lastUser = recentMsgs.filter(m => m.is_user).map(m => m.mes).join('\n');
-              lastChar = recentMsgs.filter(m => !m.is_user).map(m => m.mes).join('\n');
-          }
-
-          let copilotScanText = '';
-          try {
-              const session = getActiveSession(false);
-              const copilotDepth = settings.lorebookCopilotScanDepth ?? 6;
-              copilotScanText = (session?.messages || [])
-                  .filter(m => !m.isLBHistory)
-                  .slice(-copilotDepth)
-                  .map(m => m.content)
-                  .join('\n');
-          } catch (_) {}
-
-          keywordEntries = getKeywordTriggeredEntries(loadedBooks, lastUser + '\n' + lastChar, copilotScanText);
-      }
-
-      const toInject = {};
-      const outletLines = [];
-
-      for (const [bookName, data] of Object.entries(loadedBooks)) {
-          for (const entry of wiEntriesToArray(data)) {
-              if (!entry.content) continue;
-
-              const oldKey = `${bookName}_${entry.uid}`;
-              const newKey = getEntryOverrideKey(bookName, entry);
-              const override = overrides[newKey] !== undefined ? overrides[newKey] : overrides[oldKey];
-              if (override === false) continue;
-
-              const isConstant = !!entry.constant && !entry.disable;
-              const manualInclude = selectedBooks.includes(bookName);
-              const keywordInclude = keywordEntries[bookName]?.some(e => e.uid === entry.uid);
-
-              if (override === true || isConstant || manualInclude || keywordInclude) {
-                  const finalOutletName = getEntryOutletName(entry);
-                  const isOutlet = isEntryOutlet(entry);
-
-                  if (isOutlet) {
-                      if (!entry.disable) {
-                          outletLines.push(`### ${entry.comment || `Entry #${entry.uid}`} (uid: ${entry.uid}, book: "${getDisplayName(bookName)}") [outlet name: ${finalOutletName}]\n${entry.content}`);
-                          lastActiveEntries.push({
-                              bookName,
-                              displayName: getDisplayName(bookName),
-                              entryName: entry.comment || `#${entry.uid}`,
-                              uid: entry.uid,
-                          });
-                      }
-                      continue;
-                  }
-
-                  if (!toInject[bookName]) toInject[bookName] = [];
-                  toInject[bookName].push(entry);
-              }
-          }
-      }
-
-      if (!Object.keys(toInject).length && !outletLines.length) return '';
-
-      let block = '\n\n<lorebook_context>\n';
-      for (const [bookName, entries] of Object.entries(toInject)) {
-          let hasValidEntries = false;
-          let bookBlock = `## ${getDisplayName(bookName)}\n`;
-
-          for (const e of entries) {
-              hasValidEntries = true;
-              bookBlock += `### ${e.comment || `Entry #${e.uid}`} (uid: ${e.uid})`;
-              if (e.key?.length) bookBlock += ` [keys: ${e.key.slice(0, 5).join(', ')}]`;
-              bookBlock += `\n${e.content}\n\n`;
-
-              lastActiveEntries.push({
-                  bookName,
-                  displayName: getDisplayName(bookName),
-                  entryName: e.comment || `#${e.uid}`,
-                  uid: e.uid,
-              });
-          }
-          if (hasValidEntries) block += bookBlock;
-      }
-
-      if (outletLines.length) {
-          block += `## Outlet Entries (injected only where an outlet::<name> macro is manually placed elsewhere, not directly)\n${outletLines.join('\n\n')}\n\n`;
-      }
-
-      if (block === '\n\n<lorebook_context>\n') return '';
-
-      block += '</lorebook_context>';
-      return block;
-  }
-
-  function buildLBAIInstructions(settings) {
-      if (!settings.lorebookAIManageEnabled) return '';
-      const excludedBooks = new Set(settings.lorebookExcludedBooks || []);
-      const wsItems = Array.isArray(getActiveSession(false)?.workspace?.items) ? getActiveSession(false).workspace.items : [];
-      const wsBooks = wsItems
-          .filter(it => it && it.type === 'lorebook' && it.mode !== 'muted' && it.id && !excludedBooks.has(it.id))
-          .map(it => getDisplayName(it.id));
-
-      // Include ALL active non-excluded lorebooks (even when 0 entries triggered in this turn),
-      // workspace-attached lorebooks, plus any books from lastActiveEntries so Copilot always knows exact book names.
-      const activeSet = new Set([
-          ...getActiveLorebookNames().filter(b => !excludedBooks.has(b)).map(b => getDisplayName(b)),
-          ...wsBooks,
-          ...lastActiveEntries.filter(e => !excludedBooks.has(e.bookName)).map(e => e.displayName || e.bookName),
-      ]);
-      const activeBooks = [...activeSet];
-      const activeBooksStr = activeBooks.length > 0 ? activeBooks.map(b => `"${b}"`).join(', ') : 'None (you may still discover books with list_all_lorebooks or create a new one with create_book)';
-      
-      let rawPrompt = settings.lorebookManagePrompt || DEFAULT_LB_MANAGE_PROMPT;
-      
-      if (!rawPrompt.includes('{{active_lorebooks}}')) {
-          if (rawPrompt.includes('Format requirment:')) {
-              rawPrompt = rawPrompt.replace('Format requirment:', `Active lorebooks: {{active_lorebooks}}\n\nFormat requirment:`);
-          } else {
-              rawPrompt = `Active lorebooks: {{active_lorebooks}}\n\n` + rawPrompt;
-          }
-      }
-
-      const prompt = rawPrompt
-          .replace('{{active_lorebooks}}', activeBooksStr)
-          .replace('{{lorebook_output}}', LB_FORMAT_BLOCK);
-          
-      return `<lorebook_management>\n${prompt}\n</lorebook_management>`;
-  }
-
-  function _parseLBDiffPatch(str) {
-      const m = str.match(/<<<<<<< (?:SEARCH|ANCHOR)\r?\n([\s\S]*?)\r?\n=+\r?\n([\s\S]*?)\r?\n>>>>>>> REPLACE/);
-      return m ? { search: m[1], replace: m[2] } : null;
-  }
-
-  function _sanitizeLBChanges(changes) {
-      if (!Array.isArray(changes)) return null;
-      const valid = [];
-      for (const raw of changes) {
-          if (!raw || typeof raw !== 'object') continue;
-          const c = { ...raw };
-          if (!['create_book', 'bind_character', 'unbind_character', 'add', 'edit', 'update', 'bulk_update', 'patch', 'prepend', 'append', 'delete'].includes(c.action)) continue;
-
-          if (c.action === 'create_book') {
-              c.worldName = String(c.worldName || c.name || c.book || '').trim();
-              if (!c.worldName) continue;
-              valid.push(c);
-              continue;
-          }
-          if (c.action === 'bind_character' || c.action === 'unbind_character') {
-              c.worldName = String(c.worldName || c.book || c.lorebook || '').trim();
-              c.character = String(c.character || c.char || c.avatar || '').trim();
-              c.slot = String(c.slot || 'primary').toLowerCase() === 'extra' ? 'extra' : 'primary';
-              if (!c.worldName || !c.character) continue;
-              valid.push(c);
-              continue;
-          }
-          if (c.action === 'bulk_update') {
-              if (!c.worldName || !Array.isArray(c.uids) || !c.uids.length || !c.set || typeof c.set !== 'object') continue;
-              valid.push(c);
-              continue;
-          }
-          if (!c.worldName && !c.name && c.uid == null) continue;
-          if (c.triggers === 'original' || c.triggers === 'keep' || c.triggers === undefined || c.triggers === null) {
-              c.triggers = null;
-          } else if (!Array.isArray(c.triggers)) {
-              c.triggers = String(c.triggers).split(',').map(s => s.trim()).filter(Boolean);
-          }
-          if (c.secondary_keys !== undefined && !Array.isArray(c.secondary_keys)) {
-              c.secondary_keys = String(c.secondary_keys).split(',').map(s => s.trim()).filter(Boolean);
-          }
-          if (c.keysecondary !== undefined && !Array.isArray(c.keysecondary)) {
-              c.keysecondary = String(c.keysecondary).split(',').map(s => s.trim()).filter(Boolean);
-          }
-          if (c.constant !== undefined) c.constant = !!c.constant;
-          if (c.disable !== undefined) c.disable = !!c.disable;
-          if (c.action === 'patch' && Array.isArray(c.patches)) {
-              c.patches = c.patches.map(p => {
-                  if (typeof p === 'string') return _parseLBDiffPatch(p);
-                  if (p && typeof p === 'object') {
-                      p.search = p.search || p.anchor;
-                      if (p.search !== undefined) return p;
-                  }
-                  return null;
-              }).filter(Boolean);
-          }
-          valid.push(c);
-      }
-      return valid.length ? valid : null;
-  }
-
-  function parseLBChangesFromText(text) {
-      let raw = null;
-      const strict = text.match(/```lorebook-changes\s*([\s\S]*?)```/);
-      if (strict) {
-          raw = strict[1].trim();
-      } else {
-          const open = text.match(/```lorebook-changes\s*([\s\S]*?)(?=```|$)/);
-          if (open) raw = open[1].trim();
-      }
-      if (!raw) return null;
-      try {
-          const data = JSON.parse(raw);
-          if (Array.isArray(data.changes)) return _sanitizeLBChanges(data.changes);
-      } catch (_) {}
-      try {
-          const repaired = _repairJSON(raw);
-          const data = JSON.parse(repaired);
-          if (Array.isArray(data.changes)) return _sanitizeLBChanges(data.changes);
-      } catch (_) {}
-      try {
-          const lines = raw.split('\n');
-          const fixed = lines.map(line => {
-              return line.replace(/("(?:content|name|comment|search|replace|triggers)":\s*)"((?:[^"\\]|\\.)*)"/, (match, prefix, val) => {
-                  const escaped = val.replace(/(?<!\\)"/g, '\\"');
-                  return `${prefix}"${escaped}"`;
-              });
-          }).join('\n');
-          const data = JSON.parse(fixed);
-          if (Array.isArray(data.changes)) return _sanitizeLBChanges(data.changes);
-      } catch (_) {}
-
-      if (raw) _dbgAdd('LB_PROPOSAL_PARSING_FAILED', { rawText: raw.slice(0, 300) + (raw.length > 300 ? '...' : '') });
-      return null;
-  }
-
-  function stripLBChangesBlock(text) {
-      return text
-          .replace(/```lorebook-changes[\s\S]*?```/g, '')
-          .replace(/```lorebook-changes[\s\S]*/g, '')
-          .trim();
-  }
-
-
-
-  async function resolveLBChangeTarget(change, strictBook = false) {
-      let bookName = change.worldName || '';
-      let targetUid = change.uid;
-
-      const fuzzyWorld = bookName.toLowerCase();
-      const fuzzyName = (change.originalName || change.name || '').toLowerCase();
-      
-      if (fuzzyName && !strictBook) {
-          const activeMatch = lastActiveEntries.find(le => {
-              const wMatch = !fuzzyWorld || le.displayName.toLowerCase() === fuzzyWorld || le.bookName.toLowerCase() === fuzzyWorld;
-              const nMatch = le.entryName.toLowerCase() === fuzzyName || le.entryName.toLowerCase().includes(fuzzyName) || fuzzyName.includes(le.entryName.toLowerCase());
-              return wMatch && nMatch;
-          });
-          if (activeMatch) {
-              if (targetUid == null) targetUid = activeMatch.uid;
-              bookName = activeMatch.bookName;
-          }
-      }
-
-      if (bookName === getDisplayName(EMBEDDED_BOOK_KEY)) bookName = EMBEDDED_BOOK_KEY;
-
-      let data = await fetchWorldInfoBook(bookName);
-      if (!data && bookName && !strictBook) {
-          const allActive = getActiveLorebookNames();
-          const match = allActive.find(n => n.toLowerCase() === fuzzyWorld || n.toLowerCase().includes(fuzzyWorld) || fuzzyWorld.includes(n.toLowerCase()));
-          if (match) {
-              bookName = match;
-              data = await fetchWorldInfoBook(bookName);
-          }
-      }
-
-      let origEntry = null;
-      if (data && data.entries) {
-          origEntry = Object.values(data.entries).find(en => {
-              if (targetUid != null && String(en.uid) === String(targetUid)) return true;
-              if (!fuzzyName) return false;
-              const cStr = (en.comment || `Entry #${en.uid}`).trim().toLowerCase();
-              if (cStr === fuzzyName) return true;
-              return cStr.includes(fuzzyName) || fuzzyName.includes(cStr);
-          });
-      }
-
-      if (!origEntry && /^\d+$/.test(fuzzyName) && data && data.entries[fuzzyName]) {
-          origEntry = data.entries[fuzzyName];
-      }
-
-      if (!origEntry && fuzzyName && !strictBook) {
-          for (const name of getActiveLorebookNames()) {
-              if (name === bookName) continue;
-              const bd = await fetchWorldInfoBook(name);
-              if (!bd) continue;
-              origEntry = Object.values(bd.entries).find(en => {
-                  const c = (en.comment || `Entry #${en.uid}`).trim().toLowerCase();
-                  return c === fuzzyName || c.includes(fuzzyName) || fuzzyName.includes(c);
-              });
-              if (origEntry) { bookName = name; data = bd; break; }
-          }
-      }
-
-      if (!data) {
-          console.warn(`[${EXT_DISPLAY}] resolveLBChangeTarget: no book data found`, {
-              change, resolvedBookName: bookName, activeBooks: getActiveLorebookNames(), cacheKeys: Object.keys(wiCache)
-          });
-      } else if (!origEntry && change.action !== 'add') {
-          console.warn(`[${EXT_DISPLAY}] resolveLBChangeTarget: entry not found`, {
-              fuzzyName, fuzzyWorld, targetUid,
-              entries: Object.values(data.entries || {}).map(e => ({ uid: e.uid, comment: e.comment, key: e.key?.slice(0, 3) }))
-          });
-      }
-      return { bookName, data, origEntry };
-  }
-
-  async function expandOutletsAsync(text, depth = 0) {
-      if (!text || typeof text !== 'string' || !text.includes('{{outlet::') || depth > 3) return text;
-
-      const outletRegex = /\{\{outlet::(.*?)\}\}/gi;
-      const matches = [...new Set([...text.matchAll(outletRegex)].map(m => m[1]))];
-      
-      if (!matches.length) return text;
-
-      const activeNames = getActiveLorebookNames();
-      
-      if (!activeNames.includes(EMBEDDED_BOOK_KEY)) {
-          activeNames.push(EMBEDDED_BOOK_KEY);
-      }
-
-      const loadedBooks = [];
-      for (const name of activeNames) {
-          const data = await fetchWorldInfoBook(name);
-          if (data) loadedBooks.push(data);
-      }
-
-      let result = text;
-      for (const name of matches) {
-          const searchName = name.trim();
-          const matchedEntries = [];
-
-          for (const book of loadedBooks) {
-              const entries = Object.values(book.entries || {});
-              for (const e of entries) {
-                  const outletField = (e.outlet || e.outlet_name || e.outletName || e.automation_id || e.automationId || '').trim();
-                  const isOutletPos = String(e.position) === '7' || String(e.position).toLowerCase() === 'outlet';
-                  const finalOutletName = outletField || (isOutletPos ? (e.group || '').trim() : '');
-                  
-                  if (!e.disable && finalOutletName === searchName) {
-                      matchedEntries.push(e);
-                  }
-              }
-          }
-
-          const replacementText = matchedEntries.map(e => expandMacros(e.content || '')).join('\n');
-          
-          const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const regex = new RegExp(`\\{\\{outlet::${escapedName}\\}\\}`, 'g');
-          
-          result = result.replace(regex, replacementText);
-      }
-
-      if (result.includes('{{outlet::')) {
-          result = await expandOutletsAsync(result, depth + 1);
-      }
-
-      return result;
-  }
-
-  // ─── Safe Write Engine, Full ST Settings, Backup & Undo ──────────────────────
-
-  function _createDefaultEntry(bookName, data, uid) {
-      const stEntry = createWorldInfoEntry(bookName, data);
-      if (stEntry && typeof stEntry === 'object') {
-          return stEntry;
-      }
-      return {
-          uid,
-          key: [],
-          keysecondary: [],
-          comment: '',
-          content: '',
-          constant: false,
-          vectorized: false,
-          selective: true,
-          selectiveLogic: 0,
-          addMemo: true,
-          order: 100,
-          position: 0,
-          disable: false,
-          ignoreBudget: false,
-          excludeRecursion: false,
-          preventRecursion: false,
-          delayUntilRecursion: false,
-          probability: 100,
-          useProbability: true,
-          depth: 4,
-          group: '',
-          groupOverride: false,
-          groupWeight: 100,
-          scanDepth: null,
-          caseSensitive: null,
-          matchWholeWords: null,
-          useGroupScoring: null,
-          automationId: '',
-          role: null,
-          sticky: 0,
-          cooldown: 0,
-          delay: 0,
-          displayIndex: uid,
-          extensions: {},
-      };
-  }
-
-  /**
-   * Apply any subset of SillyTavern World Info fields onto an entry object.
-   * Leaves unspecified fields completely intact.
-   */
-  function applyEntrySettings(entry, fields) {
-      if (!entry || !fields || typeof fields !== 'object') return entry;
-      if (fields.name !== undefined) entry.comment = String(fields.name);
-      if (fields.comment !== undefined) entry.comment = String(fields.comment);
-      if (fields.content !== undefined) entry.content = String(fields.content);
-
-      const keys = fields.triggers !== undefined ? fields.triggers : fields.key;
-      if (keys !== null && keys !== undefined) {
-          entry.key = Array.isArray(keys)
-              ? keys.map(String).map(s => s.trim()).filter(Boolean)
-              : String(keys).split(',').map(s => s.trim()).filter(Boolean);
-      }
-      const secKeys = fields.secondary_keys !== undefined ? fields.secondary_keys : fields.keysecondary;
-      if (secKeys !== null && secKeys !== undefined) {
-          entry.keysecondary = Array.isArray(secKeys)
-              ? secKeys.map(String).map(s => s.trim()).filter(Boolean)
-              : String(secKeys).split(',').map(s => s.trim()).filter(Boolean);
-      }
-
-      if (fields.disable !== undefined) entry.disable = !!fields.disable;
-      if (fields.enabled !== undefined) entry.disable = !fields.enabled;
-      if (fields.constant !== undefined) entry.constant = !!fields.constant;
-      if (fields.selective !== undefined) entry.selective = !!fields.selective;
-      if (fields.selectiveLogic !== undefined) entry.selectiveLogic = Number(fields.selectiveLogic) || 0;
-      if (fields.order !== undefined && Number.isFinite(Number(fields.order))) entry.order = Number(fields.order);
-      if (fields.depth !== undefined && Number.isFinite(Number(fields.depth))) entry.depth = Math.max(0, Number(fields.depth));
-      if (fields.probability !== undefined && Number.isFinite(Number(fields.probability))) {
-          entry.probability = Math.max(0, Math.min(100, Number(fields.probability)));
-          if (fields.useProbability === undefined) entry.useProbability = true;
-      }
-      if (fields.useProbability !== undefined) entry.useProbability = !!fields.useProbability;
-      if (fields.role !== undefined) entry.role = fields.role === null ? null : Number(fields.role);
-      if (fields.sticky !== undefined && Number.isFinite(Number(fields.sticky))) entry.sticky = Math.max(0, Number(fields.sticky));
-      if (fields.cooldown !== undefined && Number.isFinite(Number(fields.cooldown))) entry.cooldown = Math.max(0, Number(fields.cooldown));
-      if (fields.delay !== undefined && Number.isFinite(Number(fields.delay))) entry.delay = Math.max(0, Number(fields.delay));
-      if (fields.group !== undefined) entry.group = String(fields.group || '');
-      if (fields.position !== undefined) {
-          const normPos = normalizeLBPosition(fields.position);
-          if (normPos !== undefined) entry.position = normPos;
-      }
-
-      if (fields.outlet !== undefined || fields.outlet_name !== undefined) {
-          const oName = String(fields.outlet_name || '').trim();
-          if (!entry.extensions || typeof entry.extensions !== 'object') entry.extensions = {};
-          if (fields.outlet || oName) {
-              entry.position = 7;
-              entry.automation_id = oName;
-              entry.outletName = oName;
-              entry.group = fields.group !== undefined ? String(fields.group || '') : oName;
-              entry.constant = false;
-              entry.extensions.outlet_name = oName;
-          } else {
-              if (entry.position === 7) entry.position = normalizeLBPosition(fields.position) ?? 0;
-              entry.automation_id = '';
-              entry.outletName = '';
-              entry.extensions.outlet_name = '';
-          }
-      }
-      return entry;
-  }
-
-  function _findEntryInBook(data, change) {
-      if (!data?.entries) return null;
-      if (change.uid !== undefined && change.uid !== null && change.uid !== '') {
-          if (data.entries[change.uid]) return data.entries[change.uid];
-          const byUid = Object.values(data.entries).find(e => String(e.uid) === String(change.uid));
-          if (byUid) return byUid;
-          // Explicit UID was given and does not exist — do NOT fall back to fuzzy title match!
-          return null;
-      }
-      const targetName = String(change.originalName || change.name || '').trim().toLowerCase();
-      if (!targetName) return null;
-      const entries = Object.values(data.entries);
-      return entries.find(e => String(e.comment || '').trim().toLowerCase() === targetName)
-          || entries.find(e => {
-              const c = String(e.comment || '').trim().toLowerCase();
-              return c && (c.includes(targetName) || targetName.includes(c));
-          })
-          || null;
-  }
-
-  /**
-   * Atomically apply a batch of lorebook changes grouped by book:
-   * - Serializes writes per book via withBookLock()
-   * - Invalidates cache and fetches fresh book state right before editing
-   * - Snapshots pre-write backup for 1-click Undo
-   * - Never silently converts `add` into `edit`
-   * - Supports `add`, `edit`, `update` (partial), `patch`, `prepend`, `append`, `delete`, `bulk_update`
-   * - Saves each modified book ONCE
-   */
-  async function applyLBChangesEngine(changes, { createMissingBook = true } = {}) {
-      if (!Array.isArray(changes) || !changes.length) {
-          return { applied: [], failed: [], backupsByBook: {}, createdBooks: [], bindingChanges: [], undoSteps: [] };
-      }
-
-      const createBookOps = [];
-      const entryOps = [];
-      const bindOps = [];
-      const failed = [];
-      const applied = [];
-      const backupsByBook = {};
-      const createdBooks = [];
-      const bindingChanges = [];
-      const undoSteps = [];
-
-      for (const rawChange of changes) {
-          const change = { ...rawChange };
-          if (change.action === 'create_book') {
-              createBookOps.push(change);
-          } else if (change.action === 'bind_character' || change.action === 'unbind_character') {
-              bindOps.push(change);
-          } else {
-              entryOps.push(change);
-          }
-      }
-
-      // 1) Create new lorebook files FIRST so subsequent `add` and `bind_character` ops can target them
-      for (const change of createBookOps) {
-          const bookName = String(change.worldName || change.name || '').trim();
-          if (!bookName) {
-              failed.push({ change, bookName: '', error: 'Missing worldName for create_book' });
-              continue;
-          }
-          try {
-              const res = await createWorldInfoBook(bookName, { entries: {}, extensions: {} });
-              delete wiCache[res.name];
-              if (res.created) {
-                  createdBooks.push(res.name);
-                  undoSteps.push({ kind: 'lorebook_created', bookName: res.name });
-              }
-              applied.push({
-                  change: { ...change, worldName: res.name },
-                  bookName: res.name,
-                  summary: res.created
-                      ? `CREATE_BOOK "${res.name}"`
-                      : `CREATE_BOOK "${res.name}" (already existed)`,
-              });
-          } catch (err) {
-              failed.push({ change, bookName, error: err?.message || String(err) });
-          }
-      }
-
-      // 2) Group entry operations by resolved book name (preserving input order per book)
-      const grouped = new Map();
-      const activeBooks = getActiveLorebookNames();
-
-      for (const change of entryOps) {
-          let bookName = change.worldName || '';
-          if (bookName === getDisplayName(EMBEDDED_BOOK_KEY)) bookName = EMBEDDED_BOOK_KEY;
-          if (!bookName && activeBooks.length === 1) bookName = activeBooks[0];
-          if (!bookName) {
-              failed.push({ change, bookName: '', error: 'Missing worldName' });
-              continue;
-          }
-          if (bookName === EMBEDDED_BOOK_KEY) {
-              failed.push({ change, bookName, error: 'Cannot save edits directly to embedded character books' });
-              continue;
-          }
-          if (!grouped.has(bookName)) grouped.set(bookName, []);
-          grouped.get(bookName).push(change);
-      }
-
-      for (const [bookName, bookChanges] of grouped.entries()) {
-          await withBookLock(bookName, async () => {
-              delete wiCache[bookName];
-              let data = await fetchWorldInfoBook(bookName);
-              let autoCreatedHere = false;
-              if (!data && createMissingBook && bookChanges.some(c => c.action !== 'delete')) {
-                  const createRes = await createWorldInfoBook(bookName, { entries: {}, extensions: {} });
-                  if (createRes.created) {
-                      autoCreatedHere = true;
-                      createdBooks.push(createRes.name);
-                      undoSteps.push({ kind: 'lorebook_created', bookName: createRes.name });
-                  }
-                  delete wiCache[bookName];
-                  data = await fetchWorldInfoBook(bookName);
-                  if (!data) data = { entries: {}, extensions: {} };
-              }
-              if (!data) {
-                  for (const c of bookChanges) {
-                      failed.push({ change: c, bookName, error: `Lorebook "${bookName}" not found` });
-                  }
-                  return;
-              }
-              if (!data.entries || typeof data.entries !== 'object') data.entries = {};
-
-              // Capture pre-write backup before mutating anything.
-              const backupPayload = { ...data };
-              delete backupPayload._ts;
-              const backupId = createBackup(
-                  `lorebook:${bookName}`,
-                  `${bookChanges.length} change(s) to "${bookName}"`,
-                  backupPayload
-              );
-
-              let mutated = false;
-              const bookApplied = [];
-
-              for (const change of bookChanges) {
-                  const act = change.action;
-
-                  if (act === 'add') {
-                      const existingUids = Object.keys(data.entries).map(Number).filter(Number.isFinite);
-                      const nextUid = existingUids.length ? Math.max(...existingUids) + 1 : 0;
-                      const entry = _createDefaultEntry(bookName, data, nextUid);
-                      const uid = entry.uid ?? nextUid;
-                      entry.uid = uid;
-                      entry.displayIndex = uid;
-                      const isOutlet = !!(change.outlet || change.outlet_name);
-                      const addTriggers = isOutlet ? [] : (Array.isArray(change.triggers) ? change.triggers : (Array.isArray(change.key) ? change.key : []));
-                      const autoConstant = !isOutlet && addTriggers.length === 0 && change.constant !== false;
-                      applyEntrySettings(entry, {
-                          ...change,
-                          triggers: addTriggers,
-                          constant: isOutlet ? false : (change.constant !== undefined ? !!change.constant : autoConstant),
-                      });
-                      data.entries[uid] = entry;
-                      mutated = true;
-                      bookApplied.push({ change: { ...change, uid }, bookName, uid, summary: `ADD "${entry.comment || `#${uid}`}" (uid ${uid}) in "${bookName}"` });
-                      continue;
-                  }
-
-                  if (act === 'bulk_update') {
-                      const uids = Array.isArray(change.uids) ? change.uids : [];
-                      const patchFields = change.set && typeof change.set === 'object' ? change.set : {};
-                      const updatedUids = [];
-                      const missingUids = [];
-                      for (const u of uids) {
-                          const target = _findEntryInBook(data, { uid: u });
-                          if (!target) { missingUids.push(u); continue; }
-                          applyEntrySettings(target, patchFields);
-                          updatedUids.push(target.uid);
-                      }
-                      if (updatedUids.length) {
-                          mutated = true;
-                          bookApplied.push({
-                              change,
-                              bookName,
-                              uid: updatedUids[0],
-                              summary: `BULK_UPDATE ${updatedUids.length} entr${updatedUids.length === 1 ? 'y' : 'ies'} in "${bookName}"`,
-                          });
-                      }
-                      if (missingUids.length) {
-                          failed.push({ change, bookName, error: `UIDs not found: ${missingUids.join(', ')}` });
-                      }
-                      continue;
-                  }
-
-                  const origEntry = _findEntryInBook(data, change);
-                  if (!origEntry) {
-                      failed.push({ change, bookName, error: `Entry not found: "${change.name || change.originalName || `#${change.uid ?? '?'}`}"` });
-                      continue;
-                  }
-
-                  if (act === 'edit' || act === 'update') {
-                      applyEntrySettings(origEntry, change);
-                      mutated = true;
-                      bookApplied.push({ change, bookName, uid: origEntry.uid, summary: `${act.toUpperCase()} "${origEntry.comment || `#${origEntry.uid}`}" (uid ${origEntry.uid}) in "${bookName}"` });
-                  } else if (act === 'patch') {
-                      let current = origEntry.content || '';
-                      let patchErr = null;
-                      for (const p of (change.patches || [])) {
-                          const needle = p.search || p.anchor || '';
-                          const { result, matched } = applySearchReplaceToField(current, needle, p.replace ?? '');
-                          if (!matched) {
-                              patchErr = `Anchor not found: "${needle.slice(0, 60)}"`;
-                              break;
-                          }
-                          current = result;
-                      }
-                      if (patchErr) {
-                          failed.push({ change, bookName, error: patchErr });
-                          continue;
-                      }
-                      origEntry.content = current;
-                      const { content: _content, patches: _patches, ...restSettings } = change;
-                      applyEntrySettings(origEntry, restSettings);
-                      mutated = true;
-                      bookApplied.push({ change, bookName, uid: origEntry.uid, summary: `PATCH "${origEntry.comment || `#${origEntry.uid}`}" (uid ${origEntry.uid}) in "${bookName}"` });
-                  } else if (act === 'prepend' || act === 'append') {
-                      const current = origEntry.content || '';
-                      origEntry.content = act === 'prepend' ? (change.content || '') + current : current + (change.content || '');
-                      const { content: _content, ...restSettings } = change;
-                      applyEntrySettings(origEntry, restSettings);
-                      mutated = true;
-                      bookApplied.push({ change, bookName, uid: origEntry.uid, summary: `${act.toUpperCase()} "${origEntry.comment || `#${origEntry.uid}`}" (uid ${origEntry.uid}) in "${bookName}"` });
-                  } else if (act === 'delete') {
-                      const label = origEntry.comment || `#${origEntry.uid}`;
-                      delete data.entries[origEntry.uid];
-                      mutated = true;
-                      bookApplied.push({ change, bookName, uid: origEntry.uid, summary: `DELETE "${label}" (uid ${origEntry.uid}) from "${bookName}"` });
-                  } else {
-                      failed.push({ change, bookName, error: `Unknown action "${act}"` });
-                  }
-              }
-
-              if (mutated) {
-                  try {
-                      await saveWorldInfoBook(bookName, data);
-                      backupsByBook[bookName] = backupId;
-                      if (!autoCreatedHere && !createdBooks.includes(bookName)) {
-                          undoSteps.push({ kind: 'lorebook_edit', bookName, backupId });
-                      }
-                      applied.push(...bookApplied);
-                  } catch (e) {
-                      for (const item of bookApplied) {
-                          failed.push({ change: item.change, bookName, error: `Save failed: ${e.message}` });
-                      }
-                  }
-              }
-          });
-      }
-
-      // 3) Character-Lorebook bindings LAST (so newly created books exist and card binds cleanly)
-      for (const change of bindOps) {
-          const bookName = String(change.worldName || change.book || '').trim();
-          const character = String(change.character || change.char || change.avatar || '').trim();
-          const slot = String(change.slot || 'primary').toLowerCase() === 'extra' ? 'extra' : 'primary';
-          const bindAction = change.action === 'unbind_character' ? 'unbind' : 'bind';
-          try {
-              const res = await bindLorebookToCharacter(character, bookName, { slot, action: bindAction });
-              bindingChanges.push(res);
-              undoSteps.push({
-                  kind: 'lorebook_binding',
-                  avatar: res.avatar,
-                  bookName: res.bookName,
-                  slot: res.slot,
-                  prevPrimary: res.prevPrimary,
-                  prevExtraBooks: res.prevExtraBooks,
-              });
-              applied.push({
-                  change,
-                  bookName: res.bookName,
-                  summary: `${bindAction.toUpperCase()} "${res.bookName}" (${res.slot}) ${bindAction === 'bind' ? 'to' : 'from'} ${res.charName}`,
-              });
-          } catch (err) {
-              failed.push({ change, bookName, error: err?.message || String(err) });
-          }
-      }
-
-      return { applied, failed, backupsByBook, createdBooks, bindingChanges, undoSteps };
-  }
-
-  async function undoLorebookEdit(bookName, backupId) {
-      const record = getBackup(`lorebook:${bookName}`, backupId);
-      if (!record || !record.snapshot) return false;
-      return await withBookLock(bookName, async () => {
-          try {
-              await saveWorldInfoBook(bookName, record.snapshot);
-              delete wiCache[bookName];
-              return true;
-          } catch (e) {
-              _dbgAdd('LB_UNDO_FAILED', { bookName, backupId, error: e.message });
-              return false;
-          }
-      });
-  }
-
-  registerUndoStepHandler('lorebook_edit', async (step) => {
-      if (!step?.bookName || !step?.backupId) return false;
-      return await undoLorebookEdit(step.bookName, step.backupId);
-  });
-
-  registerUndoStepHandler('lorebook_created', async (step) => {
-      if (!step?.bookName) return false;
-      delete wiCache[step.bookName];
-      return await deleteWorldInfoBook(step.bookName);
-  });
-
-  var featureLorebookEngine = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    _parseLBDiffPatch: _parseLBDiffPatch,
-    _sanitizeLBChanges: _sanitizeLBChanges,
-    applyEntrySettings: applyEntrySettings,
-    applyLBChangesEngine: applyLBChangesEngine,
-    buildLBAIInstructions: buildLBAIInstructions,
-    buildLorebookContextBlock: buildLorebookContextBlock,
-    clearLastActiveEntries: clearLastActiveEntries,
-    expandOutletsAsync: expandOutletsAsync,
-    fetchWorldInfoBook: fetchWorldInfoBook,
-    getActiveLorebookNames: getActiveLorebookNames,
-    getBookSourceType: getBookSourceType,
-    getDisplayName: getDisplayName,
-    getEmbeddedCharBook: getEmbeddedCharBook,
-    getEntryOutletName: getEntryOutletName,
-    getEntryOverrideKey: getEntryOverrideKey,
-    getKeywordTriggeredEntries: getKeywordTriggeredEntries,
-    isEntryOutlet: isEntryOutlet,
-    keywordMatchEntry: keywordMatchEntry,
-    get lastActiveEntries () { return lastActiveEntries; },
-    normalizeLBPosition: normalizeLBPosition,
-    parseLBChangesFromText: parseLBChangesFromText,
-    resolveLBChangeTarget: resolveLBChangeTarget,
-    saveWorldInfoBook: saveWorldInfoBook,
-    setupExternalWIChangeListener: setupExternalWIChangeListener,
-    stripLBChangesBlock: stripLBChangesBlock,
-    undoLorebookEdit: undoLorebookEdit,
-    wiCache: wiCache,
-    wiEntriesToArray: wiEntriesToArray,
-    wiPromises: wiPromises,
-    withBookLock: withBookLock
-  });
-
   function scrollToBottom() {
       const c = document.getElementById('scp-messages');
       if (!c) return;
@@ -7065,6 +4322,441 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
     updateIconVisibility: updateIconVisibility
   });
 
+  // Single SillyTavern & SillyBunny API gateway.
+  // Centralizes context reads, persona ID resolution, file I/O, world-info calls,
+  // and character refreshes so feature modules stay decoupled from DOM & host internals.
+
+  let _stWorldInfo = null;
+  let _stUtils = null;
+  let _stPersonas = null;
+
+  async function initHostModules() {
+      if (!_stWorldInfo) {
+          try { _stWorldInfo = await import('/scripts/world-info.js'); } catch (_) {}
+      }
+      if (!_stUtils) {
+          try { _stUtils = await import('/scripts/utils.js'); } catch (_) {}
+      }
+      if (!_stPersonas) {
+          try { _stPersonas = await import('/scripts/personas.js'); } catch (_) {}
+      }
+  }
+
+  function getHostPersonasModule() { return _stPersonas; }
+
+  function getSTContext() {
+      return typeof SillyTavern !== 'undefined' ? SillyTavern.getContext() : {};
+  }
+
+  function getRequestHeaders() {
+      const ctx = getSTContext();
+      return typeof ctx.getRequestHeaders === 'function' ? ctx.getRequestHeaders() : {};
+  }
+
+  /**
+   * Resolve the currently active persona avatar ID across SillyTavern & SillyBunny.
+   * Replaces 5 duplicate lookups previously scattered across the codebase.
+   */
+  function getActivePersonaId() {
+      // The personas module holds the live value on both hosts. SillyBunny also has it on the
+      // context; SillyTavern does not.
+      const ctx = getSTContext();
+      let avatar = _stPersonas?.user_avatar || ctx.userAvatar || '';
+
+      if (!avatar && typeof document !== 'undefined') {
+          avatar = document.querySelector('#user_avatar_block .avatar-container.selected')?.getAttribute('data-avatar-id') || '';
+      }
+
+      const personas = ctx.powerUserSettings?.personas;
+      if (!avatar && personas && ctx.name1) {
+          avatar = Object.keys(personas).find(id => personas[id] === ctx.name1) || '';
+      }
+
+      return String(avatar || ctx.powerUserSettings?.default_persona || '');
+  }
+
+  function getPowerUserSettings() {
+      const ctx = getSTContext();
+      return ctx.powerUserSettings || {};
+  }
+
+  function getActiveCharacter() {
+      const ctx = getSTContext();
+      if (ctx.characterId === undefined || ctx.characterId === null) return null;
+      return ctx.characters?.[ctx.characterId] || null;
+  }
+
+  function getAllCharacters() {
+      const ctx = getSTContext();
+      return Array.isArray(ctx.characters) ? ctx.characters : [];
+  }
+
+  const PERSONA_APPENDICES_DEFAULT_SCOPE_KEY = '__default__';
+
+  /**
+   * Detect whether ST-Copilot is running inside SillyBunny (which supports native Persona Scenario Notes).
+   * Asks for the host functions behind the feature rather than for page markup, which changes between releases.
+   */
+  function isSillyBunnyHost() {
+      return typeof _stPersonas?.normalizePersonaAppendixSelections === 'function'
+          || typeof _stPersonas?.getPersonaAppendixList === 'function'
+          || 'groupTurnRouting' in getSTContext();
+  }
+
+  /**
+   * True when running on SillyBunny OR when existing persona descriptors already contain Scenario Notes metadata.
+   */
+  function supportsPersonaScenarioNotes() {
+      if (isSillyBunnyHost()) return true;
+      const pu = getPowerUserSettings();
+      const descs = pu.persona_descriptions;
+      if (descs && typeof descs === 'object') {
+          for (const d of Object.values(descs)) {
+              if (d && typeof d === 'object' && (Array.isArray(d.appendices) || (d.activeAppendices && typeof d.activeAppendices === 'object'))) {
+                  return true;
+              }
+          }
+      }
+      return false;
+  }
+
+  /**
+   * Resolve SillyBunny's Scenario Note activation scope key (`selected_group || character.avatar || '__default__'`).
+   * When `targetCharacter` is supplied, resolves that character's avatar (or group ID) for cross-canon edits.
+   */
+  function getPersonaAppendixScopeKey(targetCharacter = null) {
+      const ctx = getSTContext();
+      if (targetCharacter) {
+          const clean = String(targetCharacter).trim();
+          if (clean === PERSONA_APPENDICES_DEFAULT_SCOPE_KEY || clean.toLowerCase() === 'default') {
+              return PERSONA_APPENDICES_DEFAULT_SCOPE_KEY;
+          }
+          const groups = Array.isArray(ctx.groups) ? ctx.groups : [];
+          const matchedGroup = groups.find(g => g && (String(g.id) === clean || String(g.name || '').toLowerCase() === clean.toLowerCase()));
+          if (matchedGroup?.id) return String(matchedGroup.id);
+
+          const resolved = resolveCharacterEntity(clean);
+          if (resolved?.avatar) return String(resolved.avatar);
+          return clean;
+      }
+
+      const groupId = ctx.groupId;
+      if (groupId) return String(groupId);
+
+      const activeChar = getActiveCharacter();
+      if (activeChar?.avatar) return String(activeChar.avatar);
+
+      return PERSONA_APPENDICES_DEFAULT_SCOPE_KEY;
+  }
+
+  async function emitPersonaUpdated(avatarId) {
+      const ctx = getSTContext();
+      const es = ctx.eventSource;
+      const et = ctx.event_types || {};
+      if (es && typeof es.emit === 'function') {
+          try { await es.emit(et.PERSONA_UPDATED || 'persona_updated', avatarId); } catch (_) {}
+      }
+  }
+
+  async function refreshCharacter(avatar) {
+      const ctx = getSTContext();
+      let refreshed = false;
+      if (avatar && typeof ctx.getOneCharacter === 'function') {
+          try { await ctx.getOneCharacter(avatar); refreshed = true; } catch (_) {}
+      }
+      if (!refreshed && typeof ctx.getCharacters === 'function') {
+          try { await ctx.getCharacters(); refreshed = true; } catch (_) {}
+      }
+
+      // Repopulate SillyTavern / SillyBunny's open Character Editor form (#form_create)
+      // when the edited card is the currently active solo character. Without this,
+      // getOneCharacter() only updates characters[] in memory while the open editor keeps
+      // stale textareas that overwrite disk if the user clicks Save or triggers auto-save.
+      if (refreshed && avatar && !ctx.groupId) {
+          const freshCtx = getSTContext();
+          const activeIdx = freshCtx.characterId;
+          const activeChar = !freshCtx.groupId && activeIdx !== undefined && activeIdx !== null && String(activeIdx) !== ''
+              ? freshCtx.characters?.[activeIdx]
+              : null;
+          if (activeChar && activeChar.avatar === avatar && typeof freshCtx.selectCharacterById === 'function') {
+              try {
+                  await freshCtx.selectCharacterById(String(activeIdx), { switchMenu: false });
+              } catch (_) {}
+          }
+      }
+
+      return refreshed;
+  }
+
+  function getWorldNames() {
+      const ctx = getSTContext();
+      const names = typeof ctx.getWorldInfoNames === 'function' ? ctx.getWorldInfoNames() : _stWorldInfo?.world_names;
+      return Array.isArray(names) ? [...names] : [];
+  }
+
+  /** Lorebooks switched on for every chat. */
+  function getGlobalLorebooks() {
+      const books = _stWorldInfo?.selected_world_info ?? getSTContext().worldInfoSettings?.globalSelect;
+      return Array.isArray(books) ? books.filter(Boolean) : [];
+  }
+
+  /** Lorebook bound to the current chat, or null. */
+  function getChatLorebook() {
+      const name = getSTContext().chatMetadata?.[_stWorldInfo?.METADATA_KEY || 'world_info'];
+      return typeof name === 'string' && name ? name : null;
+  }
+
+  /** Lorebook bound to the active persona, or null. */
+  function getPersonaLorebook() {
+      const pu = getPowerUserSettings();
+      return pu.persona_description_lorebook || pu.persona_descriptions?.[getActivePersonaId()]?.lorebook || null;
+  }
+
+  async function loadWorldInfoBook(name) {
+      return await getSTContext().loadWorldInfo(name);
+  }
+
+  async function saveWorldInfoBook$1(name, data, immediately = true) {
+      const clean = { ...data };
+      delete clean._ts;
+      delete clean._embedded;
+      await getSTContext().saveWorldInfo(name, clean, immediately);
+      return true;
+  }
+
+  function createWorldInfoEntry(name, data) {
+      const create = getSTContext().createWorldInfoEntry ?? _stWorldInfo?.createWorldInfoEntry;
+      return typeof create === 'function' ? create(name, data) : null;
+  }
+
+  function reloadWorldInfoEditor(name) {
+      const ctx = getSTContext();
+      try {
+          ctx.reloadWorldInfoEditor?.(name, true);
+      } catch (_) {}
+  }
+
+  function resolveCharacterEntity(charOrAvatar) {
+      if (!charOrAvatar) return getActiveCharacter();
+      const chars = getAllCharacters();
+      if (typeof charOrAvatar === 'object' && charOrAvatar.avatar) {
+          return chars.find(c => c === charOrAvatar || c?.avatar === charOrAvatar.avatar) || charOrAvatar;
+      }
+      const q = String(charOrAvatar).trim();
+      if (!q) return getActiveCharacter();
+      const qLow = q.toLowerCase();
+      const qNoExt = qLow.replace(/\.[^/.]+$/, '');
+      return chars.find(c => c?.avatar === q)
+          || chars.find(c => String(c?.avatar || '').toLowerCase() === qLow)
+          || chars.find(c => String(c?.avatar || '').toLowerCase().replace(/\.[^/.]+$/, '') === qNoExt)
+          || chars.find(c => String(c?.name || '').trim().toLowerCase() === qLow)
+          || null;
+  }
+
+  function getCharaFilenameForAvatar(avatar, charIdx = null) {
+      if (!avatar) return '';
+      if (typeof _stUtils?.getCharaFilename === 'function') {
+          try {
+              const fn = _stUtils.getCharaFilename(charIdx, { manualAvatarKey: avatar });
+              if (fn) return fn;
+          } catch (_) {}
+      }
+      return String(avatar).replace(/\.[^/.]+$/, '');
+  }
+
+  function _getWorldInfoSettingsContainer() {
+      return _stWorldInfo?.world_info ?? getSTContext().worldInfoSettings ?? { charLore: [] };
+  }
+
+  async function createWorldInfoBook(name, initialData = { entries: {} }) {
+      const bookName = String(name || '').trim();
+      if (!bookName) throw new Error('Lorebook name cannot be empty');
+
+      const ctx = getSTContext();
+      const existing = getWorldNames();
+      const alreadyExisted = existing.some(n => String(n).toLowerCase() === bookName.toLowerCase());
+      const resolvedName = alreadyExisted
+          ? existing.find(n => String(n).toLowerCase() === bookName.toLowerCase())
+          : bookName;
+
+      if (!alreadyExisted) {
+          let createdViaHost = false;
+          if (typeof ctx.createNewWorldInfo === 'function') {
+              await ctx.createNewWorldInfo(resolvedName, { interactive: false });
+              createdViaHost = true;
+          } else if (typeof _stWorldInfo?.createNewWorldInfo === 'function') {
+              await _stWorldInfo.createNewWorldInfo(resolvedName, { interactive: false });
+              createdViaHost = true;
+          }
+
+          const payload = {
+              entries: (initialData && typeof initialData.entries === 'object') ? { ...initialData.entries } : {},
+              extensions: (initialData && typeof initialData.extensions === 'object') ? { ...initialData.extensions } : {},
+          };
+
+          if (!createdViaHost || Object.keys(payload.entries).length > 0) {
+              await saveWorldInfoBook$1(resolvedName, payload, true);
+          }
+          if (typeof ctx.updateWorldInfoList === 'function') {
+              try { await ctx.updateWorldInfoList(); } catch (_) {}
+          }
+      } else if (initialData && initialData.entries && Object.keys(initialData.entries).length > 0) {
+          await saveWorldInfoBook$1(resolvedName, initialData, true);
+      }
+
+      return { ok: true, name: resolvedName, created: !alreadyExisted, alreadyExisted };
+  }
+
+  async function deleteWorldInfoBook(name) {
+      const bookName = String(name || '').trim();
+      if (!bookName) return false;
+      const ctx = getSTContext();
+      try {
+          if (typeof _stWorldInfo?.deleteWorldInfo === 'function') {
+              // The host also drops the book from its own caches and editor.
+              if (!await _stWorldInfo.deleteWorldInfo(bookName)) return false;
+          } else {
+              const res = await fetch('/api/worldinfo/delete', {
+                  method: 'POST',
+                  headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ name: bookName }),
+              });
+              if (!res.ok && res.status !== 404) return false;
+          }
+          if (typeof ctx.updateWorldInfoList === 'function') {
+              try { await ctx.updateWorldInfoList(); } catch (_) {}
+          }
+          return true;
+      } catch (_) {
+          return false;
+      }
+  }
+
+  function getCharacterLorebookBindings(charOrAvatar) {
+      const char = resolveCharacterEntity(charOrAvatar);
+      if (!char || !char.avatar) return null;
+      const charaFileName = getCharaFilenameForAvatar(char.avatar);
+      const primary = String(char.data?.extensions?.world ?? char.world ?? '').trim();
+      const wiSettings = _getWorldInfoSettingsContainer();
+      const charLore = Array.isArray(wiSettings.charLore) ? wiSettings.charLore : [];
+      const rec = charLore.find(e => e && (e.name === charaFileName || e.name === char.avatar));
+      const extraBooks = Array.isArray(rec?.extraBooks) ? [...rec.extraBooks] : [];
+      return { char, avatar: char.avatar, charaFileName, primary, extraBooks };
+  }
+
+  function _persistExtraBooksForChar(char, nextExtraBooks) {
+      const ctx = getSTContext();
+      const charaFileName = getCharaFilenameForAvatar(char.avatar);
+      const wiSettings = _getWorldInfoSettingsContainer();
+      if (!Array.isArray(wiSettings.charLore)) wiSettings.charLore = [];
+      const cleanNext = [...new Set((nextExtraBooks || []).map(b => String(b || '').trim()).filter(Boolean))];
+
+      // Remove any existing records under either stem or full avatar name, then re-insert cleanly if non-empty
+      wiSettings.charLore = wiSettings.charLore.filter(e => e && e.name !== charaFileName && e.name !== char.avatar);
+      if (cleanNext.length > 0) {
+          wiSettings.charLore.push({ name: charaFileName, extraBooks: cleanNext });
+      }
+
+      ctx.saveSettingsDebounced?.();
+  }
+
+  async function _persistPrimaryBookForChar(char, nextPrimary) {
+      const worldVal = String(nextPrimary || '').trim();
+      const existingExt = (char.data?.extensions && typeof char.data.extensions === 'object')
+          ? { ...char.data.extensions }
+          : {};
+      existingExt.world = worldVal;
+
+      const mergePayload = {
+          avatar: char.avatar,
+          world: worldVal,
+          data: {
+              extensions: existingExt,
+          },
+      };
+      const res = await fetch('/api/characters/merge-attributes', {
+          method: 'POST',
+          headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify(mergePayload),
+      });
+      if (!res.ok) {
+          const errText = await res.text().catch(() => res.statusText);
+          throw new Error(`Failed to update character primary lorebook: HTTP ${res.status}: ${errText}`);
+      }
+      if (!char.data) char.data = {};
+      char.data.extensions = existingExt;
+      char.world = worldVal;
+      await refreshCharacter(char.avatar);
+  }
+
+  async function bindLorebookToCharacter(charOrAvatar, bookName, { slot = 'primary', action = 'bind' } = {}) {
+      const cleanBook = String(bookName || '').trim();
+      if (!cleanBook) throw new Error('Lorebook name is required for character binding');
+      const bindings = getCharacterLorebookBindings(charOrAvatar);
+      if (!bindings) throw new Error(`Target character "${charOrAvatar || '(active)'}" not found`);
+
+      const { char, primary: prevPrimary, extraBooks: prevExtraBooks } = bindings;
+      const normSlot = String(slot || 'primary').toLowerCase() === 'extra' ? 'extra' : 'primary';
+      const normAct = String(action || 'bind').toLowerCase() === 'unbind' ? 'unbind' : 'bind';
+
+      if (normSlot === 'primary') {
+          const nextPrimary = normAct === 'unbind'
+              ? (prevPrimary === cleanBook ? '' : prevPrimary)
+              : cleanBook;
+          await _persistPrimaryBookForChar(char, nextPrimary);
+      } else {
+          const nextExtra = normAct === 'unbind'
+              ? prevExtraBooks.filter(b => b !== cleanBook)
+              : (prevExtraBooks.includes(cleanBook) ? prevExtraBooks : [...prevExtraBooks, cleanBook]);
+          _persistExtraBooksForChar(char, nextExtra);
+      }
+
+      return {
+          ok: true,
+          avatar: char.avatar,
+          charName: char.name || char.avatar,
+          bookName: cleanBook,
+          slot: normSlot,
+          action: normAct,
+          prevPrimary,
+          prevExtraBooks,
+      };
+  }
+
+  async function restoreCharacterLorebookBindings(charOrAvatar, { prevPrimary, prevExtraBooks } = {}) {
+      const bindings = getCharacterLorebookBindings(charOrAvatar);
+      if (!bindings) return false;
+      const { char } = bindings;
+      if (prevPrimary !== undefined) {
+          await _persistPrimaryBookForChar(char, prevPrimary);
+      }
+      if (Array.isArray(prevExtraBooks)) {
+          _persistExtraBooksForChar(char, prevExtraBooks);
+      }
+      return true;
+  }
+
+  async function uploadUserFile(fileName, content, { isBase64 = false, keepalive = false } = {}) {
+      const data = isBase64
+          ? content
+          : btoa(unescape(encodeURIComponent(typeof content === 'string' ? content : JSON.stringify(content))));
+      const res = await fetch('/api/files/upload', {
+          method: 'POST',
+          headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: fileName, data }),
+          keepalive,
+      });
+      return res.ok;
+  }
+
+  async function readUserFile(fileName) {
+      const cleanName = String(fileName).replace(/^\/?user\/files\//, '');
+      const res = await fetch(`/user/files/${cleanName}`);
+      if (res.status === 404) return null;
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return await res.text();
+  }
+
   function getTagsForCharacter(char) {
       if (!char) return [];
       const ctx = SillyTavern.getContext();
@@ -7247,6 +4939,218 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
           if (!enabled.length) return null;
           return enabled.map(f => ({ id: f.id, name: f.name || 'Field', content: f.content }));
       } catch(e) { return null; }
+  }
+
+  // Pre-write backup ring buffer with lazy server persistence for 1-click Undo.
+  // Stores the last MAX_PER_RESOURCE snapshots per resource key:
+  //   - "card:<avatar>"
+  //   - "lorebook:<bookName>"
+  //   - "persona:<avatarId>"
+  // Never writes to disk until createBackup() is actually called.
+
+
+  const BACKUP_FILE_NAME = 'copilot_backups.json';
+  const MAX_PER_RESOURCE = 10;
+  const MAX_CHANGESETS = 25;
+
+  let _store = {}; // { [resourceKey]: Array<{ id, ts, label, snapshot }> }
+  let _changesets = []; // Array<{ id, ts, label, steps: Array<object>, undone?: boolean }>
+  let _loadedFromDisk = false;
+  let _persistTimer = null;
+
+  const _undoStepHandlers = new Map();
+
+  // Built-in structural handlers via st-bridge
+  _undoStepHandlers.set('lorebook_created', async (step) => {
+      if (!step?.bookName) return false;
+      return await deleteWorldInfoBook(step.bookName);
+  });
+
+  _undoStepHandlers.set('lorebook_binding', async (step) => {
+      if (!step?.avatar) return false;
+      return await restoreCharacterLorebookBindings(step.avatar, {
+          prevPrimary: step.prevPrimary,
+          prevExtraBooks: step.prevExtraBooks,
+      });
+  });
+
+  function registerUndoStepHandler(kind, handlerFn) {
+      if (kind && typeof handlerFn === 'function') {
+          _undoStepHandlers.set(kind, handlerFn);
+      }
+  }
+
+  function _clone(val) {
+      return JSON.parse(JSON.stringify(val));
+  }
+
+  async function loadPersistedBackups() {
+      if (_loadedFromDisk) return _store;
+      _loadedFromDisk = true;
+      try {
+          const text = await readUserFile(BACKUP_FILE_NAME);
+          if (!text || !text.trim() || text.trim().startsWith('<')) return _store;
+          const parsed = JSON.parse(text);
+          if (parsed && typeof parsed === 'object') {
+              if (parsed.resources && typeof parsed.resources === 'object') {
+                  for (const [k, list] of Object.entries(parsed.resources)) {
+                      if (!Array.isArray(list)) continue;
+                      const existing = _store[k] || [];
+                      const seen = new Set(existing.map(b => b.id));
+                      const merged = [...existing, ...list.filter(b => b && b.id && !seen.has(b.id))]
+                          .sort((a, b) => (b.ts || 0) - (a.ts || 0))
+                          .slice(0, MAX_PER_RESOURCE);
+                      _store[k] = merged;
+                  }
+              }
+              if (Array.isArray(parsed.changesets)) {
+                  const seenCs = new Set(_changesets.map(c => c.id));
+                  _changesets = [
+                      ..._changesets,
+                      ...parsed.changesets.filter(c => c && c.id && !seenCs.has(c.id)),
+                  ]
+                      .sort((a, b) => (b.ts || 0) - (a.ts || 0))
+                      .slice(0, MAX_CHANGESETS);
+              }
+          }
+      } catch (_) {
+          // Non-fatal: in-memory backups still work even if disk read fails.
+      }
+      return _store;
+  }
+
+  function _schedulePersist() {
+      if (_persistTimer) clearTimeout(_persistTimer);
+      _persistTimer = setTimeout(async () => {
+          _persistTimer = null;
+          try {
+              await uploadUserFile(BACKUP_FILE_NAME, {
+                  _version: 2,
+                  updatedAt: Date.now(),
+                  resources: _store,
+                  changesets: _changesets,
+              });
+          } catch (_) {}
+      }, 600);
+  }
+
+  /**
+   * Capture a pre-write snapshot and return its backupId.
+   * @param {string} resourceKey e.g. `card:Alice.png`, `lorebook:MyWorld`, `persona:user.png`
+   * @param {string} label Human-readable description of the edit about to happen
+   * @param {any} snapshot JSON-serializable state to restore on Undo
+   * @returns {string} backupId
+   */
+  function createBackup(resourceKey, label, snapshot) {
+      if (!resourceKey) return '';
+      const id = `bk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      if (!Array.isArray(_store[resourceKey])) _store[resourceKey] = [];
+      _store[resourceKey].unshift({
+          id,
+          ts: Date.now(),
+          label: String(label || 'Pre-edit snapshot'),
+          snapshot: _clone(snapshot),
+      });
+      if (_store[resourceKey].length > MAX_PER_RESOURCE) {
+          _store[resourceKey].length = MAX_PER_RESOURCE;
+      }
+      _schedulePersist();
+      return id;
+  }
+
+  function getBackup(resourceKey, backupId) {
+      const list = _store[resourceKey];
+      if (!Array.isArray(list)) return null;
+      const found = backupId ? list.find(b => b.id === backupId) : list[0];
+      return found ? _clone(found) : null;
+  }
+
+  function listBackups(resourceKey) {
+      const list = _store[resourceKey];
+      if (!Array.isArray(list)) return [];
+      return list.map(b => ({ id: b.id, ts: b.ts, label: b.label }));
+  }
+
+  /**
+   * Record a multi-entity transactional changeset so a single click can undo
+   * character edits across multiple cards, lorebook edits, newly created books,
+   * character-lorebook bindings, and persona edits together.
+   *
+   * @param {string} label
+   * @param {Array<object>} steps Ordered list of applied steps (undone in reverse order)
+   * @returns {string} changesetId
+   */
+  function createChangeset(label, steps = []) {
+      const validSteps = Array.isArray(steps) ? steps.filter(s => s && typeof s === 'object' && s.kind) : [];
+      if (!validSteps.length) return '';
+      const id = `cs_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      _changesets.unshift({
+          id,
+          ts: Date.now(),
+          label: String(label || 'Multi-entity changeset'),
+          steps: _clone(validSteps),
+          undone: false,
+      });
+      if (_changesets.length > MAX_CHANGESETS) {
+          _changesets.length = MAX_CHANGESETS;
+      }
+      _schedulePersist();
+      return id;
+  }
+
+  /**
+   * Atomically undo every step in a changeset in reverse chronological order.
+   * @param {string} changesetId
+   * @returns {Promise<{ ok: boolean, undoneSteps: number, failedSteps: Array<object> }>}
+   */
+  async function undoChangeset(changesetId) {
+      await loadPersistedBackups();
+      const cs = _changesets.find(c => c.id === changesetId);
+      if (!cs || !Array.isArray(cs.steps) || !cs.steps.length) {
+          return { ok: false, undoneSteps: 0, failedSteps: [{ error: 'Changeset not found' }] };
+      }
+
+      const createdBooksInSet = new Set(
+          cs.steps
+              .filter(s => s.kind === 'lorebook_created' && s.bookName)
+              .map(s => s.bookName)
+      );
+
+      let undoneSteps = 0;
+      const failedSteps = [];
+
+      for (let i = cs.steps.length - 1; i >= 0; i--) {
+          const step = cs.steps[i];
+          // Skip restoring an empty snapshot onto a book that was created in this same changeset
+          // and is about to be deleted by its `lorebook_created` step.
+          if (step.kind === 'lorebook_edit' && step.bookName && createdBooksInSet.has(step.bookName)) {
+              undoneSteps++;
+              continue;
+          }
+          const handler = _undoStepHandlers.get(step.kind);
+          if (!handler) {
+              failedSteps.push({ step, error: `No undo handler registered for "${step.kind}"` });
+              continue;
+          }
+          try {
+              const ok = await handler(step);
+              if (ok) undoneSteps++;
+              else failedSteps.push({ step, error: `Undo returned false for "${step.kind}"` });
+          } catch (err) {
+              failedSteps.push({ step, error: err?.message || String(err) });
+          }
+      }
+
+      if (failedSteps.length === 0) {
+          cs.undone = true;
+          _schedulePersist();
+      }
+
+      return {
+          ok: failedSteps.length === 0,
+          undoneSteps,
+          failedSteps,
+      };
   }
 
   function getEffectiveCharField(settings, k) {
@@ -9538,6 +7442,1103 @@ ${PRESET_CHANGES_FORMAT}
       }
   }
 
+  const wiCache = {};
+  const wiPromises = {}; 
+  let lastActiveEntries = [];
+  function clearLastActiveEntries() {
+      lastActiveEntries = [];
+  }
+
+  const _bookLocks = new Map();
+  async function withBookLock(bookName, fn) {
+      const key = String(bookName || '__default__');
+      const prev = _bookLocks.get(key) || Promise.resolve();
+      let release;
+      const next = new Promise(resolve => { release = resolve; });
+      const tail = prev.then(() => next);
+      _bookLocks.set(key, tail);
+      await prev;
+      try {
+          return await fn();
+      } finally {
+          release();
+          if (_bookLocks.get(key) === tail) _bookLocks.delete(key);
+      }
+  }
+
+  function isEntryOutlet(entry) {
+      if (!entry || typeof entry !== 'object') return false;
+      const outletField = (entry.outlet || entry.outlet_name || entry.outletName || entry.automation_id || entry.automationId || entry.extensions?.outlet_name || '').trim();
+      const isOutletPos = String(entry.position).toLowerCase() === 'outlet' || String(entry.position) === '7';
+      return isOutletPos || outletField !== '';
+  }
+
+  function getEntryOutletName(entry) {
+      if (!entry || typeof entry !== 'object') return '';
+      const outletField = (entry.outlet || entry.outlet_name || entry.outletName || entry.automation_id || entry.automationId || entry.extensions?.outlet_name || '').trim();
+      const isOutletPos = String(entry.position).toLowerCase() === 'outlet' || String(entry.position) === '7';
+      return outletField || (isOutletPos ? (entry.group || '').trim() : '');
+  }
+
+  const POSITION_NAME_MAP = {
+      before_char: 0, before: 0,
+      after_char: 1, after: 1,
+      before_an: 2, an_top: 2,
+      after_an: 3, an_bottom: 3,
+      at_depth: 4, depth: 4,
+      before_em: 5, em_top: 5,
+      after_em: 6, em_bottom: 6,
+      outlet: 7,
+  };
+
+  function normalizeLBPosition(pos) {
+      if (pos === undefined || pos === null || pos === '') return undefined;
+      if (typeof pos === 'number' && Number.isFinite(pos)) return pos;
+      const str = String(pos).trim().toLowerCase();
+      if (/^\d+$/.test(str)) return Number(str);
+      return POSITION_NAME_MAP[str];
+  }
+
+  let _wiExternalListenerBound = false;
+  function setupExternalWIChangeListener() {
+      if (_wiExternalListenerBound) return;
+      _wiExternalListenerBound = true;
+      const ctx = SillyTavern.getContext();
+      const es = ctx.eventSource;
+      const et = ctx.event_types || {};
+      if (!es) return;
+      es.on(et.WORLDINFO_UPDATED || 'worldinfo_updated', (name) => {
+          if (name) delete wiCache[name];
+      });
+      es.on(et.WORLDINFO_SETTINGS_UPDATED || 'worldinfo_settings_updated', () => {
+          for (const key of Object.keys(wiCache)) delete wiCache[key];
+      });
+  }
+
+  async function fetchWorldInfoBook(name) {
+      if (name === EMBEDDED_BOOK_KEY) return getEmbeddedCharBook();
+      
+      if (wiCache[name] && Date.now() - (wiCache[name]._ts || 0) < 30000) return wiCache[name];
+      if (wiPromises[name]) return wiPromises[name];
+
+      wiPromises[name] = (async () => {
+          try {
+              const data = await loadWorldInfoBook(name);
+              if (!data) return null;
+              data._ts = Date.now();
+              wiCache[name] = data;
+              return data;
+          } catch (e) {
+              _dbgAdd('LB_LOAD_FILE_FAILED', { bookName: name, error: e.message });
+              console.error(`[${EXT_DISPLAY}] WI load failed for "${name}":`, e);
+              return null;
+          } finally {
+              delete wiPromises[name];
+          }
+      })();
+
+      return wiPromises[name];
+  }
+
+  function getEmbeddedCharBook() {
+      const ctx = SillyTavern.getContext();
+      const char = ctx.characters?.[ctx.characterId];
+      const book = char?.data?.character_book;
+      if (!book?.entries?.length) return null;
+      
+      const data = { entries: {}, _embedded: true, _ts: Date.now() };
+
+      (book.entries || []).forEach((e, idx) => {
+          const uid = e.id ?? idx;
+          const keys = Array.isArray(e.keys) ? e.keys : (e.key || []);
+          const outlet = e.automation_id || e.automationId || e.extensions?.outlet_name || e.outletName || e.outlet_name || e.outlet || '';
+          const isOutlet = Boolean(outlet); 
+          const isForceConstant = e.selective === false; 
+
+          data.entries[uid] = {
+              uid,
+              key: keys,
+              keysecondary: [],
+              content: e.content || '',
+              comment: e.name || '',
+              disable: false,
+              selective: true,
+              constant: !isOutlet && (e.constant === true || isForceConstant),
+              position: isOutlet ? 7 : (e.position ?? 0),
+              displayIndex: uid,
+              automation_id: outlet,
+              outletName: outlet,
+              outlet: e.outlet || e.outlet_name || e.outletName || '',
+              group: e.group || (isOutlet ? outlet : ''),
+              role: null,
+              extensions: { outlet_name: outlet },
+              order: e.order ?? 100,
+              probability: e.probability ?? 100,
+              groupWeight: e.groupWeight ?? 100,
+              depth: 4,
+              useProbability: true,
+              addMemo: true,
+              groupOverride: false,
+              sticky: 0,
+              cooldown: 0,
+              delay: 0,
+              excludeRecursion: false,
+              preventRecursion: false,
+              delayUntilRecursion: false,
+              ignoreBudget: false,
+              vectorized: false,
+              scanDepth: null,
+              caseSensitive: null,
+              matchWholeWords: null,
+              useGroupScoring: null,
+              matchPersonaDescription: false,
+              matchCharacterDescription: false,
+              matchCharacterPersonality: false,
+              matchCharacterDepthPrompt: false,
+              matchScenario: false,
+              matchCreatorNotes: false
+          };
+      });
+
+      return data;
+  }
+
+  async function saveWorldInfoBook(name, data) {
+      if (data._embedded) { toastr.warning('Cannot save embedded character books directly.', EXT_DISPLAY); return; }
+      try {
+          await saveWorldInfoBook$1(name, data, false);
+      } catch (e) {
+          _dbgAdd('LB_SAVE_FILE_FAILED', { bookName: name, error: e.message });
+          console.error(`[${EXT_DISPLAY}] saveWorldInfoBook failed for "${name}":`, e);
+          throw e;
+      }
+      delete wiCache[name];
+      reloadWorldInfoEditor(name);
+  }
+
+  function getDisplayName(name) {
+      if (name === EMBEDDED_BOOK_KEY) {
+          const ctx = SillyTavern.getContext();
+          const char = ctx.characters?.[ctx.characterId];
+          return `[${char?.name || 'Character'} Book]`;
+      }
+      return name;
+  }
+
+  function _activeCharacterBooks() {
+      const ctx = SillyTavern.getContext();
+      const char = ctx.characters?.[ctx.characterId];
+      const bindings = char ? getCharacterLorebookBindings(char) : null;
+      return bindings ? [bindings.primary, ...bindings.extraBooks].filter(Boolean) : [];
+  }
+
+  function getActiveLorebookNames() {
+      const names = [...getGlobalLorebooks(), ..._activeCharacterBooks(), getChatLorebook(), getPersonaLorebook()];
+      return [...new Set(names.filter(Boolean))];
+  }
+
+  function getBookSourceType(name) {
+      if (name === EMBEDDED_BOOK_KEY) return 'embedded';
+      if (getGlobalLorebooks().includes(name)) return 'global';
+      if (_activeCharacterBooks().includes(name)) return 'character';
+      if (getChatLorebook() === name) return 'chat';
+      if (getPersonaLorebook() === name) return 'persona';
+      return 'manual';
+  }
+
+  function wiEntriesToArray(data) {
+      if (!data?.entries) return [];
+      return Object.values(data.entries).sort((a, b) => (a.displayIndex ?? a.uid) - (b.displayIndex ?? b.uid));
+  }
+
+  function keywordMatchEntry(keys, text) {
+      if (!keys?.length || !text) return false;
+      const lower = text.toLowerCase();
+      return keys.some(k => {
+          if (!k) return false;
+          try {
+              const m = k.match(/^\/(.+)\/([gimsuy]*)$/);
+              if (m) return new RegExp(m[1], m[2]).test(text);
+          } catch (_) {}
+          return lower.includes(k.toLowerCase());
+      });
+  }
+
+  function getKeywordTriggeredEntries(allBooksData, text1, text2) {
+      const scanText = [text1, text2].filter(Boolean).join('\n');
+      const results = {};
+      for (const [bookName, data] of Object.entries(allBooksData)) {
+          const entries = wiEntriesToArray(data);
+          const matched = entries.filter(e => !e.disable && (keywordMatchEntry(e.key, scanText) || keywordMatchEntry(e.keysecondary, scanText)));
+          if (matched.length) results[bookName] = matched;
+      }
+      return results;
+  }
+
+  function getEntryOverrideKey(bookName, entry) {
+      let entryName = String(entry.comment || entry.name || '').trim();
+      if (!entryName && entry.key && entry.key.length) {
+          entryName = entry.key.join('_').slice(0, 40);
+      }
+      entryName = String(entryName).replace(/[\r\n]+/g, ' ').trim();
+      return entryName ? `${bookName}_${entryName}` : `${bookName}_${entry.uid}`;
+  }
+
+  async function buildLorebookContextBlock(settings) {
+      lastActiveEntries = [];
+      const selectedBooks = settings.lorebookSelectedBooks || [];
+      const excludedBooks = new Set(settings.lorebookExcludedBooks || []);
+      try {
+          const activeSess = getActiveSession(false);
+          for (const it of (activeSess?.workspace?.items || [])) {
+              if (it?.type === 'lorebook' && it.mode === 'muted' && it.id) {
+                  excludedBooks.add(it.id);
+              }
+          }
+      } catch (_) {}
+      const overrides = settings.lorebookEntryOverrides || {};
+      const loadedBooks = {};
+      const _activeNamesSet = new Set(getActiveLorebookNames());
+
+      if (!_activeNamesSet.size) return '';
+
+      await Promise.all([..._activeNamesSet].map(async name => {
+          if (excludedBooks.has(name)) return;
+          const data = await fetchWorldInfoBook(name);
+          if (data) loadedBooks[name] = data;
+      }));
+
+      if (!Object.keys(loadedBooks).length) return '';
+
+      let keywordEntries = {};
+      if (settings.lorebookAutoKeyword) {
+          const ctx = SillyTavern.getContext();
+          const msgs = ctx.chat || [];
+          let lastUser = '', lastChar = '';
+
+          try {
+              const session = getActiveSession(false);
+              const picked = session?.pickedChatIndices;
+              if (picked && picked.length > 0) {
+                  const pickedMsgs = picked.filter(i => i >= 0 && i < msgs.length).map(i => msgs[i]);
+                  lastUser = pickedMsgs.filter(m => m.is_user).map(m => m.mes).join('\n');
+                  lastChar = pickedMsgs.filter(m => !m.is_user).map(m => m.mes).join('\n');
+              } else {
+                  const stDepth = Math.max(1, settings.lorebookSTScanDepth ?? 5);
+                  const recentMsgs = msgs.slice(-stDepth);
+                  lastUser = recentMsgs.filter(m => m.is_user).map(m => m.mes).join('\n');
+                  lastChar = recentMsgs.filter(m => !m.is_user).map(m => m.mes).join('\n');
+              }
+          } catch (_) {
+              const stDepth = Math.max(1, settings.lorebookSTScanDepth ?? 5);
+              const recentMsgs = msgs.slice(-stDepth);
+              lastUser = recentMsgs.filter(m => m.is_user).map(m => m.mes).join('\n');
+              lastChar = recentMsgs.filter(m => !m.is_user).map(m => m.mes).join('\n');
+          }
+
+          let copilotScanText = '';
+          try {
+              const session = getActiveSession(false);
+              const copilotDepth = settings.lorebookCopilotScanDepth ?? 6;
+              copilotScanText = (session?.messages || [])
+                  .filter(m => !m.isLBHistory)
+                  .slice(-copilotDepth)
+                  .map(m => m.content)
+                  .join('\n');
+          } catch (_) {}
+
+          keywordEntries = getKeywordTriggeredEntries(loadedBooks, lastUser + '\n' + lastChar, copilotScanText);
+      }
+
+      const toInject = {};
+      const outletLines = [];
+
+      for (const [bookName, data] of Object.entries(loadedBooks)) {
+          for (const entry of wiEntriesToArray(data)) {
+              if (!entry.content) continue;
+
+              const oldKey = `${bookName}_${entry.uid}`;
+              const newKey = getEntryOverrideKey(bookName, entry);
+              const override = overrides[newKey] !== undefined ? overrides[newKey] : overrides[oldKey];
+              if (override === false) continue;
+
+              const isConstant = !!entry.constant && !entry.disable;
+              const manualInclude = selectedBooks.includes(bookName);
+              const keywordInclude = keywordEntries[bookName]?.some(e => e.uid === entry.uid);
+
+              if (override === true || isConstant || manualInclude || keywordInclude) {
+                  const finalOutletName = getEntryOutletName(entry);
+                  const isOutlet = isEntryOutlet(entry);
+
+                  if (isOutlet) {
+                      if (!entry.disable) {
+                          outletLines.push(`### ${entry.comment || `Entry #${entry.uid}`} (uid: ${entry.uid}, book: "${getDisplayName(bookName)}") [outlet name: ${finalOutletName}]\n${entry.content}`);
+                          lastActiveEntries.push({
+                              bookName,
+                              displayName: getDisplayName(bookName),
+                              entryName: entry.comment || `#${entry.uid}`,
+                              uid: entry.uid,
+                          });
+                      }
+                      continue;
+                  }
+
+                  if (!toInject[bookName]) toInject[bookName] = [];
+                  toInject[bookName].push(entry);
+              }
+          }
+      }
+
+      if (!Object.keys(toInject).length && !outletLines.length) return '';
+
+      let block = '\n\n<lorebook_context>\n';
+      for (const [bookName, entries] of Object.entries(toInject)) {
+          let hasValidEntries = false;
+          let bookBlock = `## ${getDisplayName(bookName)}\n`;
+
+          for (const e of entries) {
+              hasValidEntries = true;
+              bookBlock += `### ${e.comment || `Entry #${e.uid}`} (uid: ${e.uid})`;
+              if (e.key?.length) bookBlock += ` [keys: ${e.key.slice(0, 5).join(', ')}]`;
+              bookBlock += `\n${e.content}\n\n`;
+
+              lastActiveEntries.push({
+                  bookName,
+                  displayName: getDisplayName(bookName),
+                  entryName: e.comment || `#${e.uid}`,
+                  uid: e.uid,
+              });
+          }
+          if (hasValidEntries) block += bookBlock;
+      }
+
+      if (outletLines.length) {
+          block += `## Outlet Entries (injected only where an outlet::<name> macro is manually placed elsewhere, not directly)\n${outletLines.join('\n\n')}\n\n`;
+      }
+
+      if (block === '\n\n<lorebook_context>\n') return '';
+
+      block += '</lorebook_context>';
+      return block;
+  }
+
+  function buildLBAIInstructions(settings) {
+      if (!settings.lorebookAIManageEnabled) return '';
+      const excludedBooks = new Set(settings.lorebookExcludedBooks || []);
+      const wsItems = Array.isArray(getActiveSession(false)?.workspace?.items) ? getActiveSession(false).workspace.items : [];
+      const wsBooks = wsItems
+          .filter(it => it && it.type === 'lorebook' && it.mode !== 'muted' && it.id && !excludedBooks.has(it.id))
+          .map(it => getDisplayName(it.id));
+
+      // Include ALL active non-excluded lorebooks (even when 0 entries triggered in this turn),
+      // workspace-attached lorebooks, plus any books from lastActiveEntries so Copilot always knows exact book names.
+      const activeSet = new Set([
+          ...getActiveLorebookNames().filter(b => !excludedBooks.has(b)).map(b => getDisplayName(b)),
+          ...wsBooks,
+          ...lastActiveEntries.filter(e => !excludedBooks.has(e.bookName)).map(e => e.displayName || e.bookName),
+      ]);
+      const activeBooks = [...activeSet];
+      const activeBooksStr = activeBooks.length > 0 ? activeBooks.map(b => `"${b}"`).join(', ') : 'None (you may still discover books with list_all_lorebooks or create a new one with create_book)';
+      
+      let rawPrompt = settings.lorebookManagePrompt || DEFAULT_LB_MANAGE_PROMPT;
+      
+      if (!rawPrompt.includes('{{active_lorebooks}}')) {
+          if (rawPrompt.includes('Format requirment:')) {
+              rawPrompt = rawPrompt.replace('Format requirment:', `Active lorebooks: {{active_lorebooks}}\n\nFormat requirment:`);
+          } else {
+              rawPrompt = `Active lorebooks: {{active_lorebooks}}\n\n` + rawPrompt;
+          }
+      }
+
+      const prompt = rawPrompt
+          .replace('{{active_lorebooks}}', activeBooksStr)
+          .replace('{{lorebook_output}}', LB_FORMAT_BLOCK);
+          
+      return `<lorebook_management>\n${prompt}\n</lorebook_management>`;
+  }
+
+  function _parseLBDiffPatch(str) {
+      const m = str.match(/<<<<<<< (?:SEARCH|ANCHOR)\r?\n([\s\S]*?)\r?\n=+\r?\n([\s\S]*?)\r?\n>>>>>>> REPLACE/);
+      return m ? { search: m[1], replace: m[2] } : null;
+  }
+
+  function _sanitizeLBChanges(changes) {
+      if (!Array.isArray(changes)) return null;
+      const valid = [];
+      for (const raw of changes) {
+          if (!raw || typeof raw !== 'object') continue;
+          const c = { ...raw };
+          if (!['create_book', 'bind_character', 'unbind_character', 'add', 'edit', 'update', 'bulk_update', 'patch', 'prepend', 'append', 'delete'].includes(c.action)) continue;
+
+          if (c.action === 'create_book') {
+              c.worldName = String(c.worldName || c.name || c.book || '').trim();
+              if (!c.worldName) continue;
+              valid.push(c);
+              continue;
+          }
+          if (c.action === 'bind_character' || c.action === 'unbind_character') {
+              c.worldName = String(c.worldName || c.book || c.lorebook || '').trim();
+              c.character = String(c.character || c.char || c.avatar || '').trim();
+              c.slot = String(c.slot || 'primary').toLowerCase() === 'extra' ? 'extra' : 'primary';
+              if (!c.worldName || !c.character) continue;
+              valid.push(c);
+              continue;
+          }
+          if (c.action === 'bulk_update') {
+              if (!c.worldName || !Array.isArray(c.uids) || !c.uids.length || !c.set || typeof c.set !== 'object') continue;
+              valid.push(c);
+              continue;
+          }
+          if (!c.worldName && !c.name && c.uid == null) continue;
+          if (c.triggers === 'original' || c.triggers === 'keep' || c.triggers === undefined || c.triggers === null) {
+              c.triggers = null;
+          } else if (!Array.isArray(c.triggers)) {
+              c.triggers = String(c.triggers).split(',').map(s => s.trim()).filter(Boolean);
+          }
+          if (c.secondary_keys !== undefined && !Array.isArray(c.secondary_keys)) {
+              c.secondary_keys = String(c.secondary_keys).split(',').map(s => s.trim()).filter(Boolean);
+          }
+          if (c.keysecondary !== undefined && !Array.isArray(c.keysecondary)) {
+              c.keysecondary = String(c.keysecondary).split(',').map(s => s.trim()).filter(Boolean);
+          }
+          if (c.constant !== undefined) c.constant = !!c.constant;
+          if (c.disable !== undefined) c.disable = !!c.disable;
+          if (c.action === 'patch' && Array.isArray(c.patches)) {
+              c.patches = c.patches.map(p => {
+                  if (typeof p === 'string') return _parseLBDiffPatch(p);
+                  if (p && typeof p === 'object') {
+                      p.search = p.search || p.anchor;
+                      if (p.search !== undefined) return p;
+                  }
+                  return null;
+              }).filter(Boolean);
+          }
+          valid.push(c);
+      }
+      return valid.length ? valid : null;
+  }
+
+  function parseLBChangesFromText(text) {
+      let raw = null;
+      const strict = text.match(/```lorebook-changes\s*([\s\S]*?)```/);
+      if (strict) {
+          raw = strict[1].trim();
+      } else {
+          const open = text.match(/```lorebook-changes\s*([\s\S]*?)(?=```|$)/);
+          if (open) raw = open[1].trim();
+      }
+      if (!raw) return null;
+      try {
+          const data = JSON.parse(raw);
+          if (Array.isArray(data.changes)) return _sanitizeLBChanges(data.changes);
+      } catch (_) {}
+      try {
+          const repaired = _repairJSON(raw);
+          const data = JSON.parse(repaired);
+          if (Array.isArray(data.changes)) return _sanitizeLBChanges(data.changes);
+      } catch (_) {}
+      try {
+          const lines = raw.split('\n');
+          const fixed = lines.map(line => {
+              return line.replace(/("(?:content|name|comment|search|replace|triggers)":\s*)"((?:[^"\\]|\\.)*)"/, (match, prefix, val) => {
+                  const escaped = val.replace(/(?<!\\)"/g, '\\"');
+                  return `${prefix}"${escaped}"`;
+              });
+          }).join('\n');
+          const data = JSON.parse(fixed);
+          if (Array.isArray(data.changes)) return _sanitizeLBChanges(data.changes);
+      } catch (_) {}
+
+      if (raw) _dbgAdd('LB_PROPOSAL_PARSING_FAILED', { rawText: raw.slice(0, 300) + (raw.length > 300 ? '...' : '') });
+      return null;
+  }
+
+  function stripLBChangesBlock(text) {
+      return text
+          .replace(/```lorebook-changes[\s\S]*?```/g, '')
+          .replace(/```lorebook-changes[\s\S]*/g, '')
+          .trim();
+  }
+
+
+
+  async function resolveLBChangeTarget(change, strictBook = false) {
+      let bookName = change.worldName || '';
+      let targetUid = change.uid;
+
+      const fuzzyWorld = bookName.toLowerCase();
+      const fuzzyName = (change.originalName || change.name || '').toLowerCase();
+      
+      if (fuzzyName && !strictBook) {
+          const activeMatch = lastActiveEntries.find(le => {
+              const wMatch = !fuzzyWorld || le.displayName.toLowerCase() === fuzzyWorld || le.bookName.toLowerCase() === fuzzyWorld;
+              const nMatch = le.entryName.toLowerCase() === fuzzyName || le.entryName.toLowerCase().includes(fuzzyName) || fuzzyName.includes(le.entryName.toLowerCase());
+              return wMatch && nMatch;
+          });
+          if (activeMatch) {
+              if (targetUid == null) targetUid = activeMatch.uid;
+              bookName = activeMatch.bookName;
+          }
+      }
+
+      if (bookName === getDisplayName(EMBEDDED_BOOK_KEY)) bookName = EMBEDDED_BOOK_KEY;
+
+      let data = await fetchWorldInfoBook(bookName);
+      if (!data && bookName && !strictBook) {
+          const allActive = getActiveLorebookNames();
+          const match = allActive.find(n => n.toLowerCase() === fuzzyWorld || n.toLowerCase().includes(fuzzyWorld) || fuzzyWorld.includes(n.toLowerCase()));
+          if (match) {
+              bookName = match;
+              data = await fetchWorldInfoBook(bookName);
+          }
+      }
+
+      let origEntry = null;
+      if (data && data.entries) {
+          origEntry = Object.values(data.entries).find(en => {
+              if (targetUid != null && String(en.uid) === String(targetUid)) return true;
+              if (!fuzzyName) return false;
+              const cStr = (en.comment || `Entry #${en.uid}`).trim().toLowerCase();
+              if (cStr === fuzzyName) return true;
+              return cStr.includes(fuzzyName) || fuzzyName.includes(cStr);
+          });
+      }
+
+      if (!origEntry && /^\d+$/.test(fuzzyName) && data && data.entries[fuzzyName]) {
+          origEntry = data.entries[fuzzyName];
+      }
+
+      if (!origEntry && fuzzyName && !strictBook) {
+          for (const name of getActiveLorebookNames()) {
+              if (name === bookName) continue;
+              const bd = await fetchWorldInfoBook(name);
+              if (!bd) continue;
+              origEntry = Object.values(bd.entries).find(en => {
+                  const c = (en.comment || `Entry #${en.uid}`).trim().toLowerCase();
+                  return c === fuzzyName || c.includes(fuzzyName) || fuzzyName.includes(c);
+              });
+              if (origEntry) { bookName = name; data = bd; break; }
+          }
+      }
+
+      if (!data) {
+          console.warn(`[${EXT_DISPLAY}] resolveLBChangeTarget: no book data found`, {
+              change, resolvedBookName: bookName, activeBooks: getActiveLorebookNames(), cacheKeys: Object.keys(wiCache)
+          });
+      } else if (!origEntry && change.action !== 'add') {
+          console.warn(`[${EXT_DISPLAY}] resolveLBChangeTarget: entry not found`, {
+              fuzzyName, fuzzyWorld, targetUid,
+              entries: Object.values(data.entries || {}).map(e => ({ uid: e.uid, comment: e.comment, key: e.key?.slice(0, 3) }))
+          });
+      }
+      return { bookName, data, origEntry };
+  }
+
+  async function expandOutletsAsync(text, depth = 0) {
+      if (!text || typeof text !== 'string' || !text.includes('{{outlet::') || depth > 3) return text;
+
+      const outletRegex = /\{\{outlet::(.*?)\}\}/gi;
+      const matches = [...new Set([...text.matchAll(outletRegex)].map(m => m[1]))];
+      
+      if (!matches.length) return text;
+
+      const activeNames = getActiveLorebookNames();
+      
+      if (!activeNames.includes(EMBEDDED_BOOK_KEY)) {
+          activeNames.push(EMBEDDED_BOOK_KEY);
+      }
+
+      const loadedBooks = [];
+      for (const name of activeNames) {
+          const data = await fetchWorldInfoBook(name);
+          if (data) loadedBooks.push(data);
+      }
+
+      let result = text;
+      for (const name of matches) {
+          const searchName = name.trim();
+          const matchedEntries = [];
+
+          for (const book of loadedBooks) {
+              const entries = Object.values(book.entries || {});
+              for (const e of entries) {
+                  const outletField = (e.outlet || e.outlet_name || e.outletName || e.automation_id || e.automationId || '').trim();
+                  const isOutletPos = String(e.position) === '7' || String(e.position).toLowerCase() === 'outlet';
+                  const finalOutletName = outletField || (isOutletPos ? (e.group || '').trim() : '');
+                  
+                  if (!e.disable && finalOutletName === searchName) {
+                      matchedEntries.push(e);
+                  }
+              }
+          }
+
+          const replacementText = matchedEntries.map(e => expandMacros(e.content || '')).join('\n');
+          
+          const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const regex = new RegExp(`\\{\\{outlet::${escapedName}\\}\\}`, 'g');
+          
+          result = result.replace(regex, replacementText);
+      }
+
+      if (result.includes('{{outlet::')) {
+          result = await expandOutletsAsync(result, depth + 1);
+      }
+
+      return result;
+  }
+
+  // ─── Safe Write Engine, Full ST Settings, Backup & Undo ──────────────────────
+
+  function _createDefaultEntry(bookName, data, uid) {
+      const stEntry = createWorldInfoEntry(bookName, data);
+      if (stEntry && typeof stEntry === 'object') {
+          return stEntry;
+      }
+      return {
+          uid,
+          key: [],
+          keysecondary: [],
+          comment: '',
+          content: '',
+          constant: false,
+          vectorized: false,
+          selective: true,
+          selectiveLogic: 0,
+          addMemo: true,
+          order: 100,
+          position: 0,
+          disable: false,
+          ignoreBudget: false,
+          excludeRecursion: false,
+          preventRecursion: false,
+          delayUntilRecursion: false,
+          probability: 100,
+          useProbability: true,
+          depth: 4,
+          group: '',
+          groupOverride: false,
+          groupWeight: 100,
+          scanDepth: null,
+          caseSensitive: null,
+          matchWholeWords: null,
+          useGroupScoring: null,
+          automationId: '',
+          role: null,
+          sticky: 0,
+          cooldown: 0,
+          delay: 0,
+          displayIndex: uid,
+          extensions: {},
+      };
+  }
+
+  /**
+   * Apply any subset of SillyTavern World Info fields onto an entry object.
+   * Leaves unspecified fields completely intact.
+   */
+  function applyEntrySettings(entry, fields) {
+      if (!entry || !fields || typeof fields !== 'object') return entry;
+      if (fields.name !== undefined) entry.comment = String(fields.name);
+      if (fields.comment !== undefined) entry.comment = String(fields.comment);
+      if (fields.content !== undefined) entry.content = String(fields.content);
+
+      const keys = fields.triggers !== undefined ? fields.triggers : fields.key;
+      if (keys !== null && keys !== undefined) {
+          entry.key = Array.isArray(keys)
+              ? keys.map(String).map(s => s.trim()).filter(Boolean)
+              : String(keys).split(',').map(s => s.trim()).filter(Boolean);
+      }
+      const secKeys = fields.secondary_keys !== undefined ? fields.secondary_keys : fields.keysecondary;
+      if (secKeys !== null && secKeys !== undefined) {
+          entry.keysecondary = Array.isArray(secKeys)
+              ? secKeys.map(String).map(s => s.trim()).filter(Boolean)
+              : String(secKeys).split(',').map(s => s.trim()).filter(Boolean);
+      }
+
+      if (fields.disable !== undefined) entry.disable = !!fields.disable;
+      if (fields.enabled !== undefined) entry.disable = !fields.enabled;
+      if (fields.constant !== undefined) entry.constant = !!fields.constant;
+      if (fields.selective !== undefined) entry.selective = !!fields.selective;
+      if (fields.selectiveLogic !== undefined) entry.selectiveLogic = Number(fields.selectiveLogic) || 0;
+      if (fields.order !== undefined && Number.isFinite(Number(fields.order))) entry.order = Number(fields.order);
+      if (fields.depth !== undefined && Number.isFinite(Number(fields.depth))) entry.depth = Math.max(0, Number(fields.depth));
+      if (fields.probability !== undefined && Number.isFinite(Number(fields.probability))) {
+          entry.probability = Math.max(0, Math.min(100, Number(fields.probability)));
+          if (fields.useProbability === undefined) entry.useProbability = true;
+      }
+      if (fields.useProbability !== undefined) entry.useProbability = !!fields.useProbability;
+      if (fields.role !== undefined) entry.role = fields.role === null ? null : Number(fields.role);
+      if (fields.sticky !== undefined && Number.isFinite(Number(fields.sticky))) entry.sticky = Math.max(0, Number(fields.sticky));
+      if (fields.cooldown !== undefined && Number.isFinite(Number(fields.cooldown))) entry.cooldown = Math.max(0, Number(fields.cooldown));
+      if (fields.delay !== undefined && Number.isFinite(Number(fields.delay))) entry.delay = Math.max(0, Number(fields.delay));
+      if (fields.group !== undefined) entry.group = String(fields.group || '');
+      if (fields.position !== undefined) {
+          const normPos = normalizeLBPosition(fields.position);
+          if (normPos !== undefined) entry.position = normPos;
+      }
+
+      if (fields.outlet !== undefined || fields.outlet_name !== undefined) {
+          const oName = String(fields.outlet_name || '').trim();
+          if (!entry.extensions || typeof entry.extensions !== 'object') entry.extensions = {};
+          if (fields.outlet || oName) {
+              entry.position = 7;
+              entry.automation_id = oName;
+              entry.outletName = oName;
+              entry.group = fields.group !== undefined ? String(fields.group || '') : oName;
+              entry.constant = false;
+              entry.extensions.outlet_name = oName;
+          } else {
+              if (entry.position === 7) entry.position = normalizeLBPosition(fields.position) ?? 0;
+              entry.automation_id = '';
+              entry.outletName = '';
+              entry.extensions.outlet_name = '';
+          }
+      }
+      return entry;
+  }
+
+  function _findEntryInBook(data, change) {
+      if (!data?.entries) return null;
+      if (change.uid !== undefined && change.uid !== null && change.uid !== '') {
+          if (data.entries[change.uid]) return data.entries[change.uid];
+          const byUid = Object.values(data.entries).find(e => String(e.uid) === String(change.uid));
+          if (byUid) return byUid;
+          // Explicit UID was given and does not exist — do NOT fall back to fuzzy title match!
+          return null;
+      }
+      const targetName = String(change.originalName || change.name || '').trim().toLowerCase();
+      if (!targetName) return null;
+      const entries = Object.values(data.entries);
+      return entries.find(e => String(e.comment || '').trim().toLowerCase() === targetName)
+          || entries.find(e => {
+              const c = String(e.comment || '').trim().toLowerCase();
+              return c && (c.includes(targetName) || targetName.includes(c));
+          })
+          || null;
+  }
+
+  /**
+   * Atomically apply a batch of lorebook changes grouped by book:
+   * - Serializes writes per book via withBookLock()
+   * - Invalidates cache and fetches fresh book state right before editing
+   * - Snapshots pre-write backup for 1-click Undo
+   * - Never silently converts `add` into `edit`
+   * - Supports `add`, `edit`, `update` (partial), `patch`, `prepend`, `append`, `delete`, `bulk_update`
+   * - Saves each modified book ONCE
+   */
+  async function applyLBChangesEngine(changes, { createMissingBook = true } = {}) {
+      if (!Array.isArray(changes) || !changes.length) {
+          return { applied: [], failed: [], backupsByBook: {}, createdBooks: [], bindingChanges: [], undoSteps: [] };
+      }
+
+      const createBookOps = [];
+      const entryOps = [];
+      const bindOps = [];
+      const failed = [];
+      const applied = [];
+      const backupsByBook = {};
+      const createdBooks = [];
+      const bindingChanges = [];
+      const undoSteps = [];
+
+      for (const rawChange of changes) {
+          const change = { ...rawChange };
+          if (change.action === 'create_book') {
+              createBookOps.push(change);
+          } else if (change.action === 'bind_character' || change.action === 'unbind_character') {
+              bindOps.push(change);
+          } else {
+              entryOps.push(change);
+          }
+      }
+
+      // 1) Create new lorebook files FIRST so subsequent `add` and `bind_character` ops can target them
+      for (const change of createBookOps) {
+          const bookName = String(change.worldName || change.name || '').trim();
+          if (!bookName) {
+              failed.push({ change, bookName: '', error: 'Missing worldName for create_book' });
+              continue;
+          }
+          try {
+              const res = await createWorldInfoBook(bookName, { entries: {}, extensions: {} });
+              delete wiCache[res.name];
+              if (res.created) {
+                  createdBooks.push(res.name);
+                  undoSteps.push({ kind: 'lorebook_created', bookName: res.name });
+              }
+              applied.push({
+                  change: { ...change, worldName: res.name },
+                  bookName: res.name,
+                  summary: res.created
+                      ? `CREATE_BOOK "${res.name}"`
+                      : `CREATE_BOOK "${res.name}" (already existed)`,
+              });
+          } catch (err) {
+              failed.push({ change, bookName, error: err?.message || String(err) });
+          }
+      }
+
+      // 2) Group entry operations by resolved book name (preserving input order per book)
+      const grouped = new Map();
+      const activeBooks = getActiveLorebookNames();
+
+      for (const change of entryOps) {
+          let bookName = change.worldName || '';
+          if (bookName === getDisplayName(EMBEDDED_BOOK_KEY)) bookName = EMBEDDED_BOOK_KEY;
+          if (!bookName && activeBooks.length === 1) bookName = activeBooks[0];
+          if (!bookName) {
+              failed.push({ change, bookName: '', error: 'Missing worldName' });
+              continue;
+          }
+          if (bookName === EMBEDDED_BOOK_KEY) {
+              failed.push({ change, bookName, error: 'Cannot save edits directly to embedded character books' });
+              continue;
+          }
+          if (!grouped.has(bookName)) grouped.set(bookName, []);
+          grouped.get(bookName).push(change);
+      }
+
+      for (const [bookName, bookChanges] of grouped.entries()) {
+          await withBookLock(bookName, async () => {
+              delete wiCache[bookName];
+              let data = await fetchWorldInfoBook(bookName);
+              let autoCreatedHere = false;
+              if (!data && createMissingBook && bookChanges.some(c => c.action !== 'delete')) {
+                  const createRes = await createWorldInfoBook(bookName, { entries: {}, extensions: {} });
+                  if (createRes.created) {
+                      autoCreatedHere = true;
+                      createdBooks.push(createRes.name);
+                      undoSteps.push({ kind: 'lorebook_created', bookName: createRes.name });
+                  }
+                  delete wiCache[bookName];
+                  data = await fetchWorldInfoBook(bookName);
+                  if (!data) data = { entries: {}, extensions: {} };
+              }
+              if (!data) {
+                  for (const c of bookChanges) {
+                      failed.push({ change: c, bookName, error: `Lorebook "${bookName}" not found` });
+                  }
+                  return;
+              }
+              if (!data.entries || typeof data.entries !== 'object') data.entries = {};
+
+              // Capture pre-write backup before mutating anything.
+              const backupPayload = { ...data };
+              delete backupPayload._ts;
+              const backupId = createBackup(
+                  `lorebook:${bookName}`,
+                  `${bookChanges.length} change(s) to "${bookName}"`,
+                  backupPayload
+              );
+
+              let mutated = false;
+              const bookApplied = [];
+
+              for (const change of bookChanges) {
+                  const act = change.action;
+
+                  if (act === 'add') {
+                      const existingUids = Object.keys(data.entries).map(Number).filter(Number.isFinite);
+                      const nextUid = existingUids.length ? Math.max(...existingUids) + 1 : 0;
+                      const entry = _createDefaultEntry(bookName, data, nextUid);
+                      const uid = entry.uid ?? nextUid;
+                      entry.uid = uid;
+                      entry.displayIndex = uid;
+                      const isOutlet = !!(change.outlet || change.outlet_name);
+                      const addTriggers = isOutlet ? [] : (Array.isArray(change.triggers) ? change.triggers : (Array.isArray(change.key) ? change.key : []));
+                      const autoConstant = !isOutlet && addTriggers.length === 0 && change.constant !== false;
+                      applyEntrySettings(entry, {
+                          ...change,
+                          triggers: addTriggers,
+                          constant: isOutlet ? false : (change.constant !== undefined ? !!change.constant : autoConstant),
+                      });
+                      data.entries[uid] = entry;
+                      mutated = true;
+                      bookApplied.push({ change: { ...change, uid }, bookName, uid, summary: `ADD "${entry.comment || `#${uid}`}" (uid ${uid}) in "${bookName}"` });
+                      continue;
+                  }
+
+                  if (act === 'bulk_update') {
+                      const uids = Array.isArray(change.uids) ? change.uids : [];
+                      const patchFields = change.set && typeof change.set === 'object' ? change.set : {};
+                      const updatedUids = [];
+                      const missingUids = [];
+                      for (const u of uids) {
+                          const target = _findEntryInBook(data, { uid: u });
+                          if (!target) { missingUids.push(u); continue; }
+                          applyEntrySettings(target, patchFields);
+                          updatedUids.push(target.uid);
+                      }
+                      if (updatedUids.length) {
+                          mutated = true;
+                          bookApplied.push({
+                              change,
+                              bookName,
+                              uid: updatedUids[0],
+                              summary: `BULK_UPDATE ${updatedUids.length} entr${updatedUids.length === 1 ? 'y' : 'ies'} in "${bookName}"`,
+                          });
+                      }
+                      if (missingUids.length) {
+                          failed.push({ change, bookName, error: `UIDs not found: ${missingUids.join(', ')}` });
+                      }
+                      continue;
+                  }
+
+                  const origEntry = _findEntryInBook(data, change);
+                  if (!origEntry) {
+                      failed.push({ change, bookName, error: `Entry not found: "${change.name || change.originalName || `#${change.uid ?? '?'}`}"` });
+                      continue;
+                  }
+
+                  if (act === 'edit' || act === 'update') {
+                      applyEntrySettings(origEntry, change);
+                      mutated = true;
+                      bookApplied.push({ change, bookName, uid: origEntry.uid, summary: `${act.toUpperCase()} "${origEntry.comment || `#${origEntry.uid}`}" (uid ${origEntry.uid}) in "${bookName}"` });
+                  } else if (act === 'patch') {
+                      let current = origEntry.content || '';
+                      let patchErr = null;
+                      for (const p of (change.patches || [])) {
+                          const needle = p.search || p.anchor || '';
+                          const { result, matched } = applySearchReplaceToField(current, needle, p.replace ?? '');
+                          if (!matched) {
+                              patchErr = `Anchor not found: "${needle.slice(0, 60)}"`;
+                              break;
+                          }
+                          current = result;
+                      }
+                      if (patchErr) {
+                          failed.push({ change, bookName, error: patchErr });
+                          continue;
+                      }
+                      origEntry.content = current;
+                      const { content: _content, patches: _patches, ...restSettings } = change;
+                      applyEntrySettings(origEntry, restSettings);
+                      mutated = true;
+                      bookApplied.push({ change, bookName, uid: origEntry.uid, summary: `PATCH "${origEntry.comment || `#${origEntry.uid}`}" (uid ${origEntry.uid}) in "${bookName}"` });
+                  } else if (act === 'prepend' || act === 'append') {
+                      const current = origEntry.content || '';
+                      origEntry.content = act === 'prepend' ? (change.content || '') + current : current + (change.content || '');
+                      const { content: _content, ...restSettings } = change;
+                      applyEntrySettings(origEntry, restSettings);
+                      mutated = true;
+                      bookApplied.push({ change, bookName, uid: origEntry.uid, summary: `${act.toUpperCase()} "${origEntry.comment || `#${origEntry.uid}`}" (uid ${origEntry.uid}) in "${bookName}"` });
+                  } else if (act === 'delete') {
+                      const label = origEntry.comment || `#${origEntry.uid}`;
+                      delete data.entries[origEntry.uid];
+                      mutated = true;
+                      bookApplied.push({ change, bookName, uid: origEntry.uid, summary: `DELETE "${label}" (uid ${origEntry.uid}) from "${bookName}"` });
+                  } else {
+                      failed.push({ change, bookName, error: `Unknown action "${act}"` });
+                  }
+              }
+
+              if (mutated) {
+                  try {
+                      await saveWorldInfoBook(bookName, data);
+                      backupsByBook[bookName] = backupId;
+                      if (!autoCreatedHere && !createdBooks.includes(bookName)) {
+                          undoSteps.push({ kind: 'lorebook_edit', bookName, backupId });
+                      }
+                      applied.push(...bookApplied);
+                  } catch (e) {
+                      for (const item of bookApplied) {
+                          failed.push({ change: item.change, bookName, error: `Save failed: ${e.message}` });
+                      }
+                  }
+              }
+          });
+      }
+
+      // 3) Character-Lorebook bindings LAST (so newly created books exist and card binds cleanly)
+      for (const change of bindOps) {
+          const bookName = String(change.worldName || change.book || '').trim();
+          const character = String(change.character || change.char || change.avatar || '').trim();
+          const slot = String(change.slot || 'primary').toLowerCase() === 'extra' ? 'extra' : 'primary';
+          const bindAction = change.action === 'unbind_character' ? 'unbind' : 'bind';
+          try {
+              const res = await bindLorebookToCharacter(character, bookName, { slot, action: bindAction });
+              bindingChanges.push(res);
+              undoSteps.push({
+                  kind: 'lorebook_binding',
+                  avatar: res.avatar,
+                  bookName: res.bookName,
+                  slot: res.slot,
+                  prevPrimary: res.prevPrimary,
+                  prevExtraBooks: res.prevExtraBooks,
+              });
+              applied.push({
+                  change,
+                  bookName: res.bookName,
+                  summary: `${bindAction.toUpperCase()} "${res.bookName}" (${res.slot}) ${bindAction === 'bind' ? 'to' : 'from'} ${res.charName}`,
+              });
+          } catch (err) {
+              failed.push({ change, bookName, error: err?.message || String(err) });
+          }
+      }
+
+      return { applied, failed, backupsByBook, createdBooks, bindingChanges, undoSteps };
+  }
+
+  async function undoLorebookEdit(bookName, backupId) {
+      const record = getBackup(`lorebook:${bookName}`, backupId);
+      if (!record || !record.snapshot) return false;
+      return await withBookLock(bookName, async () => {
+          try {
+              await saveWorldInfoBook(bookName, record.snapshot);
+              delete wiCache[bookName];
+              return true;
+          } catch (e) {
+              _dbgAdd('LB_UNDO_FAILED', { bookName, backupId, error: e.message });
+              return false;
+          }
+      });
+  }
+
+  registerUndoStepHandler('lorebook_edit', async (step) => {
+      if (!step?.bookName || !step?.backupId) return false;
+      return await undoLorebookEdit(step.bookName, step.backupId);
+  });
+
+  registerUndoStepHandler('lorebook_created', async (step) => {
+      if (!step?.bookName) return false;
+      delete wiCache[step.bookName];
+      return await deleteWorldInfoBook(step.bookName);
+  });
+
+  var featureLorebookEngine = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    _parseLBDiffPatch: _parseLBDiffPatch,
+    _sanitizeLBChanges: _sanitizeLBChanges,
+    applyEntrySettings: applyEntrySettings,
+    applyLBChangesEngine: applyLBChangesEngine,
+    buildLBAIInstructions: buildLBAIInstructions,
+    buildLorebookContextBlock: buildLorebookContextBlock,
+    clearLastActiveEntries: clearLastActiveEntries,
+    expandOutletsAsync: expandOutletsAsync,
+    fetchWorldInfoBook: fetchWorldInfoBook,
+    getActiveLorebookNames: getActiveLorebookNames,
+    getBookSourceType: getBookSourceType,
+    getDisplayName: getDisplayName,
+    getEmbeddedCharBook: getEmbeddedCharBook,
+    getEntryOutletName: getEntryOutletName,
+    getEntryOverrideKey: getEntryOverrideKey,
+    getKeywordTriggeredEntries: getKeywordTriggeredEntries,
+    isEntryOutlet: isEntryOutlet,
+    keywordMatchEntry: keywordMatchEntry,
+    get lastActiveEntries () { return lastActiveEntries; },
+    normalizeLBPosition: normalizeLBPosition,
+    parseLBChangesFromText: parseLBChangesFromText,
+    resolveLBChangeTarget: resolveLBChangeTarget,
+    saveWorldInfoBook: saveWorldInfoBook,
+    setupExternalWIChangeListener: setupExternalWIChangeListener,
+    stripLBChangesBlock: stripLBChangesBlock,
+    undoLorebookEdit: undoLorebookEdit,
+    wiCache: wiCache,
+    wiEntriesToArray: wiEntriesToArray,
+    wiPromises: wiPromises,
+    withBookLock: withBookLock
+  });
+
   // Indices of the last `depth` messages; never negative when the chat is shorter than depth.
   function _lastIndices(total, depth) {
       if (depth <= 0) return [];
@@ -10667,6 +9668,1005 @@ ${scopeHtml}
     updateMemoryDot: updateMemoryDot
   });
 
+  // Persona management engine for SillyTavern & SillyBunny.
+  // Reads/writes power_user.personas, power_user.persona_descriptions, active mirrors,
+  // chat/character locks, and uploads new avatars via POST /api/avatars/upload.
+  // NEVER calls /api/avatars/delete so user avatar files are never destroyed.
+
+
+  const PERSONA_POSITION_LABELS = {
+      0: 'in_prompt',
+      2: 'top_an',
+      3: 'bottom_an',
+      4: 'at_depth',
+      9: 'none',
+  };
+
+  const PERSONA_ROLE_LABELS = {
+      0: 'system',
+      1: 'user',
+      2: 'assistant',
+  };
+
+  const POS_NAME_TO_NUM = {
+      in_prompt: 0, after_char: 0, prompt: 0,
+      top_an: 2, before_an: 2, an_top: 2,
+      bottom_an: 3, after_an: 3, an_bottom: 3,
+      at_depth: 4, depth: 4,
+      none: 9, disabled: 9,
+  };
+
+  const ROLE_NAME_TO_NUM = {
+      system: 0,
+      user: 1,
+      assistant: 2,
+  };
+
+  function normalizePersonaPosition(pos) {
+      if (pos === undefined || pos === null || pos === '') return undefined;
+      if (typeof pos === 'number' && Number.isFinite(pos)) return pos;
+      const s = String(pos).trim().toLowerCase();
+      if (/^\d+$/.test(s)) return Number(s);
+      return POS_NAME_TO_NUM[s];
+  }
+
+  function normalizePersonaRole(role) {
+      if (role === undefined || role === null || role === '') return undefined;
+      if (typeof role === 'number' && Number.isFinite(role)) return role;
+      const s = String(role).trim().toLowerCase();
+      if (/^\d+$/.test(s)) return Number(s);
+      return ROLE_NAME_TO_NUM[s];
+  }
+
+  function _deepClone(v) {
+      try { return JSON.parse(JSON.stringify(v)); } catch (_) { return {}; }
+  }
+
+  // Valid minimal 1x1 transparent PNG (67 bytes) used as fallback avatar when creating a persona without a supplied image.
+  const MINIMAL_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+
+  function _base64ToBlob(base64, mime = 'image/png') {
+      const clean = String(base64 || MINIMAL_PNG_BASE64).replace(/^data:[^;]+;base64,/, '');
+      const bin = atob(clean);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new Blob([bytes], { type: mime });
+  }
+
+  let _noteIdSeq = 0;
+  function createScenarioNoteId(name = 'appendix') {
+      const slug = String(name || 'appendix')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 48) || 'appendix';
+      _noteIdSeq = (_noteIdSeq + 1) % 1000;
+      return `${slug}-${Date.now()}${_noteIdSeq ? `-${_noteIdSeq}` : ''}`;
+  }
+
+  function _normalizeAppendicesList(rawList) {
+      if (!Array.isArray(rawList)) return [];
+      const usedIds = new Set();
+      return rawList.map((item, idx) => {
+          const name = String(item?.name || `Scenario Note ${idx + 1}`).trim() || `Scenario Note ${idx + 1}`;
+          const fallbackId = `${createScenarioNoteId(name)}-${idx}`;
+          let id = String(item?.id || fallbackId).trim() || fallbackId;
+          while (usedIds.has(id)) id = `${id}-${idx}`;
+          usedIds.add(id);
+          return {
+              id,
+              name,
+              description: String(item?.description ?? ''),
+          };
+      });
+  }
+
+  function _normalizeActiveAppendicesMap(rawMap, validIds = null) {
+      const out = {};
+      if (rawMap && typeof rawMap === 'object' && !Array.isArray(rawMap)) {
+          for (const [scopeKey, ids] of Object.entries(rawMap)) {
+              if (!Array.isArray(ids)) continue;
+              const cleanScope = String(scopeKey || PERSONA_APPENDICES_DEFAULT_SCOPE_KEY);
+              out[cleanScope] = ids
+                  .map(String)
+                  .filter((id, i, arr) => id && arr.indexOf(id) === i && (!validIds || validIds.has(id)));
+          }
+      }
+      return out;
+  }
+
+  function _normalizeDescObj(raw) {
+      if (typeof raw === 'string') {
+          return { description: raw, position: 0, depth: 2, role: 0, lorebook: '', title: '', connections: [] };
+      }
+      if (raw && typeof raw === 'object') {
+          // Preserve unknown host fields (e.g., SillyBunny appendices, activeAppendices, future keys)
+          const base = _deepClone(raw);
+          const normalized = {
+              ...base,
+              description: String(raw.description || ''),
+              position: raw.position ?? 0,
+              depth: raw.depth ?? 2,
+              role: raw.role ?? 0,
+              lorebook: String(raw.lorebook || ''),
+              title: String(raw.title || ''),
+              connections: Array.isArray(raw.connections) ? _deepClone(raw.connections) : [],
+          };
+          if (Array.isArray(raw.appendices)) {
+              normalized.appendices = _normalizeAppendicesList(raw.appendices);
+              const validIds = new Set(normalized.appendices.map(a => a.id));
+              if (raw.activeAppendices && typeof raw.activeAppendices === 'object') {
+                  normalized.activeAppendices = _normalizeActiveAppendicesMap(raw.activeAppendices, validIds);
+              }
+          } else if (raw.activeAppendices && typeof raw.activeAppendices === 'object') {
+              normalized.activeAppendices = _normalizeActiveAppendicesMap(raw.activeAppendices, null);
+          }
+          return normalized;
+      }
+      return { description: '', position: 0, depth: 2, role: 0, lorebook: '', title: '', connections: [] };
+  }
+
+  function _getLegacyActiveIds(avatarId) {
+      const ctx = getSTContext();
+      const meta = ctx.chatMetadata?.persona_appendices;
+      if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return [];
+      return Array.isArray(meta[avatarId]) ? meta[avatarId].map(String) : [];
+  }
+
+  function _getActiveAppendixIdsForDesc(avatarId, descObj, scopeKey = null) {
+      const key = scopeKey || getPersonaAppendixScopeKey();
+      const notes = Array.isArray(descObj?.appendices) ? descObj.appendices : [];
+      const validIds = new Set(notes.map(n => n.id));
+      const selections = (descObj?.activeAppendices && typeof descObj.activeAppendices === 'object')
+          ? descObj.activeAppendices
+          : {};
+      const rawIds = Object.prototype.hasOwnProperty.call(selections, key)
+          ? (Array.isArray(selections[key]) ? selections[key] : [])
+          : _getLegacyActiveIds(avatarId);
+      return rawIds.map(String).filter((id, idx, arr) => validIds.has(id) && arr.indexOf(id) === idx);
+  }
+
+  /**
+   * Retrieve structured SillyBunny Scenario Notes (appendices) and per-scope active status for a persona.
+   */
+  function getPersonaScenarioNotes(identifier = null, { targetCharacter = null } = {}) {
+      const ctx = getSTContext();
+      const pu = getPowerUserSettings();
+      const avatarId = resolvePersonaAvatarId(identifier);
+      const scopeKey = getPersonaAppendixScopeKey(targetCharacter);
+      if (!avatarId) {
+          return {
+              avatarId: null,
+              name: ctx.name1 || 'User',
+              baseDescription: '',
+              scopeKey,
+              notes: [],
+              activeIds: [],
+              activeNotes: [],
+              inactiveNotes: [],
+          };
+      }
+      const activeAvatar = getActivePersonaId();
+      const name = pu.personas?.[avatarId] || (avatarId === activeAvatar ? (ctx.name1 || avatarId) : avatarId.replace(/\.[^/.]+$/, ''));
+      const d = _normalizeDescObj(pu.persona_descriptions?.[avatarId]);
+      const notes = Array.isArray(d.appendices) ? d.appendices : [];
+      const activeIds = _getActiveAppendixIdsForDesc(avatarId, d, scopeKey);
+      const activeSet = new Set(activeIds);
+      const annotated = notes.map(n => ({
+          id: n.id,
+          name: n.name,
+          description: n.description,
+          isActive: activeSet.has(n.id),
+      }));
+      const activeNotes = annotated.filter(n => n.isActive);
+      const inactiveNotes = annotated.filter(n => !n.isActive);
+      return {
+          avatarId,
+          name,
+          baseDescription: d.description || '',
+          scopeKey,
+          notes: annotated,
+          activeIds,
+          activeNotes,
+          inactiveNotes,
+      };
+  }
+
+  /**
+   * Compose the effective persona description matching SillyBunny's `composePersonaDescription(avatarId)`:
+   * base description followed by active Scenario Notes wrapped as `(Note Name)\nNote text`.
+   */
+  function composePersonaDescription(avatarId = null, scopeKey = null) {
+      const pu = getPowerUserSettings();
+      const resolvedId = resolvePersonaAvatarId(avatarId);
+      if (!resolvedId) return '';
+      const d = _normalizeDescObj(pu.persona_descriptions?.[resolvedId]);
+      const chunks = [];
+      const baseDesc = String(d.description || '').trim();
+      if (baseDesc) chunks.push(baseDesc);
+
+      const activeIds = new Set(_getActiveAppendixIdsForDesc(resolvedId, d, scopeKey));
+      const notes = Array.isArray(d.appendices) ? d.appendices : [];
+      for (const note of notes) {
+          if (!activeIds.has(note.id)) continue;
+          const body = String(note.description || '').trim();
+          if (body) chunks.push(`(${note.name})\n${body}`);
+      }
+      return chunks.join('\n\n');
+  }
+
+  /**
+   * Build the structured `<user_persona>` XML block separating base persona description,
+   * active Scenario Notes (full text), and inactive Scenario Notes (compact title-only index).
+   */
+  function buildStructuredUserPersonaXml(identifier = null, fallbackText = '') {
+      const ctx = getSTContext();
+      const info = getPersonaScenarioNotes(identifier);
+      const displayName = info.name || ctx.name1 || 'User';
+      const baseDesc = String(info.baseDescription || '').trim();
+      const hasNotes = info.notes.length > 0;
+
+      if (!hasNotes) {
+          const body = baseDesc || String(fallbackText || '').trim();
+          const inner = body ? `<base_description>\n${body}\n</base_description>` : '';
+          return inner
+              ? `<user_persona name="${escHtml(displayName)}">\n${inner}\n</user_persona>`
+              : `<user_persona name="${escHtml(displayName)}">\n</user_persona>`;
+      }
+
+      const sections = [];
+      if (baseDesc) {
+          sections.push(`<base_description>\n${baseDesc}\n</base_description>`);
+      }
+      if (info.activeNotes.length) {
+          const activeXml = info.activeNotes.map(n =>
+              `  <scenario_note id="${escHtml(n.id)}" name="${escHtml(n.name)}">\n${n.description}\n  </scenario_note>`
+          ).join('\n');
+          sections.push(`<active_scenario_notes scope="${escHtml(info.scopeKey)}">\n${activeXml}\n</active_scenario_notes>`);
+      }
+      if (info.inactiveNotes.length) {
+          const idxLines = info.inactiveNotes.map(n =>
+              `  - "${n.name}" (id="${n.id}", ${n.description.length} chars) — call \`get_persona\` to read full text`
+          ).join('\n');
+          sections.push(`<inactive_scenario_notes>\n${idxLines}\n</inactive_scenario_notes>`);
+      }
+
+      return `<user_persona name="${escHtml(displayName)}">\n${sections.join('\n\n')}\n</user_persona>`;
+  }
+
+  function _savePowerUser() {
+      const ctx = getSTContext();
+      if (typeof ctx.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
+  }
+
+  function _syncActivePersonaMirrors(avatarId, name, descObj) {
+      const ctx = getSTContext();
+      const pu = getPowerUserSettings();
+      const activeId = getActivePersonaId();
+      if (!activeId || activeId !== avatarId) return;
+
+      const hasNotes = Array.isArray(descObj?.appendices) && descObj.appendices.length > 0;
+      pu.persona_description = hasNotes ? composePersonaDescription(avatarId) : descObj.description;
+      pu.persona_description_position = descObj.position;
+      pu.persona_description_depth = descObj.depth;
+      pu.persona_description_role = descObj.role;
+      pu.persona_description_lorebook = descObj.lorebook;
+
+      if (name && ctx) {
+          try { ctx.name1 = name; } catch (_) {}
+      }
+
+      if (typeof document !== 'undefined') {
+          const previewEl = document.getElementById('persona_effective_description_preview');
+          if (previewEl) previewEl.textContent = pu.persona_description || '[No description]';
+      }
+
+      const hostMod = getHostPersonasModule();
+      try { hostMod?.setPersonaDescription?.(); } catch (_) {}
+      emitPersonaUpdated(avatarId);
+  }
+
+  /**
+   * Copilot 3.1.0 and older could leave a nameless persona filed under the avatar "undefined".
+   * No avatar file can have that name, so the entry is always junk.
+   */
+  function removeJunkPersona() {
+      const { personas, persona_descriptions: descriptions } = getPowerUserSettings();
+      const found = [personas, descriptions].filter(map => map && Object.hasOwn(map, 'undefined'));
+      if (!found.length) return false;
+      for (const map of found) delete map.undefined;
+      _savePowerUser();
+      _dbgAdd('PERSONA_JUNK_REMOVED', {});
+      return true;
+  }
+
+  /**
+   * List all configured personas with summary metadata, active indicator, Scenario Notes counts, and chat/character locks.
+   */
+  function listPersonas() {
+      const ctx = getSTContext();
+      const pu = getPowerUserSettings();
+      const personasMap = pu.personas && typeof pu.personas === 'object' ? pu.personas : {};
+      const descsMap = pu.persona_descriptions && typeof pu.persona_descriptions === 'object' ? pu.persona_descriptions : {};
+      const activeAvatar = getActivePersonaId();
+      const chatLockedAvatar = ctx.chatMetadata?.persona || null;
+      const scopeKey = getPersonaAppendixScopeKey();
+
+      const allIds = new Set([...Object.keys(personasMap), ...Object.keys(descsMap)]);
+      if (activeAvatar) allIds.add(activeAvatar);
+
+      const personas = [];
+      for (const avatarId of allIds) {
+          const name = personasMap[avatarId] || (avatarId === activeAvatar ? (ctx.name1 || avatarId) : avatarId.replace(/\.[^/.]+$/, ''));
+          const d = _normalizeDescObj(descsMap[avatarId]);
+          const descText = d.description || (avatarId === activeAvatar ? (pu.persona_description || '') : '');
+          const notes = Array.isArray(d.appendices) ? d.appendices : [];
+          const activeIds = _getActiveAppendixIdsForDesc(avatarId, d, scopeKey);
+          const item = {
+              avatarId,
+              name,
+              title: d.title || '',
+              descriptionPreview: descText.length > 140 ? descText.slice(0, 140) + '…' : descText,
+              charCount: descText.length,
+              position: d.position,
+              positionLabel: PERSONA_POSITION_LABELS[d.position] || String(d.position),
+              depth: d.depth,
+              role: d.role,
+              roleLabel: PERSONA_ROLE_LABELS[d.role] || String(d.role),
+              lorebook: d.lorebook || '',
+              isActive: avatarId === activeAvatar,
+              isChatLocked: avatarId === chatLockedAvatar,
+              connectionsCount: d.connections.length,
+          };
+          if (notes.length > 0 || supportsPersonaScenarioNotes()) {
+              item.scenarioNotesCount = notes.length;
+              item.activeScenarioNotesCount = activeIds.length;
+              item.scenarioNoteNames = notes.map(n => n.name);
+          }
+          personas.push(item);
+      }
+
+      return {
+          activeAvatar: activeAvatar || null,
+          chatLockedAvatar,
+          currentScopeKey: scopeKey,
+          supportsScenarioNotes: supportsPersonaScenarioNotes(),
+          total: personas.length,
+          personas,
+      };
+  }
+
+  /**
+   * Resolve a persona by avatarId or display name (defaults to the active persona).
+   */
+  function resolvePersonaAvatarId(identifier) {
+      const pu = getPowerUserSettings();
+      const personasMap = pu.personas && typeof pu.personas === 'object' ? pu.personas : {};
+      const descsMap = pu.persona_descriptions && typeof pu.persona_descriptions === 'object' ? pu.persona_descriptions : {};
+
+      if (!identifier) return getActivePersonaId() || null;
+      const raw = String(identifier).trim();
+      if (!raw) return getActivePersonaId() || null;
+      if (personasMap[raw] !== undefined || descsMap[raw] !== undefined) return raw;
+
+      const lower = raw.toLowerCase();
+      for (const [id, name] of Object.entries(personasMap)) {
+          if (String(id).toLowerCase() === lower || String(name || '').trim().toLowerCase() === lower) {
+              return id;
+          }
+      }
+      for (const id of Object.keys(descsMap)) {
+          if (String(id).toLowerCase() === lower) return id;
+      }
+      return null;
+  }
+
+  /**
+   * Fetch full details of a single persona (by avatarId or name; defaults to active persona).
+   */
+  function getPersona(identifier = null) {
+      const ctx = getSTContext();
+      const pu = getPowerUserSettings();
+      const avatarId = resolvePersonaAvatarId(identifier);
+      if (!avatarId) return { error: identifier ? `Persona "${identifier}" not found.` : 'No active persona found.' };
+
+      const activeAvatar = getActivePersonaId();
+      const chatLockedAvatar = ctx.chatMetadata?.persona || null;
+      const name = pu.personas?.[avatarId] || (avatarId === activeAvatar ? (ctx.name1 || avatarId) : avatarId.replace(/\.[^/.]+$/, ''));
+      const d = _normalizeDescObj(pu.persona_descriptions?.[avatarId]);
+      if (!d.description && avatarId === activeAvatar && pu.persona_description && !(Array.isArray(d.appendices) && d.appendices.length)) {
+          d.description = String(pu.persona_description);
+      }
+
+      const scopeKey = getPersonaAppendixScopeKey();
+      const notes = Array.isArray(d.appendices) ? d.appendices : [];
+      const activeIds = _getActiveAppendixIdsForDesc(avatarId, d, scopeKey);
+      const activeSet = new Set(activeIds);
+
+      const out = {
+          avatarId,
+          name,
+          title: d.title,
+          description: d.description,
+          position: d.position,
+          positionLabel: PERSONA_POSITION_LABELS[d.position] || String(d.position),
+          depth: d.depth,
+          role: d.role,
+          roleLabel: PERSONA_ROLE_LABELS[d.role] || String(d.role),
+          lorebook: d.lorebook,
+          connections: d.connections,
+          isActive: avatarId === activeAvatar,
+          isChatLocked: avatarId === chatLockedAvatar,
+      };
+
+      if (notes.length > 0 || supportsPersonaScenarioNotes()) {
+          out.currentScopeKey = scopeKey;
+          out.activeAppendixIds = activeIds;
+          out.appendices = notes.map(n => ({
+              id: n.id,
+              name: n.name,
+              description: n.description,
+              isActive: activeSet.has(n.id),
+          }));
+      }
+
+      return out;
+  }
+
+  /**
+   * Create a new persona by uploading an avatar PNG via POST /api/avatars/upload
+   * and registering its name + description metadata in power_user.
+   * Only switches to the new persona if switchTo === true.
+   * NEVER calls /api/avatars/delete.
+   */
+  async function createPersona({
+      name,
+      description = '',
+      position = 0,
+      depth = 2,
+      role = 0,
+      lorebook = '',
+      title = '',
+      avatarBase64 = null,
+      switchTo = false,
+  } = {}) {
+      const cleanName = String(name || '').trim();
+      if (!cleanName) throw new Error('Persona name is required.');
+
+      const pu = getPowerUserSettings();
+      if (!pu.personas || typeof pu.personas !== 'object') pu.personas = {};
+      if (!pu.persona_descriptions || typeof pu.persona_descriptions !== 'object') pu.persona_descriptions = {};
+
+      const slug = cleanName.toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'persona';
+      const baseName = `${slug}_${Date.now().toString(36)}.png`;
+
+      const formData = new FormData();
+      formData.append('avatar', _base64ToBlob(avatarBase64), baseName);
+      formData.append('overwrite_name', baseName);
+
+      const headers = { ...getRequestHeaders() };
+      delete headers['Content-Type'];
+
+      const res = await fetch('/api/avatars/upload', {
+          method: 'POST',
+          headers,
+          body: formData,
+      });
+      if (!res.ok) {
+          const errText = await res.text().catch(() => res.statusText);
+          throw new Error(`Avatar upload failed: HTTP ${res.status}: ${errText}`);
+      }
+      const body = await res.json().catch(() => ({}));
+      const avatarId = String(body?.path || body?.avatar || baseName).replace(/^\/?User Avatars\//i, '').trim() || baseName;
+
+      const normPos = normalizePersonaPosition(position) ?? 0;
+      const normRole = normalizePersonaRole(role) ?? 0;
+      const normDepth = Number.isFinite(Number(depth)) ? Math.max(0, Number(depth)) : 2;
+
+      pu.personas[avatarId] = cleanName;
+      pu.persona_descriptions[avatarId] = {
+          description: String(description || ''),
+          position: normPos,
+          depth: normDepth,
+          role: normRole,
+          lorebook: String(lorebook || ''),
+          title: String(title || ''),
+          connections: [],
+      };
+      _savePowerUser();
+
+      const hostMod = getHostPersonasModule();
+      try { await hostMod?.getUserAvatars?.(false); } catch (_) {}
+
+      if (switchTo === true) {
+          try {
+              await hostMod.setUserAvatar(avatarId);
+          } catch (e) {
+              _dbgAdd('PERSONA_SWITCH_FAILED', { avatarId, error: e.message });
+          }
+      }
+
+      return {
+          avatarId,
+          name: cleanName,
+          switched: switchTo === true,
+          metadata: pu.persona_descriptions[avatarId],
+      };
+  }
+
+  function _findScenarioNote(notes, identifier) {
+      if (!Array.isArray(notes) || !notes.length || !identifier) return null;
+      const raw = String(identifier).trim();
+      if (!raw) return null;
+      let found = notes.find(n => n.id === raw);
+      if (found) return found;
+      found = notes.find(n => n.name === raw);
+      if (found) return found;
+      const lower = raw.toLowerCase();
+      found = notes.find(n => String(n.id || '').toLowerCase() === lower || String(n.name || '').trim().toLowerCase() === lower);
+      if (found) return found;
+      const partials = notes.filter(n => String(n.name || '').toLowerCase().includes(lower));
+      return partials.length === 1 ? partials[0] : null;
+  }
+
+  function _ensureAppendicesState(descObj, avatarId, scopeKey) {
+      if (!Array.isArray(descObj.appendices)) descObj.appendices = [];
+      if (!descObj.activeAppendices || typeof descObj.activeAppendices !== 'object' || Array.isArray(descObj.activeAppendices)) {
+          descObj.activeAppendices = {};
+      }
+      if (scopeKey && !Object.prototype.hasOwnProperty.call(descObj.activeAppendices, scopeKey)) {
+          const validIds = new Set(descObj.appendices.map(n => n.id));
+          const legacy = _getLegacyActiveIds(avatarId).filter(id => validIds.has(id));
+          descObj.activeAppendices[scopeKey] = legacy;
+      }
+  }
+
+  /**
+   * Edit an existing persona with pre-write backup for 1-click Undo.
+   * Syncs live active-persona mirrors when editing the active persona.
+   */
+  async function editPersona(identifier, ops) {
+      if (!Array.isArray(ops) || !ops.length) {
+          return { applied: [], failed: [], backupId: null, avatarId: null };
+      }
+
+      const ctx = getSTContext();
+      const pu = getPowerUserSettings();
+      const avatarId = resolvePersonaAvatarId(identifier);
+      if (!avatarId) {
+          return {
+              applied: [],
+              failed: ops.map(op => ({ op, error: `Persona "${identifier || '(active)'}" not found` })),
+              backupId: null,
+              avatarId: null,
+          };
+      }
+
+      if (!pu.personas || typeof pu.personas !== 'object') pu.personas = {};
+      if (!pu.persona_descriptions || typeof pu.persona_descriptions !== 'object') pu.persona_descriptions = {};
+
+      const origName = pu.personas[avatarId] ?? (avatarId === getActivePersonaId() ? (ctx.name1 || '') : '');
+      const origDesc = _normalizeDescObj(pu.persona_descriptions[avatarId]);
+      if (!origDesc.description && avatarId === getActivePersonaId() && pu.persona_description && !(Array.isArray(origDesc.appendices) && origDesc.appendices.length)) {
+          origDesc.description = String(pu.persona_description);
+      }
+      const origChatLock = ctx.chatMetadata?.persona ?? null;
+      const origLegacyAppendices = ctx.chatMetadata?.persona_appendices
+          ? _deepClone(ctx.chatMetadata.persona_appendices)
+          : undefined;
+
+      const backupId = createBackup(
+          `persona:${avatarId}`,
+          `${ops.length} edit(s) to persona "${origName || avatarId}"`,
+          {
+              avatarId,
+              name: origName,
+              descObj: _deepClone(origDesc),
+              chatLock: origChatLock,
+              legacyAppendices: origLegacyAppendices,
+          }
+      );
+
+      const nextDesc = _deepClone(origDesc);
+      let nextName = origName;
+      let chatLockMutated = false;
+      const applied = [];
+      const failed = [];
+
+      for (const rawOp of ops) {
+          const op = rawOp && typeof rawOp === 'object' ? rawOp : null;
+          if (!op) { failed.push({ op: rawOp, error: 'Invalid op' }); continue; }
+          const kind = String(op.op || op.action || '').trim().toLowerCase();
+          try {
+              switch (kind) {
+                  case 'set_name': {
+                      const n = String(op.name ?? op.value ?? '').trim();
+                      if (!n) throw new Error('Persona name cannot be empty');
+                      nextName = n;
+                      break;
+                  }
+                  case 'set_description':
+                  case 'overwrite':
+                      nextDesc.description = String(op.description ?? op.value ?? '');
+                      break;
+                  case 'prepend_description':
+                      nextDesc.description = String(op.value ?? op.text ?? '') + (nextDesc.description ? '\n\n' + nextDesc.description : '');
+                      break;
+                  case 'append_description':
+                      nextDesc.description = (nextDesc.description ? nextDesc.description + '\n\n' : '') + String(op.value ?? op.text ?? '');
+                      break;
+                  case 'patch_description':
+                  case 'replace': {
+                      let cur = nextDesc.description || '';
+                      const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
+                      if (!patches.length) throw new Error('No patches supplied');
+                      for (const p of patches) {
+                          const needle = p.search || p.anchor || '';
+                          const { result, matched } = applySearchReplaceToField(cur, needle, p.replace ?? '');
+                          if (!matched) throw new Error(`Anchor not found in persona description: "${needle.slice(0, 60)}"`);
+                          cur = result;
+                      }
+                      nextDesc.description = cur;
+                      break;
+                  }
+                  case 'set_position': {
+                      const p = normalizePersonaPosition(op.position ?? op.value);
+                      if (p === undefined) throw new Error(`Invalid persona position "${op.position ?? op.value}"`);
+                      nextDesc.position = p;
+                      break;
+                  }
+                  case 'set_depth': {
+                      const d = Number(op.depth ?? op.value);
+                      if (!Number.isFinite(d) || d < 0) throw new Error(`Invalid depth "${op.depth ?? op.value}"`);
+                      nextDesc.depth = Math.floor(d);
+                      break;
+                  }
+                  case 'set_role': {
+                      const r = normalizePersonaRole(op.role ?? op.value);
+                      if (r === undefined) throw new Error(`Invalid role "${op.role ?? op.value}"`);
+                      nextDesc.role = r;
+                      break;
+                  }
+                  case 'set_lorebook':
+                      nextDesc.lorebook = String(op.lorebook ?? op.value ?? '');
+                      break;
+                  case 'set_title':
+                      nextDesc.title = String(op.title ?? op.value ?? '');
+                      break;
+                  case 'lock_to_chat':
+                      if (!ctx.chatMetadata) ctx.chatMetadata = {};
+                      ctx.chatMetadata.persona = avatarId;
+                      chatLockMutated = true;
+                      break;
+                  case 'unlock_from_chat':
+                      if (ctx.chatMetadata && ctx.chatMetadata.persona === avatarId) {
+                          delete ctx.chatMetadata.persona;
+                          chatLockMutated = true;
+                      }
+                      break;
+                  case 'lock_to_character': {
+                      const charAvatar = String(op.character_avatar || op.avatar || ctx.characters?.[ctx.characterId]?.avatar || '').trim();
+                      if (!charAvatar) throw new Error('No target character avatar to lock persona to');
+                      if (!nextDesc.connections.some(c => c.type === 'character' && c.id === charAvatar)) {
+                          nextDesc.connections.push({ type: 'character', id: charAvatar });
+                      }
+                      break;
+                  }
+                  case 'unlock_from_character': {
+                      const charAvatar = String(op.character_avatar || op.avatar || ctx.characters?.[ctx.characterId]?.avatar || '').trim();
+                      nextDesc.connections = nextDesc.connections.filter(c => !(c.type === 'character' && c.id === charAvatar));
+                      break;
+                  }
+                  case 'add_scenario_note': {
+                      const noteName = String(op.name ?? op.label ?? '').trim();
+                      if (!noteName) throw new Error('Scenario Note name is required');
+                      const noteDesc = String(op.description ?? op.value ?? op.text ?? '');
+                      const scopeKey = getPersonaAppendixScopeKey(op.target_character || op.character || null);
+                      _ensureAppendicesState(nextDesc, avatarId, scopeKey);
+                      let noteId = String(op.id || createScenarioNoteId(noteName)).trim();
+                      const existingIds = new Set(nextDesc.appendices.map(n => n.id));
+                      while (existingIds.has(noteId)) noteId = `${noteId}-${nextDesc.appendices.length}`;
+                      nextDesc.appendices.push({ id: noteId, name: noteName, description: noteDesc });
+                      if (op.activate !== false) {
+                          const list = Array.isArray(nextDesc.activeAppendices[scopeKey]) ? nextDesc.activeAppendices[scopeKey] : [];
+                          if (!list.includes(noteId)) list.push(noteId);
+                          nextDesc.activeAppendices[scopeKey] = list;
+                      }
+                      break;
+                  }
+                  case 'edit_scenario_note': {
+                      const lookup = op.id || op.note || op.note_name || op.name;
+                      const target = _findScenarioNote(nextDesc.appendices, lookup);
+                      if (!target) throw new Error(`Scenario Note "${lookup || '(unspecified)'}" not found`);
+                      const nextLabel = op.new_name !== undefined
+                          ? String(op.new_name).trim()
+                          : ((op.id || op.note) && op.name !== undefined ? String(op.name).trim() : null);
+                      if (nextLabel !== null) {
+                          if (!nextLabel) throw new Error('Scenario Note name cannot be empty');
+                          target.name = nextLabel;
+                      }
+                      if (op.description !== undefined || op.value !== undefined || op.text !== undefined) {
+                          target.description = String(op.description ?? op.value ?? op.text ?? '');
+                      }
+                      break;
+                  }
+                  case 'patch_scenario_note': {
+                      const lookup = op.id || op.note || op.note_name || op.name;
+                      const target = _findScenarioNote(nextDesc.appendices, lookup);
+                      if (!target) throw new Error(`Scenario Note "${lookup || '(unspecified)'}" not found`);
+                      let cur = target.description || '';
+                      const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
+                      if (!patches.length) throw new Error('No patches supplied for Scenario Note');
+                      for (const p of patches) {
+                          const needle = p.search || p.anchor || '';
+                          const { result, matched } = applySearchReplaceToField(cur, needle, p.replace ?? '');
+                          if (!matched) throw new Error(`Anchor not found in Scenario Note "${target.name}": "${needle.slice(0, 60)}"`);
+                          cur = result;
+                      }
+                      target.description = cur;
+                      break;
+                  }
+                  case 'delete_scenario_note': {
+                      const lookup = op.id || op.note || op.note_name || op.name;
+                      const target = _findScenarioNote(nextDesc.appendices, lookup);
+                      if (!target) throw new Error(`Scenario Note "${lookup || '(unspecified)'}" not found`);
+                      nextDesc.appendices = nextDesc.appendices.filter(n => n.id !== target.id);
+                      if (nextDesc.activeAppendices && typeof nextDesc.activeAppendices === 'object') {
+                          for (const [sKey, ids] of Object.entries(nextDesc.activeAppendices)) {
+                              if (Array.isArray(ids)) {
+                                  nextDesc.activeAppendices[sKey] = ids.filter(id => id !== target.id);
+                              }
+                          }
+                      }
+                      if (ctx.chatMetadata?.persona_appendices && Array.isArray(ctx.chatMetadata.persona_appendices[avatarId])) {
+                          ctx.chatMetadata.persona_appendices[avatarId] = ctx.chatMetadata.persona_appendices[avatarId].filter(id => id !== target.id);
+                          chatLockMutated = true;
+                      }
+                      break;
+                  }
+                  case 'set_scenario_note_active':
+                  case 'activate_scenario_note':
+                  case 'deactivate_scenario_note': {
+                      const lookup = op.id || op.note || op.note_name || op.name;
+                      const target = _findScenarioNote(nextDesc.appendices, lookup);
+                      if (!target) throw new Error(`Scenario Note "${lookup || '(unspecified)'}" not found`);
+                      const shouldActivate = kind === 'activate_scenario_note'
+                          ? true
+                          : kind === 'deactivate_scenario_note'
+                              ? false
+                              : Boolean(op.active ?? op.value ?? true);
+                      const scopeKey = getPersonaAppendixScopeKey(op.target_character || op.character || null);
+                      _ensureAppendicesState(nextDesc, avatarId, scopeKey);
+                      const list = Array.isArray(nextDesc.activeAppendices[scopeKey]) ? nextDesc.activeAppendices[scopeKey] : [];
+                      if (shouldActivate) {
+                          if (!list.includes(target.id)) list.push(target.id);
+                          nextDesc.activeAppendices[scopeKey] = list;
+                      } else {
+                          nextDesc.activeAppendices[scopeKey] = list.filter(id => id !== target.id);
+                      }
+                      break;
+                  }
+                  default:
+                      throw new Error(`Unknown persona op "${kind}"`);
+              }
+              applied.push(op);
+          } catch (err) {
+              failed.push({ op, error: err.message });
+          }
+      }
+
+      if (applied.length > 0) {
+          if (nextName) pu.personas[avatarId] = nextName;
+          pu.persona_descriptions[avatarId] = nextDesc;
+          _syncActivePersonaMirrors(avatarId, nextName, nextDesc);
+          _savePowerUser();
+          if (chatLockMutated && typeof ctx.saveMetadata === 'function') {
+              try { await ctx.saveMetadata(); } catch (_) {}
+          }
+      }
+
+      return {
+          applied,
+          failed,
+          backupId: applied.length > 0 ? backupId : null,
+          avatarId,
+      };
+  }
+
+  /**
+   * Restore a persona to its exact pre-edit snapshot from backup.
+   */
+  async function undoPersonaEdit(avatarId, backupId) {
+      if (!avatarId || !backupId) return false;
+      const record = getBackup(`persona:${avatarId}`, backupId);
+      if (!record || !record.snapshot) return false;
+
+      const ctx = getSTContext();
+      const pu = getPowerUserSettings();
+      const snap = record.snapshot;
+      if (!pu.personas || typeof pu.personas !== 'object') pu.personas = {};
+      if (!pu.persona_descriptions || typeof pu.persona_descriptions !== 'object') pu.persona_descriptions = {};
+
+      if (snap.name) pu.personas[avatarId] = snap.name;
+      pu.persona_descriptions[avatarId] = _deepClone(snap.descObj);
+      _syncActivePersonaMirrors(avatarId, snap.name, pu.persona_descriptions[avatarId]);
+      _savePowerUser();
+
+      if (ctx.chatMetadata) {
+          if (snap.chatLock === null || snap.chatLock === undefined) delete ctx.chatMetadata.persona;
+          else ctx.chatMetadata.persona = snap.chatLock;
+          if (snap.legacyAppendices !== undefined) {
+              ctx.chatMetadata.persona_appendices = _deepClone(snap.legacyAppendices);
+          }
+          if (typeof ctx.saveMetadata === 'function') {
+              try { await ctx.saveMetadata(); } catch (_) {}
+          }
+      }
+      return true;
+  }
+
+  registerUndoStepHandler('persona', async (step) => {
+      if (!step?.avatarId || !step?.backupId) return false;
+      return await undoPersonaEdit(step.avatarId, step.backupId);
+  });
+
+  // ─── Proposal Block Parsing & AI Instructions ────────────────────────────────
+
+  const PERSONA_FORMAT_BLOCK = `\`\`\`persona-changes
+{
+  "changes": [
+    {
+      "action": "create",
+      "name": "Persona Name",
+      "title": "Optional short tag",
+      "description": "Persona description injected into prompts",
+      "position": "in_prompt",
+      "depth": 2,
+      "role": "system",
+      "lorebook": ""
+    },
+    {
+      "action": "edit",
+      "persona": "Existing Persona Name or avatar.png (omit for active persona)",
+      "ops": [
+        {"op": "set_description", "description": "Full updated description"},
+        {"op": "patch_description", "patches": [{"anchor": "first || last", "replace": "new text"}]},
+        {"op": "set_name", "name": "New Name"},
+        {"op": "set_position", "position": "in_prompt"},
+        {"op": "set_depth", "depth": 2},
+        {"op": "set_role", "role": "system"},
+        {"op": "set_lorebook", "lorebook": "OptionalLorebookName"},
+        {"op": "lock_to_chat"}
+      ]
+    }
+  ]
+}
+\`\`\``;
+
+  const PERSONA_SCENARIO_NOTES_FORMAT_BLOCK = `\`\`\`persona-changes
+{
+  "changes": [
+    {
+      "action": "create",
+      "name": "Persona Name",
+      "title": "Optional short tag",
+      "description": "Base persona description injected into prompts",
+      "position": "in_prompt",
+      "depth": 2,
+      "role": "system",
+      "lorebook": ""
+    },
+    {
+      "action": "edit",
+      "persona": "Existing Persona Name or avatar.png (omit for active persona)",
+      "ops": [
+        {"op": "set_description", "description": "Full updated base description"},
+        {"op": "patch_description", "patches": [{"anchor": "first || last", "replace": "new text"}]},
+        {"op": "add_scenario_note", "name": "5 Years Later", "description": "Route- or character-specific persona details", "activate": true},
+        {"op": "edit_scenario_note", "note": "5 Years Later", "new_name": "Optional renamed label", "description": "Full updated Scenario Note text"},
+        {"op": "patch_scenario_note", "note": "5 Years Later", "patches": [{"anchor": "first || last", "replace": "new text"}]},
+        {"op": "set_scenario_note_active", "note": "5 Years Later", "active": true},
+        {"op": "delete_scenario_note", "note": "Obsolete Note"},
+        {"op": "set_name", "name": "New Name"},
+        {"op": "set_position", "position": "in_prompt"},
+        {"op": "set_depth", "depth": 2},
+        {"op": "set_role", "role": "system"},
+        {"op": "set_lorebook", "lorebook": "OptionalLorebookName"},
+        {"op": "lock_to_chat"}
+      ]
+    }
+  ]
+}
+\`\`\``;
+
+  function parsePersonaChangesFromText(text) {
+      if (typeof text !== 'string' || !text) return null;
+      const strict = text.match(/```persona-changes[^\S\r\n]*\r?\n?([\s\S]*?)```/i);
+      const open = !strict ? text.match(/```persona-changes[^\S\r\n]*\r?\n?([\s\S]*)$/i) : null;
+      const raw = (strict ? strict[1] : open?.[1])?.trim();
+      if (!raw) return null;
+
+      let parsed = null;
+      try { parsed = JSON.parse(raw); } catch (_) {
+          try { parsed = JSON.parse(_repairJSON(raw)); } catch (_2) { return null; }
+      }
+      if (!parsed || typeof parsed !== 'object') return null;
+
+      const list = Array.isArray(parsed)
+          ? parsed
+          : (Array.isArray(parsed.changes) ? parsed.changes : [parsed]);
+
+      const valid = [];
+      for (const item of list) {
+          if (!item || typeof item !== 'object') continue;
+          const act = String(item.action || '').trim().toLowerCase();
+          if (act === 'create') {
+              if (!String(item.name || '').trim()) continue;
+              valid.push({
+                  action: 'create',
+                  name: String(item.name).trim(),
+                  title: String(item.title || ''),
+                  description: String(item.description || ''),
+                  position: item.position ?? 'in_prompt',
+                  depth: item.depth ?? 2,
+                  role: item.role ?? 'system',
+                  lorebook: String(item.lorebook || ''),
+                  switchTo: false,
+              });
+          } else if (act === 'edit' || Array.isArray(item.ops)) {
+              const ops = Array.isArray(item.ops) ? item.ops.filter(o => o && typeof o === 'object') : [];
+              if (!ops.length) continue;
+              valid.push({
+                  action: 'edit',
+                  persona: item.persona || item.avatarId || item.name || null,
+                  ops,
+              });
+          }
+      }
+      return valid.length ? valid : null;
+  }
+
+  function stripPersonaChangesBlock(text) {
+      if (typeof text !== 'string') return '';
+      return text
+          .replace(/```persona-changes[\s\S]*?```/gi, '')
+          .replace(/```persona-changes[\s\S]*/gi, '')
+          .trim();
+  }
+
+  function buildPersonaAIInstructions(settings) {
+      if (!settings || settings.personaEditAIEnabled === false) return '';
+      const active = getPersona();
+      const hasScenarioNotes = supportsPersonaScenarioNotes();
+      const notesMeta = hasScenarioNotes && active && !active.error && Array.isArray(active.appendices)
+          ? `, scenario_notes=${active.appendices.length} (${active.activeAppendixIds?.length || 0} active for current character/group)`
+          : '';
+      const activeSummary = active && !active.error
+          ? `Active persona: "${active.name}" (${active.avatarId}, position=${active.positionLabel}, depth=${active.depth}, role=${active.roleLabel}${active.isChatLocked ? ', locked to chat' : ''}${notesMeta}).`
+          : 'Active persona: none detected.';
+
+      const scenarioNoteGuidance = hasScenarioNotes
+          ? `\nScenario Notes (SillyBunny): Personas can hold multiple modular Scenario Notes attached to a character/group without altering the base persona or static character scenario. Prefer \`add_scenario_note\` / \`edit_scenario_note\` / \`patch_scenario_note\` / \`set_scenario_note_active\` when adding route-, alternate-greeting-, or character-specific details for \`{{user}}\`. Optional \`target_character\` lets you activate/deactivate a note for a specific canon character.`
+          : '';
+
+      const body = `<context>
+You can inspect, create, and edit the Human's user personas (\`{{user}}\` profiles). Use \`list_personas\` and \`get_persona\` to inspect existing personas before editing.
+${activeSummary}
+</context>
+
+<how_it_works>
+End your reply with a \`persona-changes\` JSON block. The Human reviews every change before it is applied, with automatic pre-write backup and 1-click Undo. New personas are NOT automatically switched to unless the Human opts in on the proposal card. Never attempt to delete persona avatar files.${scenarioNoteGuidance}
+Positions: \`in_prompt\` (0), \`top_an\` (2), \`bottom_an\` (3), \`at_depth\` (4), \`none\` (9).
+Roles: \`system\` (0), \`user\` (1), \`assistant\` (2).
+</how_it_works>
+
+<output_format>
+${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
+</output_format>`;
+
+      return _ensureWrapped(body, 'persona_management');
+  }
+
   // Multi-Entity Session Workspace & Two-Tier Context Engine (v3.0).
   // Manages the Working Set of Characters, Lorebooks, Lorebook Entries, and Personas
   // attached to a Copilot session, supporting:
@@ -11244,518 +11244,551 @@ ${scopeHtml}
       return tools;
   }
 
-  async function executeTool(toolName, toolInput) {
-      const ctx = SillyTavern.getContext();
-      switch (toolName) {
-          case 'read_preset':
-              return readPresetItems(getSessionPreset(getCurrentSession()), toolInput || {});
-          case 'get_card_craft_guide':
-              return { guide: getCardCraftGuideText(getEffectiveSettings()) };
-          case 'search_chat': {
-              const msgs = ctx.chat || [];
-              let rawQueries = Array.isArray(toolInput.queries) ? toolInput.queries : (Array.isArray(toolInput.query) ? toolInput.query : [toolInput.query || '']);
-              const parsedQueries = rawQueries.map(q => {
-                  const s = String(q);
-                  const regexMatch = s.match(/^\/(.+)\/([gimsuy]*)$/);
-                  if (regexMatch) {
-                      try { return { type: 'regex', re: new RegExp(regexMatch[1], regexMatch[2]) }; } catch(_) {}
-                  }
-                  return { type: 'text', lq: s.toLowerCase() };
-              });
-              const role = toolInput.role || 'all';
-              const fromIdx = toolInput.from_index ?? 0;
-              const toIdx = toolInput.to_index ?? msgs.length - 1;
-              const maxResults = Math.min(toolInput.max_results ?? 10, 50);
-              const includeContent = toolInput.include_content !== false;
-              
-              const results = [];
-              for (let i = Math.max(0, fromIdx); i <= Math.min(msgs.length - 1, toIdx); i++) {
-                  const m = msgs[i];
-                  if (role === 'user' && !m.is_user) continue;
-                  if (role === 'assistant' && m.is_user) continue;
-                  const text = m.mes || '';
-                  
-                  let matched = false;
-                  for (const pq of parsedQueries) {
-                      if (pq.type === 'regex' && pq.re) {
-                          pq.re.lastIndex = 0;
-                          if (pq.re.test(text)) { matched = true; break; }
-                      } else {
-                          if (text.toLowerCase().includes(pq.lq)) { matched = true; break; }
-                          const tokens = pq.lq.split(/\s+/).filter(Boolean);
-                          if (tokens.length > 1 && tokens.every(t => text.toLowerCase().includes(t))) { matched = true; break; }
-                      }
-                  }
-                  
-                  if (matched) {
-                      const entry = { index: i, role: m.is_user ? 'user' : 'assistant', name: m.name || (m.is_user ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')) };
-                      if (includeContent) entry.content = text.length > 500 ? text.slice(0, 500) + '...[truncated]' : text;
-                      results.push(entry);
-                      if (results.length >= maxResults) break;
-                  }
-              }
-              return { found: results.length, results, note: `Use 'index' values in chat-changes proposals. Total messages searched: ${Math.min(msgs.length - 1, toIdx) - Math.max(0, fromIdx) + 1}` };
-          }
-          case 'list_lorebooks':
-          case 'get_lorebooks': {
-              const activeSet = new Set(getActiveLorebookNames());
-              const wsBooks = getWorkspaceLorebookNames();
-              const combined = [...new Set([...activeSet, ...wsBooks])];
-              const books = [];
-              for (const name of combined) {
-                  const data = await fetchWorldInfoBook(name).catch(() => null);
-                  const entries = data ? wiEntriesToArray(data) : [];
-                  let enabledCount = 0, disabledCount = 0, constantCount = 0, outletCount = 0;
-                  for (const e of entries) {
-                      if (e.disable) disabledCount++;
-                      else enabledCount++;
-                      if (e.constant && !e.disable) constantCount++;
-                      if (isEntryOutlet(e)) outletCount++;
-                  }
-                  books.push({
-                      name,
-                      displayName: getDisplayName(name),
-                      source: activeSet.has(name) ? getBookSourceType(name) : 'workspace',
-                      inWorkspace: wsBooks.includes(name),
-                      entryCount: entries.length,
-                      enabledCount,
-                      disabledCount,
-                      constantCount,
-                      outletCount,
-                  });
-              }
-              return {
-                  books,
-                  total: books.length,
-                  note: 'Use list_all_lorebooks to discover unbound installed books, or list_lorebook_entries / search_lorebook_entries to inspect entries.',
-              };
-          }
-          case 'list_all_lorebooks': {
-              let diskNames = getWorldNames();
-              if (!diskNames.length) {
-                  try {
-                      const res = await fetch('/api/worldinfo/list', {
-                          method: 'POST',
-                          headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
-                          body: '{}',
-                      });
-                      if (res.ok) {
-                          const listData = await res.json();
-                          if (Array.isArray(listData)) diskNames = listData;
-                      }
-                  } catch (_) {}
-              }
-              const activeSet = new Set(getActiveLorebookNames());
-              const wsSet = new Set(getWorkspaceLorebookNames());
-              const allNames = [...new Set([...diskNames, ...activeSet, ...wsSet])].sort((a, b) => String(a).localeCompare(String(b)));
+  /** Finds a lorebook by file or display name, ignoring case when there is no exact match. */
+  function resolveBookName(requested) {
+      const known = [...new Set([...getActiveLorebookNames(), ...getWorkspaceLorebookNames(), ...getWorldNames()])];
+      const lower = requested.toLowerCase();
+      return known.find(n => n === requested || getDisplayName(n) === requested)
+          || known.find(n => n.toLowerCase() === lower || getDisplayName(n).toLowerCase() === lower)
+          || requested;
+  }
 
-              // Map bound characters for each lorebook
-              const boundByBook = new Map();
-              for (const c of getAllCharacters()) {
-                  if (!c?.name) continue;
-                  const { primary, extra } = getCharacterBoundLorebooks(c);
-                  if (primary) {
-                      if (!boundByBook.has(primary)) boundByBook.set(primary, []);
-                      boundByBook.get(primary).push(`${c.name} (primary)`);
-                  }
-                  for (const ex of extra) {
-                      if (!boundByBook.has(ex)) boundByBook.set(ex, []);
-                      boundByBook.get(ex).push(`${c.name} (extra)`);
-                  }
-              }
-
-              const lq = String(toolInput?.query || '').trim().toLowerCase();
-              const filtered = allNames.filter(n => !lq || String(n).toLowerCase().includes(lq) || getDisplayName(n).toLowerCase().includes(lq));
-              const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
-              const limit = Math.min(200, Math.max(1, Math.floor(Number(toolInput?.limit) || 50)));
-              const page = filtered.slice(offset, offset + limit);
-
-              return {
-                  total: filtered.length,
-                  offset,
-                  limit,
-                  hasMore: offset + page.length < filtered.length,
-                  books: page.map(name => ({
-                      name,
-                      displayName: getDisplayName(name),
-                      isActive: activeSet.has(name),
-                      inWorkspace: wsSet.has(name),
-                      boundCharacters: boundByBook.get(name) || [],
-                  })),
-              };
-          }
-          case 'list_lorebook_entries': {
-              const knownBooks = [...new Set([...getActiveLorebookNames(), ...getWorkspaceLorebookNames(), ...getWorldNames()])];
-              const requested = String(toolInput?.book_name || '').trim();
-              const bookName = knownBooks.find(n => n === requested || getDisplayName(n) === requested)
-                  || knownBooks.find(n => n.toLowerCase() === requested.toLowerCase() || getDisplayName(n).toLowerCase() === requested.toLowerCase())
-                  || requested;
-              if (!bookName) return { error: 'book_name is required. Call list_lorebooks or list_all_lorebooks first.' };
-              const data = await fetchWorldInfoBook(bookName).catch(() => null);
-              if (!data) return { error: `Lorebook "${requested}" not found.` };
-
-              const allEntries = wiEntriesToArray(data);
-              const filter = String(toolInput?.filter || 'all').toLowerCase();
-              let filtered = allEntries.filter(e => {
-                  if (filter === 'enabled') return !e.disable;
-                  if (filter === 'disabled') return !!e.disable;
-                  if (filter === 'constant') return !!e.constant;
-                  if (filter === 'outlet') return isEntryOutlet(e);
-                  return true;
-              });
-
-              const sort = String(toolInput?.sort || 'order').toLowerCase();
-              if (sort === 'uid') {
-                  filtered = [...filtered].sort((a, b) => Number(a.uid) - Number(b.uid));
-              } else if (sort === 'name') {
-                  filtered = [...filtered].sort((a, b) => String(a.comment || '').localeCompare(String(b.comment || '')));
-              } else {
-                  filtered = [...filtered].sort((a, b) => (Number(a.order ?? 100) - Number(b.order ?? 100)) || (Number(a.uid) - Number(b.uid)));
-              }
-
-              const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
-              const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 50)));
-              const previewChars = Math.min(300, Math.max(0, Math.floor(toolInput?.preview_chars ?? 100)));
-              const page = filtered.slice(offset, offset + limit);
-
-              return {
-                  bookName,
-                  displayName: getDisplayName(bookName),
-                  total: allEntries.length,
-                  filteredTotal: filtered.length,
-                  offset,
-                  limit,
-                  hasMore: offset + page.length < filtered.length,
-                  entries: page.map(e => {
-                      const content = String(e.content || '');
-                      const outlet = isEntryOutlet(e);
-                      return {
-                          uid: e.uid,
-                          name: e.comment || `Entry #${e.uid}`,
-                          keys: Array.isArray(e.key) ? e.key : [],
-                          secondaryKeys: Array.isArray(e.keysecondary) ? e.keysecondary : [],
-                          enabled: !e.disable,
-                          constant: !!e.constant,
-                          outlet,
-                          outletName: outlet ? (getEntryOutletName(e) || null) : null,
-                          order: e.order ?? 100,
-                          position: e.position ?? 0,
-                          depth: e.depth ?? 4,
-                          probability: e.probability ?? 100,
-                          preview: previewChars > 0
-                              ? (content.length > previewChars ? content.slice(0, previewChars) + '…' : content)
-                              : '',
-                          charCount: content.length,
-                      };
-                  }),
-              };
-          }
-          case 'search_lorebook_entries':
-          case 'search_lorebook_entry': {
-              const targetBook = toolInput?.book_name ? String(toolInput.book_name).trim() : '';
-              const scopeBooks = [...new Set([...getActiveLorebookNames(), ...getWorkspaceLorebookNames()])];
-              const allKnown = [...new Set([...scopeBooks, ...getWorldNames()])];
-
-              let booksToSearch = scopeBooks;
-              if (targetBook) {
-                  const matched = allKnown.filter(b => b.toLowerCase().includes(targetBook.toLowerCase()) || getDisplayName(b).toLowerCase().includes(targetBook.toLowerCase()));
-                  booksToSearch = matched.length ? matched : [targetBook];
-              }
-
-              const rawQueries = Array.isArray(toolInput?.queries)
-                  ? toolInput.queries
-                  : (Array.isArray(toolInput?.query) ? toolInput.query : [toolInput?.query || '']);
-              const parsedQueries = rawQueries
-                  .map(q => String(q || '').trim())
-                  .filter(Boolean)
-                  .map(s => {
-                      const regexMatch = s.match(/^\/(.+)\/([gimsuy]*)$/);
-                      if (regexMatch) {
-                          try { return { type: 'regex', re: new RegExp(regexMatch[1], regexMatch[2]) }; } catch (_) {}
-                      }
-                      return { type: 'text', lq: s.toLowerCase() };
-                  });
-
-              const searchIn = toolInput?.search_in || 'all';
-              const filter = String(toolInput?.filter || 'all').toLowerCase();
-              const onlyConstant = !!toolInput?.only_constant || filter === 'constant';
-              const onlyOutlet = !!toolInput?.only_outlet || filter === 'outlet';
-              const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
-              const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 25)));
-              const snippetChars = Math.min(400, Math.max(40, Math.floor(Number(toolInput?.snippet_chars) || 160)));
-
-              const matches = [];
-              for (const bookName of booksToSearch) {
-                  const data = await fetchWorldInfoBook(bookName).catch(() => null);
-                  if (!data) continue;
-                  for (const entry of wiEntriesToArray(data)) {
-                      const entryOutlet = isEntryOutlet(entry);
-                      if (onlyConstant && !entry.constant) continue;
-                      if (onlyOutlet && !entryOutlet) continue;
-                      if (filter === 'enabled' && entry.disable) continue;
-                      if (filter === 'disabled' && !entry.disable) continue;
-
-                      const name = String(entry.comment || '');
-                      const keys = (Array.isArray(entry.key) ? entry.key : []).join(' ');
-                      const secKeys = (Array.isArray(entry.keysecondary) ? entry.keysecondary : []).join(' ');
-                      const allKeys = secKeys ? `${keys} ${secKeys}` : keys;
-                      const text = String(entry.content || '');
-
-                      let matched = parsedQueries.length === 0;
-                      for (const pq of parsedQueries) {
-                          if (pq.type === 'regex' && pq.re) {
-                              pq.re.lastIndex = 0;
-                              if (searchIn === 'all') matched = pq.re.test(name) || pq.re.test(allKeys) || pq.re.test(text);
-                              else if (searchIn === 'name') matched = pq.re.test(name);
-                              else if (searchIn === 'keys') matched = pq.re.test(allKeys);
-                              else if (searchIn === 'content') matched = pq.re.test(text);
-                          } else {
-                              const lq = pq.lq;
-                              if (searchIn === 'all') matched = name.toLowerCase().includes(lq) || allKeys.toLowerCase().includes(lq) || text.toLowerCase().includes(lq);
-                              else if (searchIn === 'name') matched = name.toLowerCase().includes(lq);
-                              else if (searchIn === 'keys') matched = allKeys.toLowerCase().includes(lq);
-                              else if (searchIn === 'content') matched = text.toLowerCase().includes(lq);
-                          }
-                          if (matched) break;
-                      }
-
-                      if (matched) {
-                          matches.push({
-                              book: getDisplayName(bookName),
-                              worldName: bookName,
-                              uid: entry.uid,
-                              name: name || `Entry #${entry.uid}`,
-                              keys: Array.isArray(entry.key) ? entry.key : [],
-                              enabled: !entry.disable,
-                              disabled: !!entry.disable,
-                              constant: !!entry.constant,
-                              is_constant: !!entry.constant,
-                              outlet: entryOutlet,
-                              is_outlet: entryOutlet,
-                              outlet_name: entryOutlet ? (getEntryOutletName(entry) || null) : null,
-                              order: entry.order ?? 100,
-                              position: entry.position ?? 0,
-                              depth: entry.depth ?? 4,
-                              probability: entry.probability ?? 100,
-                              content_preview: text.length > snippetChars ? text.slice(0, snippetChars) + '…' : text,
-                              charCount: text.length,
-                          });
-                      }
-                  }
-              }
-
-              const page = matches.slice(offset, offset + limit);
-              return {
-                  found: page.length,
-                  totalMatches: matches.length,
-                  offset,
-                  limit,
-                  hasMore: offset + page.length < matches.length,
-                  results: page,
-              };
-          }
-          case 'get_lorebook_entries': {
-              const knownBooks = [...new Set([...getActiveLorebookNames(), ...getWorkspaceLorebookNames(), ...getWorldNames()])];
-              const requested = String(toolInput?.book_name || '').trim();
-              const bookName = knownBooks.find(n => n === requested || getDisplayName(n) === requested)
-                  || knownBooks.find(n => n.toLowerCase() === requested.toLowerCase() || getDisplayName(n).toLowerCase() === requested.toLowerCase())
-                  || requested;
-              if (!bookName) return { error: 'book_name is required.' };
-              const rawUids = Array.isArray(toolInput?.uids) ? toolInput.uids : (toolInput?.uid !== undefined ? [toolInput.uid] : []);
-              if (!rawUids.length) return { error: 'uids array is required (max 20).' };
-              const cappedUids = rawUids.slice(0, 20);
-              const data = await fetchWorldInfoBook(bookName).catch(() => null);
-              if (!data) return { error: `Lorebook "${requested}" not found.` };
-
-              const allEntries = wiEntriesToArray(data);
-              const byUid = new Map(allEntries.map(e => [String(e.uid), e]));
-              const entries = [];
-              const notFound = [];
-              for (const u of cappedUids) {
-                  const e = byUid.get(String(u));
-                  if (!e) { notFound.push(u); continue; }
-                  const outlet = isEntryOutlet(e);
-                  entries.push({
-                      uid: e.uid,
-                      name: e.comment || `Entry #${e.uid}`,
-                      keys: Array.isArray(e.key) ? e.key : [],
-                      secondaryKeys: Array.isArray(e.keysecondary) ? e.keysecondary : [],
-                      content: e.content || '',
-                      enabled: !e.disable,
-                      disable: !!e.disable,
-                      constant: !!e.constant,
-                      selective: e.selective !== false,
-                      selectiveLogic: e.selectiveLogic ?? 0,
-                      order: e.order ?? 100,
-                      position: e.position ?? 0,
-                      depth: e.depth ?? 4,
-                      role: e.role ?? null,
-                      probability: e.probability ?? 100,
-                      useProbability: e.useProbability !== false,
-                      sticky: e.sticky ?? 0,
-                      cooldown: e.cooldown ?? 0,
-                      delay: e.delay ?? 0,
-                      group: e.group || '',
-                      outlet,
-                      outletName: outlet ? (getEntryOutletName(e) || null) : null,
-                  });
-              }
-              return {
-                  bookName,
-                  displayName: getDisplayName(bookName),
-                  entries,
-                  notFound,
-                  truncated: rawUids.length > 20,
-              };
-          }
-          case 'ask_user': {
-              return { __ask_user: true, question: toolInput.question, context: toolInput.context };
-          }
-          case 'list_all_characters': {
-              const allChars = getAllCharacters().filter(c => c && c.avatar);
-              const wsIds = new Set(getWorkspaceCharacterEntities().map(e => e.id));
-              const lq = String(toolInput?.query || '').trim().toLowerCase();
-              const tagFilter = String(toolInput?.tag || '').trim().toLowerCase();
-
-              const filtered = allChars.filter(c => {
-                  const tags = getTagsForCharacter(c);
-                  if (tagFilter && !tags.some(t => t.toLowerCase() === tagFilter || t.toLowerCase().includes(tagFilter))) {
-                      return false;
-                  }
-                  if (lq) {
-                      const d = c.data || {};
-                      const hay = [
-                          c.name || '',
-                          c.avatar || '',
-                          tags.join(' '),
-                          String(d.description || c.description || '').slice(0, 800),
-                          String(d.creator_notes || c.creatorcomment || '').slice(0, 400),
-                      ].join(' ').toLowerCase();
-                      if (!hay.includes(lq)) return false;
-                  }
-                  return true;
-              });
-
-              const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
-              const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 30)));
-              const page = filtered.slice(offset, offset + limit);
-
-              return {
-                  total: filtered.length,
-                  offset,
-                  limit,
-                  hasMore: offset + page.length < filtered.length,
-                  characters: page.map(c => {
-                      const d = c.data || {};
-                      const tags = getTagsForCharacter(c);
-                      const { primary, extra } = getCharacterBoundLorebooks(c);
-                      const descLen = String(d.description || c.description || '').length;
-                      const persLen = String(d.personality || c.personality || '').length;
-                      const scenLen = String(d.scenario || c.scenario || '').length;
-                      const fmLen = String(d.first_mes || c.first_mes || '').length;
-                      return {
-                          name: c.name || '',
-                          avatar: c.avatar,
-                          tags,
-                          inWorkspace: wsIds.has(c.avatar),
-                          primaryLorebook: primary,
-                          extraLorebooks: extra,
-                          approxTokens: Math.ceil((descLen + persLen + scenLen + fmLen) / 3.5),
-                          fieldChars: { description: descLen, personality: persLen, scenario: scenLen, first_mes: fmLen },
-                      };
-                  }),
-              };
-          }
-          case 'get_card_fields':
-          case 'get_char_info': {
-              let charCtx = null;
-              if (toolInput?.character) {
-                  charCtx = resolveCharacterByName(toolInput.character, null, { allowGlobal: true });
-                  if (!charCtx) {
-                      return { error: `Character "${toolInput.character}" not found. Call list_all_characters to see installed cards.` };
-                  }
-              }
-              if (!charCtx) {
-                  charCtx = ctx.characters?.[ctx.characterId] || getWorkspaceCharacterEntities()[0]?.char || null;
-              }
-              if (!charCtx) return { error: 'No active or workspace character specified.' };
-
-              const requestedFields = Array.isArray(toolInput?.fields) && toolInput.fields.length
-                  ? toolInput.fields
-                  : ['description', 'personality', 'scenario'];
-              const { primary, extra } = getCharacterBoundLorebooks(charCtx);
-              const result = {
-                  name: charCtx.name || '',
-                  avatar: charCtx.avatar || '',
-                  bound_lorebooks: { primary, extra },
-              };
-              const d = charCtx.data || {};
-              for (const f of requestedFields) {
-                  if (f === 'tags') result.tags = getTagsForCharacter(charCtx);
-                  else if (f === 'lorebooks') result.lorebooks = { primary, extra };
-                  else if (f === 'alternate_greetings') {
-                      const arr = Array.isArray(d.alternate_greetings) ? d.alternate_greetings : [];
-                      result.alternate_greetings = arr.map((text, idx) => ({ index: idx + 1, text }));
-                  } else if (f === 'authors_note') {
-                      result.authors_note = getCharFieldValue(charCtx, 'authors_note');
-                  } else if (f === 'creator_notes') {
-                      result.creator_notes = d.creator_notes || charCtx.creator_notes || charCtx.creatorcomment || '';
-                  } else if (f === 'creator') {
-                      result.creator = d.creator || charCtx.creator || '';
-                  } else if (f === 'character_version') {
-                      result.character_version = d.character_version || charCtx.character_version || '';
-                  } else if (f === 'depth_prompt') {
-                      result.depth_prompt = d.extensions?.depth_prompt || null;
-                  } else {
-                      result[f] = d[f] ?? charCtx[f] ?? '';
-                  }
-              }
-              return result;
-          }
-          case 'get_chat_stats': {
-              const msgs = ctx.chat || [];
-              const userMsgs = msgs.filter(m => m.is_user);
-              const asMsgs = msgs.filter(m => !m.is_user);
-              const totalChars = msgs.reduce((s, m) => s + (m.mes || '').length, 0);
-              return {
-                  total_messages: msgs.length,
-                  user_messages: userMsgs.length,
-                  assistant_messages: asMsgs.length,
-                  approx_tokens: Math.ceil(totalChars / 3.5),
-                  first_message_index: 0,
-                  last_message_index: msgs.length - 1,
-                  char_name: ctx.name2 || 'Character',
-                  user_name: ctx.name1 || 'User',
-              };
-          }
-          case 'get_recent_messages': {
-              const msgs = ctx.chat || [];
-              const count = Math.min(toolInput.count ?? 10, 50);
-              const fromEnd = toolInput.from_end !== false;
-              const role = toolInput.role || 'all';
-              let filtered = msgs.map((m, i) => ({ ...m, _idx: i }));
-              if (role === 'user') filtered = filtered.filter(m => m.is_user);
-              if (role === 'assistant') filtered = filtered.filter(m => !m.is_user);
-              if (fromEnd) filtered = filtered.slice(-count);
-              else filtered = filtered.slice(0, count);
-              return {
-                  messages: filtered.map(m => ({
-                      index: m._idx,
-                      role: m.is_user ? 'user' : 'assistant',
-                      name: m.name || (m.is_user ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')),
-                      content: (m.mes || '').length > 600 ? m.mes.slice(0, 600) + '...[truncated]' : (m.mes || ''),
-                  })),
-                  note: 'Use "index" values in chat-changes proposals for precise targeting.',
-              };
-          }
-          case 'list_personas': {
-              return listPersonas();
-          }
-          case 'get_persona': {
-              return getPersona(toolInput?.persona || toolInput?.name || toolInput?.avatarId || null);
-          }
-          default: return { error: `Unknown tool: ${toolName}` };
+  /** "/pattern/flags" searches by regular expression; anything else is plain text. */
+  function parseSearchQuery(query) {
+      const regexMatch = query.match(/^\/(.+)\/([gimsuy]*)$/);
+      if (regexMatch) {
+          try { return { type: 'regex', re: new RegExp(regexMatch[1], regexMatch[2]) }; } catch (_) {}
       }
+      return { type: 'text', lq: query.toLowerCase() };
+  }
+
+  function readPreset(toolInput) {
+      return readPresetItems(getSessionPreset(getCurrentSession()), toolInput || {});
+  }
+
+  function getCardCraftGuide() {
+      return { guide: getCardCraftGuideText(getEffectiveSettings()) };
+  }
+
+  function searchChat(toolInput) {
+      const ctx = SillyTavern.getContext();
+      const msgs = ctx.chat || [];
+      let rawQueries = Array.isArray(toolInput.queries) ? toolInput.queries : (Array.isArray(toolInput.query) ? toolInput.query : [toolInput.query || '']);
+      const parsedQueries = rawQueries.map(q => parseSearchQuery(String(q)));
+      const role = toolInput.role || 'all';
+      const fromIdx = toolInput.from_index ?? 0;
+      const toIdx = toolInput.to_index ?? msgs.length - 1;
+      const maxResults = Math.min(toolInput.max_results ?? 10, 50);
+      const includeContent = toolInput.include_content !== false;
+      
+      const results = [];
+      for (let i = Math.max(0, fromIdx); i <= Math.min(msgs.length - 1, toIdx); i++) {
+          const m = msgs[i];
+          if (role === 'user' && !m.is_user) continue;
+          if (role === 'assistant' && m.is_user) continue;
+          const text = m.mes || '';
+          
+          let matched = false;
+          for (const pq of parsedQueries) {
+              if (pq.type === 'regex' && pq.re) {
+                  pq.re.lastIndex = 0;
+                  if (pq.re.test(text)) { matched = true; break; }
+              } else {
+                  if (text.toLowerCase().includes(pq.lq)) { matched = true; break; }
+                  const tokens = pq.lq.split(/\s+/).filter(Boolean);
+                  if (tokens.length > 1 && tokens.every(t => text.toLowerCase().includes(t))) { matched = true; break; }
+              }
+          }
+          
+          if (matched) {
+              const entry = { index: i, role: m.is_user ? 'user' : 'assistant', name: m.name || (m.is_user ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')) };
+              if (includeContent) entry.content = text.length > 500 ? text.slice(0, 500) + '...[truncated]' : text;
+              results.push(entry);
+              if (results.length >= maxResults) break;
+          }
+      }
+      return { found: results.length, results, note: `Use 'index' values in chat-changes proposals. Total messages searched: ${Math.min(msgs.length - 1, toIdx) - Math.max(0, fromIdx) + 1}` };
+  }
+
+  async function listLorebooks() {
+      const activeSet = new Set(getActiveLorebookNames());
+      const wsBooks = getWorkspaceLorebookNames();
+      const combined = [...new Set([...activeSet, ...wsBooks])];
+      const books = [];
+      for (const name of combined) {
+          const data = await fetchWorldInfoBook(name).catch(() => null);
+          const entries = data ? wiEntriesToArray(data) : [];
+          let enabledCount = 0, disabledCount = 0, constantCount = 0, outletCount = 0;
+          for (const e of entries) {
+              if (e.disable) disabledCount++;
+              else enabledCount++;
+              if (e.constant && !e.disable) constantCount++;
+              if (isEntryOutlet(e)) outletCount++;
+          }
+          books.push({
+              name,
+              displayName: getDisplayName(name),
+              source: activeSet.has(name) ? getBookSourceType(name) : 'workspace',
+              inWorkspace: wsBooks.includes(name),
+              entryCount: entries.length,
+              enabledCount,
+              disabledCount,
+              constantCount,
+              outletCount,
+          });
+      }
+      return {
+          books,
+          total: books.length,
+          note: 'Use list_all_lorebooks to discover unbound installed books, or list_lorebook_entries / search_lorebook_entries to inspect entries.',
+      };
+  }
+
+  async function listAllLorebooks(toolInput) {
+      let diskNames = getWorldNames();
+      if (!diskNames.length) {
+          try {
+              const res = await fetch('/api/worldinfo/list', {
+                  method: 'POST',
+                  headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+                  body: '{}',
+              });
+              if (res.ok) {
+                  const listData = await res.json();
+                  if (Array.isArray(listData)) diskNames = listData;
+              }
+          } catch (_) {}
+      }
+      const activeSet = new Set(getActiveLorebookNames());
+      const wsSet = new Set(getWorkspaceLorebookNames());
+      const allNames = [...new Set([...diskNames, ...activeSet, ...wsSet])].sort((a, b) => String(a).localeCompare(String(b)));
+
+      // Map bound characters for each lorebook
+      const boundByBook = new Map();
+      for (const c of getAllCharacters()) {
+          if (!c?.name) continue;
+          const { primary, extra } = getCharacterBoundLorebooks(c);
+          if (primary) {
+              if (!boundByBook.has(primary)) boundByBook.set(primary, []);
+              boundByBook.get(primary).push(`${c.name} (primary)`);
+          }
+          for (const ex of extra) {
+              if (!boundByBook.has(ex)) boundByBook.set(ex, []);
+              boundByBook.get(ex).push(`${c.name} (extra)`);
+          }
+      }
+
+      const lq = String(toolInput?.query || '').trim().toLowerCase();
+      const filtered = allNames.filter(n => !lq || String(n).toLowerCase().includes(lq) || getDisplayName(n).toLowerCase().includes(lq));
+      const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
+      const limit = Math.min(200, Math.max(1, Math.floor(Number(toolInput?.limit) || 50)));
+      const page = filtered.slice(offset, offset + limit);
+
+      return {
+          total: filtered.length,
+          offset,
+          limit,
+          hasMore: offset + page.length < filtered.length,
+          books: page.map(name => ({
+              name,
+              displayName: getDisplayName(name),
+              isActive: activeSet.has(name),
+              inWorkspace: wsSet.has(name),
+              boundCharacters: boundByBook.get(name) || [],
+          })),
+      };
+  }
+
+  async function listLorebookEntries(toolInput) {
+      const requested = String(toolInput?.book_name || '').trim();
+      const bookName = resolveBookName(requested);
+      if (!bookName) return { error: 'book_name is required. Call list_lorebooks or list_all_lorebooks first.' };
+      const data = await fetchWorldInfoBook(bookName).catch(() => null);
+      if (!data) return { error: `Lorebook "${requested}" not found.` };
+
+      const allEntries = wiEntriesToArray(data);
+      const filter = String(toolInput?.filter || 'all').toLowerCase();
+      let filtered = allEntries.filter(e => {
+          if (filter === 'enabled') return !e.disable;
+          if (filter === 'disabled') return !!e.disable;
+          if (filter === 'constant') return !!e.constant;
+          if (filter === 'outlet') return isEntryOutlet(e);
+          return true;
+      });
+
+      const sort = String(toolInput?.sort || 'order').toLowerCase();
+      if (sort === 'uid') {
+          filtered = [...filtered].sort((a, b) => Number(a.uid) - Number(b.uid));
+      } else if (sort === 'name') {
+          filtered = [...filtered].sort((a, b) => String(a.comment || '').localeCompare(String(b.comment || '')));
+      } else {
+          filtered = [...filtered].sort((a, b) => (Number(a.order ?? 100) - Number(b.order ?? 100)) || (Number(a.uid) - Number(b.uid)));
+      }
+
+      const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
+      const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 50)));
+      const previewChars = Math.min(300, Math.max(0, Math.floor(toolInput?.preview_chars ?? 100)));
+      const page = filtered.slice(offset, offset + limit);
+
+      return {
+          bookName,
+          displayName: getDisplayName(bookName),
+          total: allEntries.length,
+          filteredTotal: filtered.length,
+          offset,
+          limit,
+          hasMore: offset + page.length < filtered.length,
+          entries: page.map(e => {
+              const content = String(e.content || '');
+              const outlet = isEntryOutlet(e);
+              return {
+                  uid: e.uid,
+                  name: e.comment || `Entry #${e.uid}`,
+                  keys: Array.isArray(e.key) ? e.key : [],
+                  secondaryKeys: Array.isArray(e.keysecondary) ? e.keysecondary : [],
+                  enabled: !e.disable,
+                  constant: !!e.constant,
+                  outlet,
+                  outletName: outlet ? (getEntryOutletName(e) || null) : null,
+                  order: e.order ?? 100,
+                  position: e.position ?? 0,
+                  depth: e.depth ?? 4,
+                  probability: e.probability ?? 100,
+                  preview: previewChars > 0
+                      ? (content.length > previewChars ? content.slice(0, previewChars) + '…' : content)
+                      : '',
+                  charCount: content.length,
+              };
+          }),
+      };
+  }
+
+  async function searchLorebookEntries(toolInput) {
+      const targetBook = toolInput?.book_name ? String(toolInput.book_name).trim() : '';
+      const scopeBooks = [...new Set([...getActiveLorebookNames(), ...getWorkspaceLorebookNames()])];
+      const allKnown = [...new Set([...scopeBooks, ...getWorldNames()])];
+
+      let booksToSearch = scopeBooks;
+      if (targetBook) {
+          const matched = allKnown.filter(b => b.toLowerCase().includes(targetBook.toLowerCase()) || getDisplayName(b).toLowerCase().includes(targetBook.toLowerCase()));
+          booksToSearch = matched.length ? matched : [targetBook];
+      }
+
+      const rawQueries = Array.isArray(toolInput?.queries)
+          ? toolInput.queries
+          : (Array.isArray(toolInput?.query) ? toolInput.query : [toolInput?.query || '']);
+      const parsedQueries = rawQueries
+          .map(q => String(q || '').trim())
+          .filter(Boolean)
+          .map(parseSearchQuery);
+
+      const searchIn = toolInput?.search_in || 'all';
+      const filter = String(toolInput?.filter || 'all').toLowerCase();
+      const onlyConstant = !!toolInput?.only_constant || filter === 'constant';
+      const onlyOutlet = !!toolInput?.only_outlet || filter === 'outlet';
+      const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
+      const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 25)));
+      const snippetChars = Math.min(400, Math.max(40, Math.floor(Number(toolInput?.snippet_chars) || 160)));
+
+      const matches = [];
+      for (const bookName of booksToSearch) {
+          const data = await fetchWorldInfoBook(bookName).catch(() => null);
+          if (!data) continue;
+          for (const entry of wiEntriesToArray(data)) {
+              const entryOutlet = isEntryOutlet(entry);
+              if (onlyConstant && !entry.constant) continue;
+              if (onlyOutlet && !entryOutlet) continue;
+              if (filter === 'enabled' && entry.disable) continue;
+              if (filter === 'disabled' && !entry.disable) continue;
+
+              const name = String(entry.comment || '');
+              const keys = (Array.isArray(entry.key) ? entry.key : []).join(' ');
+              const secKeys = (Array.isArray(entry.keysecondary) ? entry.keysecondary : []).join(' ');
+              const allKeys = secKeys ? `${keys} ${secKeys}` : keys;
+              const text = String(entry.content || '');
+
+              let matched = parsedQueries.length === 0;
+              for (const pq of parsedQueries) {
+                  if (pq.type === 'regex' && pq.re) {
+                      pq.re.lastIndex = 0;
+                      if (searchIn === 'all') matched = pq.re.test(name) || pq.re.test(allKeys) || pq.re.test(text);
+                      else if (searchIn === 'name') matched = pq.re.test(name);
+                      else if (searchIn === 'keys') matched = pq.re.test(allKeys);
+                      else if (searchIn === 'content') matched = pq.re.test(text);
+                  } else {
+                      const lq = pq.lq;
+                      if (searchIn === 'all') matched = name.toLowerCase().includes(lq) || allKeys.toLowerCase().includes(lq) || text.toLowerCase().includes(lq);
+                      else if (searchIn === 'name') matched = name.toLowerCase().includes(lq);
+                      else if (searchIn === 'keys') matched = allKeys.toLowerCase().includes(lq);
+                      else if (searchIn === 'content') matched = text.toLowerCase().includes(lq);
+                  }
+                  if (matched) break;
+              }
+
+              if (matched) {
+                  matches.push({
+                      book: getDisplayName(bookName),
+                      worldName: bookName,
+                      uid: entry.uid,
+                      name: name || `Entry #${entry.uid}`,
+                      keys: Array.isArray(entry.key) ? entry.key : [],
+                      enabled: !entry.disable,
+                      disabled: !!entry.disable,
+                      constant: !!entry.constant,
+                      is_constant: !!entry.constant,
+                      outlet: entryOutlet,
+                      is_outlet: entryOutlet,
+                      outlet_name: entryOutlet ? (getEntryOutletName(entry) || null) : null,
+                      order: entry.order ?? 100,
+                      position: entry.position ?? 0,
+                      depth: entry.depth ?? 4,
+                      probability: entry.probability ?? 100,
+                      content_preview: text.length > snippetChars ? text.slice(0, snippetChars) + '…' : text,
+                      charCount: text.length,
+                  });
+              }
+          }
+      }
+
+      const page = matches.slice(offset, offset + limit);
+      return {
+          found: page.length,
+          totalMatches: matches.length,
+          offset,
+          limit,
+          hasMore: offset + page.length < matches.length,
+          results: page,
+      };
+  }
+
+  async function getLorebookEntries(toolInput) {
+      const requested = String(toolInput?.book_name || '').trim();
+      const bookName = resolveBookName(requested);
+      if (!bookName) return { error: 'book_name is required.' };
+      const rawUids = Array.isArray(toolInput?.uids) ? toolInput.uids : (toolInput?.uid !== undefined ? [toolInput.uid] : []);
+      if (!rawUids.length) return { error: 'uids array is required (max 20).' };
+      const cappedUids = rawUids.slice(0, 20);
+      const data = await fetchWorldInfoBook(bookName).catch(() => null);
+      if (!data) return { error: `Lorebook "${requested}" not found.` };
+
+      const allEntries = wiEntriesToArray(data);
+      const byUid = new Map(allEntries.map(e => [String(e.uid), e]));
+      const entries = [];
+      const notFound = [];
+      for (const u of cappedUids) {
+          const e = byUid.get(String(u));
+          if (!e) { notFound.push(u); continue; }
+          const outlet = isEntryOutlet(e);
+          entries.push({
+              uid: e.uid,
+              name: e.comment || `Entry #${e.uid}`,
+              keys: Array.isArray(e.key) ? e.key : [],
+              secondaryKeys: Array.isArray(e.keysecondary) ? e.keysecondary : [],
+              content: e.content || '',
+              enabled: !e.disable,
+              disable: !!e.disable,
+              constant: !!e.constant,
+              selective: e.selective !== false,
+              selectiveLogic: e.selectiveLogic ?? 0,
+              order: e.order ?? 100,
+              position: e.position ?? 0,
+              depth: e.depth ?? 4,
+              role: e.role ?? null,
+              probability: e.probability ?? 100,
+              useProbability: e.useProbability !== false,
+              sticky: e.sticky ?? 0,
+              cooldown: e.cooldown ?? 0,
+              delay: e.delay ?? 0,
+              group: e.group || '',
+              outlet,
+              outletName: outlet ? (getEntryOutletName(e) || null) : null,
+          });
+      }
+      return {
+          bookName,
+          displayName: getDisplayName(bookName),
+          entries,
+          notFound,
+          truncated: rawUids.length > 20,
+      };
+  }
+
+  function askUser(toolInput) {
+      return { __ask_user: true, question: toolInput.question, context: toolInput.context };
+  }
+
+  function listAllCharacters(toolInput) {
+      const allChars = getAllCharacters().filter(c => c && c.avatar);
+      const wsIds = new Set(getWorkspaceCharacterEntities().map(e => e.id));
+      const lq = String(toolInput?.query || '').trim().toLowerCase();
+      const tagFilter = String(toolInput?.tag || '').trim().toLowerCase();
+
+      const filtered = allChars.filter(c => {
+          const tags = getTagsForCharacter(c);
+          if (tagFilter && !tags.some(t => t.toLowerCase() === tagFilter || t.toLowerCase().includes(tagFilter))) {
+              return false;
+          }
+          if (lq) {
+              const d = c.data || {};
+              const hay = [
+                  c.name || '',
+                  c.avatar || '',
+                  tags.join(' '),
+                  String(d.description || c.description || '').slice(0, 800),
+                  String(d.creator_notes || c.creatorcomment || '').slice(0, 400),
+              ].join(' ').toLowerCase();
+              if (!hay.includes(lq)) return false;
+          }
+          return true;
+      });
+
+      const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
+      const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 30)));
+      const page = filtered.slice(offset, offset + limit);
+
+      return {
+          total: filtered.length,
+          offset,
+          limit,
+          hasMore: offset + page.length < filtered.length,
+          characters: page.map(c => {
+              const d = c.data || {};
+              const tags = getTagsForCharacter(c);
+              const { primary, extra } = getCharacterBoundLorebooks(c);
+              const descLen = String(d.description || c.description || '').length;
+              const persLen = String(d.personality || c.personality || '').length;
+              const scenLen = String(d.scenario || c.scenario || '').length;
+              const fmLen = String(d.first_mes || c.first_mes || '').length;
+              return {
+                  name: c.name || '',
+                  avatar: c.avatar,
+                  tags,
+                  inWorkspace: wsIds.has(c.avatar),
+                  primaryLorebook: primary,
+                  extraLorebooks: extra,
+                  approxTokens: Math.ceil((descLen + persLen + scenLen + fmLen) / 3.5),
+                  fieldChars: { description: descLen, personality: persLen, scenario: scenLen, first_mes: fmLen },
+              };
+          }),
+      };
+  }
+
+  function getCardFields(toolInput) {
+      const ctx = SillyTavern.getContext();
+      let charCtx = null;
+      if (toolInput?.character) {
+          charCtx = resolveCharacterByName(toolInput.character, null, { allowGlobal: true });
+          if (!charCtx) {
+              return { error: `Character "${toolInput.character}" not found. Call list_all_characters to see installed cards.` };
+          }
+      }
+      if (!charCtx) {
+          charCtx = ctx.characters?.[ctx.characterId] || getWorkspaceCharacterEntities()[0]?.char || null;
+      }
+      if (!charCtx) return { error: 'No active or workspace character specified.' };
+
+      const requestedFields = Array.isArray(toolInput?.fields) && toolInput.fields.length
+          ? toolInput.fields
+          : ['description', 'personality', 'scenario'];
+      const { primary, extra } = getCharacterBoundLorebooks(charCtx);
+      const result = {
+          name: charCtx.name || '',
+          avatar: charCtx.avatar || '',
+          bound_lorebooks: { primary, extra },
+      };
+      const d = charCtx.data || {};
+      for (const f of requestedFields) {
+          if (f === 'tags') result.tags = getTagsForCharacter(charCtx);
+          else if (f === 'lorebooks') result.lorebooks = { primary, extra };
+          else if (f === 'alternate_greetings') {
+              const arr = Array.isArray(d.alternate_greetings) ? d.alternate_greetings : [];
+              result.alternate_greetings = arr.map((text, idx) => ({ index: idx + 1, text }));
+          } else if (f === 'authors_note') {
+              result.authors_note = getCharFieldValue(charCtx, 'authors_note');
+          } else if (f === 'creator_notes') {
+              result.creator_notes = d.creator_notes || charCtx.creator_notes || charCtx.creatorcomment || '';
+          } else if (f === 'creator') {
+              result.creator = d.creator || charCtx.creator || '';
+          } else if (f === 'character_version') {
+              result.character_version = d.character_version || charCtx.character_version || '';
+          } else if (f === 'depth_prompt') {
+              result.depth_prompt = d.extensions?.depth_prompt || null;
+          } else {
+              result[f] = d[f] ?? charCtx[f] ?? '';
+          }
+      }
+      return result;
+  }
+
+  function getChatStats() {
+      const ctx = SillyTavern.getContext();
+      const msgs = ctx.chat || [];
+      const userMsgs = msgs.filter(m => m.is_user);
+      const asMsgs = msgs.filter(m => !m.is_user);
+      const totalChars = msgs.reduce((s, m) => s + (m.mes || '').length, 0);
+      return {
+          total_messages: msgs.length,
+          user_messages: userMsgs.length,
+          assistant_messages: asMsgs.length,
+          approx_tokens: Math.ceil(totalChars / 3.5),
+          first_message_index: 0,
+          last_message_index: msgs.length - 1,
+          char_name: ctx.name2 || 'Character',
+          user_name: ctx.name1 || 'User',
+      };
+  }
+
+  function getRecentMessages(toolInput) {
+      const ctx = SillyTavern.getContext();
+      const msgs = ctx.chat || [];
+      const count = Math.min(toolInput.count ?? 10, 50);
+      const fromEnd = toolInput.from_end !== false;
+      const role = toolInput.role || 'all';
+      let filtered = msgs.map((m, i) => ({ ...m, _idx: i }));
+      if (role === 'user') filtered = filtered.filter(m => m.is_user);
+      if (role === 'assistant') filtered = filtered.filter(m => !m.is_user);
+      if (fromEnd) filtered = filtered.slice(-count);
+      else filtered = filtered.slice(0, count);
+      return {
+          messages: filtered.map(m => ({
+              index: m._idx,
+              role: m.is_user ? 'user' : 'assistant',
+              name: m.name || (m.is_user ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')),
+              content: (m.mes || '').length > 600 ? m.mes.slice(0, 600) + '...[truncated]' : (m.mes || ''),
+          })),
+          note: 'Use "index" values in chat-changes proposals for precise targeting.',
+      };
+  }
+
+  function getPersonaDetails(toolInput) {
+      return getPersona(toolInput?.persona || toolInput?.name || toolInput?.avatarId || null);
+  }
+
+  /** Tool name -> handler. Older names stay as aliases, because saved conversations still use them. */
+  const TOOL_HANDLERS = {
+      read_preset: readPreset,
+      get_card_craft_guide: getCardCraftGuide,
+      search_chat: searchChat,
+      list_lorebooks: listLorebooks,
+      get_lorebooks: listLorebooks,
+      list_all_lorebooks: listAllLorebooks,
+      list_lorebook_entries: listLorebookEntries,
+      search_lorebook_entries: searchLorebookEntries,
+      search_lorebook_entry: searchLorebookEntries,
+      get_lorebook_entries: getLorebookEntries,
+      ask_user: askUser,
+      list_all_characters: listAllCharacters,
+      get_card_fields: getCardFields,
+      get_char_info: getCardFields,
+      get_chat_stats: getChatStats,
+      get_recent_messages: getRecentMessages,
+      list_personas: listPersonas,
+      get_persona: getPersonaDetails,
+  };
+
+  async function executeTool(toolName, toolInput) {
+      if (!Object.hasOwn(TOOL_HANDLERS, toolName)) return { error: `Unknown tool: ${toolName}` };
+      return TOOL_HANDLERS[toolName](toolInput);
   }
 
   function parseToolCallsFromText(text) {
@@ -14164,6 +14197,317 @@ ${scopeHtml}
     updateSessionOverrideIndicator: updateSessionOverrideIndicator,
     updateSettingsUI: updateSettingsUI
   });
+
+  function renderMarkdown(text) {
+      const codeBlocks = [];
+      let out = text.replace(/```(\w*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+          if (lang && lang.toLowerCase() === 'html') {
+              const id = `scp-hb-${state.htmlBlockCounter++}`;
+              state.htmlBlockRegistry.set(id, code.trim());
+              return `\x00H${id}\x00`;
+          }
+          const i = codeBlocks.length;
+          const escaped = code.trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+          codeBlocks.push(`<pre class="scp-code-block${lang ? ` lang-${lang}` : ''}"><code>${escaped}</code></pre>`);
+          return `\x00B${i}\x00`;
+      });
+
+      out = out.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      out = out.replace(/`([^`\n]+)`/g, '<code class="scp-inline-code">$1</code>');
+
+      const applyInline = (s) => {
+          let res = s;
+          res = res.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
+          res = res.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+          res = res.replace(/~~(.+?)~~/g, '<del>$1</del>');
+          res = res.replace(/\*([^<>*\n]+)\*/g, '<em>$1</em>');
+          return res;
+      };
+
+      const lines = out.split('\n');
+
+      const getULIndent = (l) => { const m = l.match(/^(\s*)[*\-+]\s+\S/); return m ? m[1].length : -1; };
+      const getOLIndent = (l) => { const m = l.match(/^(\s*)\d+\.\s+\S/); return m ? m[1].length : -1; };
+      const isListLine = (l) => getULIndent(l) >= 0 || getOLIndent(l) >= 0;
+
+      const buildNestedList = (listLines) => {
+          const stack = [];
+          let r = '';
+          const closeUntil = (targetIndent, targetType) => {
+              while (stack.length) {
+                  const top = stack[stack.length - 1];
+                  if (top.indent > targetIndent || (top.indent === targetIndent && top.type !== targetType)) {
+                      r += `</li></${top.type}>`;
+                      stack.pop();
+                  } else {
+                      break;
+                  }
+              }
+          };
+          for (let line of listLines) {
+              if (!line.trim()) continue;
+              if (!isListLine(line)) {
+                  r += `<br>${applyInline(line.trim())}`;
+                  continue;
+              }
+              const ulI = getULIndent(line);
+              const olI = getOLIndent(line);
+              const indent = ulI >= 0 ? ulI : olI;
+              const type = ulI >= 0 ? 'ul' : 'ol';
+              const cls = `scp-list${type === 'ol' ? ' scp-list-ol' : ''}`;
+              
+              let content = type === 'ul'
+                  ? line.replace(/^\s*[*\-+]\s+/, '')
+                  : line.replace(/^\s*\d+\.\s+/, '');
+              
+              content = applyInline(content);
+              closeUntil(indent, type);
+              
+              if (stack.length && stack[stack.length - 1].indent === indent && stack[stack.length - 1].type === type) {
+                  r += `</li><li>${content}`;
+              } else {
+                  r += `<${type} class="${cls}"><li>${content}`;
+                  stack.push({ indent, type });
+              }
+          }
+          while (stack.length) r += `</li></${stack.pop().type}>`;
+          return r;
+      };
+
+      const segs = [];
+      const pushBlock = (h) => segs.push({ t: 'block', h });
+      const pushInline = (h) => segs.push({ t: 'inline', h });
+
+      let listBuf = [];
+      let tableRows = [];
+      let bqLines = [];
+
+      const flushList = () => {
+          if (!listBuf.length) return;
+          pushBlock(buildNestedList(listBuf));
+          listBuf = [];
+      };
+      const flushTable = () => {
+          if (!tableRows.length) return;
+          pushBlock(`<div class="scp-table-wrap"><table class="scp-table"><tbody>${tableRows.join('')}</tbody></table></div>`);
+          tableRows = [];
+      };
+      const flushBq = () => {
+          if (!bqLines.length) return;
+          pushBlock(`<blockquote class="scp-blockquote">${bqLines.join('<br>')}</blockquote>`);
+          bqLines = [];
+      };
+
+      for (let i = 0; i < lines.length; i++) {
+          const line = lines[i];
+          const trimLine = line.trim();
+
+          if (/^(---+|\*\*\*+|___+)$/.test(trimLine)) {
+              flushList(); flushTable(); flushBq();
+              pushBlock('<hr class="scp-hr">');
+              continue;
+          }
+
+          const hm = line.match(/^(#{1,6})\s+(.+)/);
+          if (hm) {
+              flushList(); flushTable(); flushBq();
+              pushBlock(`<span class="scp-h${hm[1].length}">${applyInline(hm[2])}</span>`);
+              continue;
+          }
+
+          const bq = line.match(/^&gt;\s*(.*)/);
+          if (bq) { flushList(); flushTable(); bqLines.push(applyInline(bq[1])); continue; }
+
+          const tm = trimLine.match(/^\|(.*)\|$/);
+          if (tm) {
+              flushList(); flushBq();
+              if (/^[|\s\-:]+$/.test(trimLine)) continue;
+              const cells = tm[1].split('|').map(c => applyInline(c.trim()));
+              const tag = tableRows.length === 0 ? 'th' : 'td';
+              tableRows.push(`<tr>${cells.map(c => `<${tag}>${c}</${tag}>`).join('')}</tr>`);
+              continue;
+          }
+
+          if (isListLine(line)) {
+              flushTable(); flushBq();
+              listBuf.push(line);
+              continue;
+          }
+
+          if (listBuf.length > 0 && trimLine && /^\s+/.test(line)) {
+              listBuf.push(line);
+              continue;
+          }
+
+          if (!trimLine) {
+              let nextNonEmpty = '';
+              for (let j = i + 1; j < lines.length; j++) {
+                  if (lines[j].trim()) { nextNonEmpty = lines[j]; break; }
+              }
+              if (nextNonEmpty && isListLine(nextNonEmpty)) {
+                  listBuf.push('');
+              } else {
+                  flushList(); flushTable(); flushBq();
+                  pushInline('');
+              }
+              continue;
+          }
+
+          flushList(); flushTable(); flushBq();
+          pushInline(applyInline(line));
+      }
+      flushList(); flushTable(); flushBq();
+
+      let result = '';
+      for (let i = 0; i < segs.length; i++) {
+          const seg = segs[i];
+          if (seg.t === 'inline' && i > 0 && segs[i - 1].t === 'inline') result += '<br>';
+          result += seg.h;
+      }
+      out = result;
+
+      out = out.replace(/\x00H(scp-hb-\d+)\x00/g, (_, id) => `<div class="scp-html-block-ph" data-hbid="${id}"></div>`);
+      out = out.replace(/\x00B(\d+)\x00/g, (_, i) => codeBlocks[+i]);
+      out = out.replace(/\x00TC_(\d+)\x00/g, (_, i) => `<div class="scp-tool-call-ph" data-tcid="${i}"></div>`);
+      out = out.replace(/(<div class="scp-tool-call-ph"[^>]*><\/div>)(?:<br>|\s)*/g, '$1');
+
+      return out;
+  }
+
+  function prepareHtmlForIframe(code) {
+      const cs = `<script>(function(){
+function isTransparent(c){return !c||c==='transparent'||c==='rgba(0, 0, 0, 0)'||c==='rgba(0,0,0,0)';}
+function hasVisualBg(el){
+if(!el) return false;
+var cs=window.getComputedStyle(el);
+if(!isTransparent(cs.backgroundColor)) return true;
+if(cs.backgroundImage&&cs.backgroundImage!=='none') return true;
+return false;
+}
+function applyFallbackTheme(){
+var b=document.body,d=document.documentElement;
+var hasBg=false;
+if(hasVisualBg(d)||hasVisualBg(b)) hasBg=true;
+if(!hasBg){
+    var styled=document.querySelectorAll('[style]');
+    for(var i=0;i<styled.length;i++){if(hasVisualBg(styled[i])){hasBg=true;break;}}
+}
+if(!hasBg){
+    var styleText='';
+    var styleEls=document.querySelectorAll('style');
+    for(var j=0;j<styleEls.length;j++) styleText+=styleEls[j].textContent;
+    if(/(?:body|html|:root)\\s*\\{[^}]*background/i.test(styleText)) hasBg=true;
+}
+if(!hasBg){
+    b.style.backgroundColor='#ffffff';
+    b.style.color='#1a1a1a';
+    window.parent.postMessage({type:'scp-iframe-bg',hasBg:false},'*');
+} else {
+    window.parent.postMessage({type:'scp-iframe-bg',hasBg:true},'*');
+}
+}
+function sh(){var b=document.body,d=document.documentElement;var h=Math.max(b?b.scrollHeight:0,b?b.offsetHeight:0,d.scrollHeight,d.offsetHeight);window.parent.postMessage({type:'scp-iframe-h',h:h},'*');}
+window.addEventListener('load',function(){
+applyFallbackTheme();
+sh();setTimeout(sh,150);setTimeout(sh,500);
+if(window.ResizeObserver&&document.body){new ResizeObserver(sh).observe(document.body);}
+else{var t;try{new MutationObserver(function(){clearTimeout(t);t=setTimeout(sh,80);}).observe(document.documentElement,{childList:true,subtree:true,attributes:true,characterData:true});}catch(e){}}
+});
+window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:String(m)},'*');return true;};
+})();</script>`;
+      const hasHtml = /<html[\s>]/i.test(code);
+      if (hasHtml) {
+          return /<\/body>/i.test(code) ? code.replace(/<\/body>/i, cs + '</body>') : code + cs;
+      }
+      return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box}html,body{margin:0;padding:8px;font-family:system-ui,sans-serif;background:transparent}</style></head><body>${code}${cs}</body></html>`;
+  }
+
+  function createHTMLBlockEl(code) {
+      const wrap = document.createElement('div');
+      wrap.className = 'scp-html-block';
+
+      const toolbar = document.createElement('div');
+      toolbar.className = 'scp-html-block-toolbar';
+      const label = document.createElement('span');
+      label.className = 'scp-html-block-label';
+      label.textContent = 'HTML';
+      const previewBtn = document.createElement('button');
+      previewBtn.className = 'scp-html-block-btn active';
+      previewBtn.textContent = 'Preview';
+      const codeBtn = document.createElement('button');
+      codeBtn.className = 'scp-html-block-btn';
+      codeBtn.textContent = 'Code';
+      const copyBtn = document.createElement('button');
+      copyBtn.className = 'scp-html-block-btn';
+      copyBtn.textContent = 'Copy';
+      copyBtn.addEventListener('click', e => { e.stopPropagation(); copyText(code); });
+      toolbar.append(label, previewBtn, codeBtn, copyBtn);
+
+      const errorEl = document.createElement('div');
+      errorEl.className = 'scp-html-block-error';
+      errorEl.style.display = 'none';
+
+      const iframe = document.createElement('iframe');
+      iframe.className = 'scp-html-block-iframe';
+      iframe.setAttribute('sandbox', 'allow-scripts allow-forms');
+      iframe.setAttribute('referrerpolicy', 'no-referrer');
+      iframe.srcdoc = prepareHtmlForIframe(code);
+
+      const codePre = document.createElement('pre');
+      codePre.className = 'scp-code-block scp-html-block-code';
+      codePre.style.display = 'none';
+      codePre.textContent = code;
+
+      previewBtn.addEventListener('click', () => {
+          iframe.style.display = '';
+          codePre.style.display = 'none';
+          previewBtn.classList.add('active');
+          codeBtn.classList.remove('active');
+      });
+      codeBtn.addEventListener('click', () => {
+          iframe.style.display = 'none';
+          codePre.style.display = '';
+          codeBtn.classList.add('active');
+          previewBtn.classList.remove('active');
+      });
+
+      wrap.append(toolbar, errorEl, iframe, codePre);
+      return wrap;
+  }
+
+  function postProcessHTMLBlocks(el) {
+      el.querySelectorAll('.scp-html-block-ph').forEach(ph => {
+          const code = state.htmlBlockRegistry.get(ph.dataset.hbid);
+          if (code !== undefined) ph.replaceWith(createHTMLBlockEl(code));
+      });
+  }
+
+  function extractToolCallPlaceholders(text, startIndex = 0) {
+      let tcIndex = startIndex;
+      let result = text;
+      
+      result = result.replace(/```tool_call\n?([\s\S]*?)```/gi, (match, inner) => {
+          const blockTcs = parseToolCallsFromText(`\`\`\`tool_call\n${inner}\n\`\`\``);
+          let phs = '';
+          const count = Math.max(1, blockTcs.length);
+          for (let i = 0; i < count; i++) {
+              phs += `\x00TC_${tcIndex++}\x00`;
+          }
+          return phs;
+      });
+      
+      result = result.replace(/```tool_call\n?([\s\S]*)$/gi, (match, inner) => {
+          const blockTcs = parseToolCallsFromText(`\`\`\`tool_call\n${inner}\n\`\`\``);
+          let phs = '';
+          const count = Math.max(1, blockTcs.length);
+          for (let i = 0; i < count; i++) {
+              phs += `\x00TC_${tcIndex++}\x00`;
+          }
+          return phs;
+      });
+      
+      return { text: result, nextIndex: tcIndex };
+  }
 
   function renderLBHistoryContent(msg, contentEl) {
       contentEl.innerHTML = '';
@@ -16959,1283 +17303,6 @@ ${scopeHtml}
     viewLorebookEntries: viewLorebookEntries
   });
 
-  const FIELD_GROUPS = [
-      { title: 'Identity', fields: [
-          { key: 'name', label: 'Name' },
-          { key: 'tags', label: 'Tags' },
-          { key: 'description', label: 'Description', multiline: true },
-          { key: 'personality', label: 'Personality', multiline: true },
-      ]},
-      { title: 'Scene', fields: [
-          { key: 'scenario', label: 'Scenario', multiline: true },
-          { key: 'first_mes', label: 'First Message', multiline: true },
-          { key: 'mes_example', label: 'Example Dialogue', multiline: true },
-      ]},
-      { title: 'Advanced', fields: [
-          { key: 'system_prompt', label: 'Main Prompt Override', multiline: true },
-          { key: 'post_history_instructions', label: 'Post-History Instructions', multiline: true },
-          { key: 'creator_notes', label: 'Creator Notes', multiline: true },
-      ]},
-  ];
-
-  const OV_FIELDS = [
-      { key: 'tags', label: 'Tags' }, { key: 'description', label: 'Description' },
-      { key: 'personality', label: 'Personality' }, { key: 'scenario', label: 'Scenario' },
-      { key: 'first_mes', label: 'First Message' }, { key: 'mes_example', label: 'Example Dialogue' },
-      { key: 'authors_note', label: "Author's Note" }, { key: 'system_prompt', label: 'Main Prompt Override' },
-      { key: 'post_history_instructions', label: 'Post-History Instructions' },
-      { key: 'alternate_greetings', label: 'Alternate Greetings' },
-      { key: 'creator_notes', label: 'Creator Notes' },
-  ];
-
-  // ─── Module State ─────────────────────────────────────────────────────────────
-
-  let _selectedEntityId = null;
-  let _lastActiveTab = 'info';
-  let _lastScrollTop = 0;
-  let _currentIsDirty = false;
-  let _currentSaveFn = null;
-  let _charScope = 'session'; // 'session' | 'all'
-  let _charSearchQuery = '';
-
-  // ─── Helpers ──────────────────────────────────────────────────────────────────
-
-  function _showUnsavedDialog(onSave, onDiscard) {
-      const overlay = document.createElement('div');
-      overlay.className = 'scp-dialog-overlay';
-      overlay.style.zIndex = '2147483055';
-      overlay.innerHTML = `
-        <div class="scp-dialog-box">
-            <div class="scp-dialog-title">Unsaved Changes</div>
-            <div class="scp-dialog-msg">You have unsaved changes to character fields. What would you like to do?</div>
-            <div class="scp-dialog-btns">
-                <button class="scp-dialog-btn scp-dialog-cancel" id="_uc_cancel">Cancel</button>
-                <button class="scp-dialog-btn scp-dialog-cancel" id="_uc_discard" style="color:var(--scp-danger,#ff5c5c)">Discard</button>
-                <button class="scp-dialog-btn scp-dialog-ok" id="_uc_save">Save &amp; Exit</button>
-            </div>
-        </div>`;
-      document.body.appendChild(overlay);
-      requestAnimationFrame(() => overlay.classList.add('visible'));
-      const close = () => { overlay.classList.remove('visible'); setTimeout(() => overlay.remove(), 150); };
-      let _md = null;
-      overlay.addEventListener('mousedown', e => { _md = e.target; });
-      overlay.addEventListener('click', e => { if (e.target === overlay && _md === overlay) close(); });
-      overlay.querySelector('#_uc_cancel').addEventListener('click', () => close());
-      overlay.querySelector('#_uc_discard').addEventListener('click', () => { close(); onDiscard(); });
-      overlay.querySelector('#_uc_save').addEventListener('click', async () => { close(); await onSave(); });
-  }
-
-  function _getPersonaEntity() {
-      const ctx = SillyTavern.getContext();
-      const avatar = getActivePersonaId();
-      return { id: '__persona__', name: ctx.name1 || 'User', avatar: avatar || '', isPersona: true };
-  }
-
-  function _avatarUrl(entity) {
-      const ctx = SillyTavern.getContext();
-      try {
-          if (entity.isPersona) {
-              if (typeof ctx.getThumbnailUrl === 'function') return ctx.getThumbnailUrl('persona', entity.avatar);
-              return `/User Avatars/${entity.avatar}`;
-          }
-          if (typeof ctx.getThumbnailUrl === 'function') return ctx.getThumbnailUrl('avatar', entity.avatar);
-          return `/characters/${entity.avatar}`;
-      } catch (_) { return ''; }
-  }
-
-  async function _calcTotalTokens(entity) {
-      const apiMod = await Promise.resolve().then(function () { return api; });
-      let text = '';
-      if (entity.isPersona) {
-          text = getUserPersona();
-      } else {
-          const fields = ['description', 'personality', 'scenario', 'first_mes', 'mes_example', 'system_prompt', 'post_history_instructions'];
-          text = fields.map(f => String(getCharFieldValue(entity.char, f) || '')).join('\n');
-      }
-      return apiMod.estimateTokens(text);
-  }
-
-  // ─── List ─────────────────────────────────────────────────────────────────────
-
-  function _getCharWorkspaceMode(avatar) {
-      const ws = getEffectiveWorkspaceItems(getActiveSession(false));
-      const found = ws.find(it => it.type === 'character' && it.id === avatar);
-      return found ? found.mode : null;
-  }
-
-  function _buildCharListRow(entity, s) {
-      const row = document.createElement('div');
-      row.className = 'scp-char-row';
-      row.dataset.id = entity.id;
-
-      const avatarImg = document.createElement('img');
-      avatarImg.className = 'scp-char-row-avatar';
-      avatarImg.src = _avatarUrl(entity);
-      avatarImg.onerror = () => { avatarImg.style.visibility = 'hidden'; };
-
-      const name = document.createElement('span');
-      name.className = 'scp-char-row-name';
-      name.textContent = entity.name;
-
-      row.appendChild(avatarImg);
-      row.appendChild(name);
-
-      if (entity.isPersona) {
-          const lock = document.createElement('span');
-          lock.className = 'scp-char-row-lock';
-          lock.innerHTML = I.lock;
-          lock.title = 'Adding Persona to context is managed in global settings.';
-          row.appendChild(lock);
-      } else {
-          const wsMode = _getCharWorkspaceMode(entity.id);
-          const wsPill = document.createElement('button');
-          wsPill.type = 'button';
-          wsPill.className = `scp-mgr-ws-pill${wsMode ? ` scp-mgr-ws-pill--${wsMode}` : ''}`;
-          wsPill.textContent = wsMode === 'full' ? 'Full' : wsMode === 'index' ? 'Idx' : wsMode === 'muted' ? 'Mute' : '+ Sess';
-          wsPill.title = wsMode
-              ? `In session workspace (${wsMode}) — click to cycle Idx → Full → Remove`
-              : 'Add character to active session workspace (Index tier)';
-          wsPill.addEventListener('click', e => {
-              e.stopPropagation();
-              const sess = getCurrentSession();
-              const cur = _getCharWorkspaceMode(entity.id);
-              if (!cur) {
-                  attachWorkspaceItem(sess, { type: 'character', id: entity.id, label: entity.name, mode: 'index' });
-              } else if (cur === 'index') {
-                  setWorkspaceItemMode(sess, 'character', entity.id, 'full');
-              } else if (cur === 'full') {
-                  if (entity.isActiveChatChar) {
-                      setWorkspaceItemMode(sess, 'character', entity.id, 'index');
-                  } else {
-                      detachWorkspaceItem(sess, 'character', entity.id);
-                  }
-              } else {
-                  setWorkspaceItemMode(sess, 'character', entity.id, 'index');
-              }
-              renderContextPills();
-              _renderCharList();
-          });
-          row.appendChild(wsPill);
-      }
-
-      row.addEventListener('click', () => _selectEntity(entity));
-      return row;
-  }
-
-  function _selectEntity(entity) {
-      if (_selectedEntityId === entity.id) return;
-
-      const doSelect = () => {
-          _lastScrollTop = 0;
-          _selectedEntityId = entity.id;
-          document.querySelectorAll('#scp-char-list .scp-char-row').forEach(r => r.classList.toggle('selected', r.dataset.id === entity.id));
-          _renderCharDetail(entity);
-      };
-
-      if (_currentIsDirty && _currentSaveFn) {
-          _showUnsavedDialog(
-              async () => {
-                  const ok = await _currentSaveFn();
-                  if (ok !== false) doSelect();
-              },
-              () => doSelect()
-          );
-      } else {
-          doSelect();
-      }
-  }
-
-  function _renderCharList() {
-      const listEl = document.getElementById('scp-char-list');
-      if (!listEl) return;
-      listEl.innerHTML = '';
-      getSettings();
-      const personaEntity = _getPersonaEntity();
-
-      document.querySelectorAll('#scp-char-scope-tabs .scp-mgr-scope-btn').forEach(btn => {
-          btn.classList.toggle('active', btn.dataset.scope === _charScope);
-      });
-
-      const activeChatEnts = getActiveCharacterEntities();
-      const activeIds = new Set(activeChatEnts.map(e => e.id));
-      const allInstalled = getAllCharacters();
-      let charEntities = [];
-
-      if (_charScope === 'all') {
-          charEntities = allInstalled
-              .filter(c => c && c.avatar)
-              .map(c => ({
-                  id: c.avatar,
-                  name: c.name || c.avatar,
-                  avatar: c.avatar,
-                  char: c,
-                  isActiveChatChar: activeIds.has(c.avatar),
-              }));
-      } else {
-          const wsItems = getEffectiveWorkspaceItems(getActiveSession(false));
-          const seen = new Set();
-          for (const e of activeChatEnts) {
-              seen.add(e.id);
-              charEntities.push({ ...e, isActiveChatChar: true });
-          }
-          for (const it of wsItems) {
-              if (it.type !== 'character' || seen.has(it.id)) continue;
-              const ch = allInstalled.find(c => c?.avatar === it.id);
-              if (ch) {
-                  seen.add(it.id);
-                  charEntities.push({
-                      id: ch.avatar,
-                      name: ch.name || ch.avatar,
-                      avatar: ch.avatar,
-                      char: ch,
-                      isActiveChatChar: false,
-                  });
-              }
-          }
-      }
-
-      const q = _charSearchQuery.trim().toLowerCase();
-      const filteredChars = q
-          ? charEntities.filter(e => String(e.name || '').toLowerCase().includes(q) || String(e.id || '').toLowerCase().includes(q))
-          : charEntities;
-
-      const frag = document.createDocumentFragment();
-      if (!q || personaEntity.name.toLowerCase().includes(q)) {
-          frag.appendChild(_buildCharListRow(personaEntity));
-      }
-      filteredChars.forEach(ent => frag.appendChild(_buildCharListRow(ent)));
-      listEl.appendChild(frag);
-
-      if (!filteredChars.length) {
-          const empty = document.createElement('div');
-          empty.className = 'scp-char-list-empty';
-          empty.textContent = q
-              ? 'No characters match your filter.'
-              : (_charScope === 'session' ? 'No characters in session. Switch to "All Cards" to browse all installed cards.' : 'No installed characters found.');
-          listEl.appendChild(empty);
-      }
-
-      const allEntities = [personaEntity, ...filteredChars];
-      const lastEntity = _selectedEntityId ? allEntities.find(e => e.id === _selectedEntityId) : null;
-      if (lastEntity || allEntities[0]) {
-          const target = lastEntity || allEntities[0];
-          if (_selectedEntityId === target.id) {
-              document.querySelectorAll('#scp-char-list .scp-char-row').forEach(r => r.classList.toggle('selected', r.dataset.id === target.id));
-          } else {
-              _selectEntity(target);
-          }
-      }
-  }
-
-  // ─── Banner ───────────────────────────────────────────────────────────────────
-
-  function _buildBanner(entity) {
-      const banner = document.createElement('div');
-      banner.className = 'scp-char-banner';
-      banner.style.setProperty('--scp-char-banner-img', `url("${_avatarUrl(entity)}")`);
-
-      const avatar = document.createElement('img');
-      avatar.className = 'scp-char-banner-avatar';
-      avatar.src = _avatarUrl(entity);
-      avatar.onerror = () => { avatar.style.visibility = 'hidden'; };
-
-      const info = document.createElement('div');
-      info.className = 'scp-char-banner-info';
-      const nameEl = document.createElement('div');
-      nameEl.className = 'scp-char-banner-name';
-      nameEl.textContent = entity.name;
-      const tokenEl = document.createElement('div');
-      tokenEl.className = 'scp-char-banner-tokens';
-      tokenEl.textContent = '~… tkns total';
-      info.appendChild(nameEl);
-      info.appendChild(tokenEl);
-
-      banner.appendChild(avatar);
-      banner.appendChild(info);
-
-      _calcTotalTokens(entity).then(n => { if (tokenEl.isConnected) tokenEl.textContent = `~${n} tkns total`; });
-
-      return banner;
-  }
-
-  // ─── Field Row ────────────────────────────────────────────────────────────────
-
-  function _buildFieldRow(fieldDef, getValueFn, onDirtyFn) {
-      const row = document.createElement('div');
-      row.className = 'scp-char-field-row';
-
-      const labelRow = document.createElement('div');
-      labelRow.className = 'scp-char-field-label-row';
-      const label = document.createElement('span');
-      label.className = 'scp-char-field-label';
-      label.textContent = fieldDef.label;
-      const tokenSpan = document.createElement('span');
-      tokenSpan.className = 'scp-char-field-tokens';
-      labelRow.appendChild(label);
-      labelRow.appendChild(tokenSpan);
-      row.appendChild(labelRow);
-
-      const initialVal = String(getValueFn() || '');
-      const input = document.createElement(fieldDef.multiline ? 'textarea' : 'input');
-      if (fieldDef.multiline) { input.rows = 5; input.className = 'scp-char-field-textarea'; }
-      else { input.type = 'text'; input.className = 'scp-char-field-input'; }
-      input.value = initialVal;
-      row.appendChild(input);
-
-      const triggerExactCalc = async (text) => {
-          try {
-              const apiMod = await Promise.resolve().then(function () { return api; });
-              const n = await apiMod.estimateTokens(text);
-              if (tokenSpan.isConnected) tokenSpan.textContent = `[~${n} tkns]`;
-          } catch (e) {
-              if (tokenSpan.isConnected) tokenSpan.textContent = `[Error]`;
-          }
-      };
-
-      triggerExactCalc(initialVal);
-
-      let debounceId = null;
-      input.addEventListener('input', () => {
-          tokenSpan.textContent = `[...]`;
-          if (onDirtyFn) onDirtyFn(input.value, initialVal);
-          clearTimeout(debounceId);
-          debounceId = setTimeout(() => triggerExactCalc(input.value), 600);
-      });
-
-      return row;
-  }
-
-  // ─── Current Info Tab ─────────────────────────────────────────────────────────
-
-  function _buildCurrentInfoTab(entity, saveBtn, revertBtn) {
-      const pane = document.createElement('div');
-      pane.className = 'scp-char-pane scp-char-pane-info';
-
-      const groups = entity.isPersona
-          ? [{ title: 'Identity', fields: [{ key: 'user_persona', label: 'Persona Description', multiline: true }] }]
-          : FIELD_GROUPS;
-      const charRef = entity.isPersona ? null : entity.char;
-      const dirty = {};
-
-      const initialGreetings = !entity.isPersona && Array.isArray(charRef?.data?.alternate_greetings)
-          ? [...charRef.data.alternate_greetings]
-          : [];
-      let draftGreetings = [...initialGreetings];
-      let greetingsDirty = false;
-
-      const updateBtns = () => {
-          const has = Object.keys(dirty).length > 0 || greetingsDirty;
-          saveBtn.disabled = !has;
-          revertBtn.disabled = !has;
-          saveBtn.style.opacity = has ? '1' : '0.4';
-          revertBtn.style.opacity = has ? '1' : '0.4';
-          _currentIsDirty = has;
-      };
-
-      const personaNotesInfo = entity.isPersona ? getPersonaScenarioNotes(entity.avatar || null) : null;
-      const showScenarioNotesSection = entity.isPersona && (supportsPersonaScenarioNotes() || (personaNotesInfo?.notes?.length || 0) > 0);
-
-      groups.forEach(group => {
-          const section = document.createElement('div');
-          section.className = 'scp-char-section';
-          const h = document.createElement('div');
-          h.className = 'scp-char-section-title';
-          h.textContent = entity.isPersona && showScenarioNotesSection ? 'Base Persona' : group.title;
-          section.appendChild(h);
-          group.fields.forEach(f => {
-              const getFieldFn = () => {
-                  if (entity.isPersona && f.key === 'user_persona') {
-                      const info = getPersonaScenarioNotes(entity.avatar || null);
-                      if (info.baseDescription || info.notes.length > 0) return info.baseDescription;
-                      return getUserPersona();
-                  }
-                  return getCharFieldValue(charRef, f.key);
-              };
-              section.appendChild(_buildFieldRow(f, getFieldFn, (val, initialVal) => {
-                  if (val === initialVal) delete dirty[f.key];
-                  else dirty[f.key] = val;
-                  updateBtns();
-              }));
-          });
-          pane.appendChild(section);
-      });
-
-      if (showScenarioNotesSection) {
-          const snSection = document.createElement('div');
-          snSection.className = 'scp-char-section';
-          const snHeader = document.createElement('div');
-          snHeader.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;gap:8px;';
-          const snTitle = document.createElement('div');
-          snTitle.className = 'scp-char-section-title';
-          snTitle.style.marginBottom = '0';
-          const addNoteBtn = document.createElement('button');
-          addNoteBtn.type = 'button';
-          addNoteBtn.className = 'scp-action-btn';
-          addNoteBtn.innerHTML = `${I.plus}<span>Add Scenario Note</span>`;
-          snHeader.append(snTitle, addNoteBtn);
-          snSection.appendChild(snHeader);
-
-          const snHint = document.createElement('div');
-          snHint.style.cssText = 'font-size:11px;color:var(--scp-text-muted);margin-bottom:8px;';
-          snHint.textContent = `Check notes to activate them for the current character/group (${personaNotesInfo?.scopeKey || '__default__'}).`;
-          snSection.appendChild(snHint);
-
-          const snList = document.createElement('div');
-          snList.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
-          snSection.appendChild(snList);
-
-          const renderNotes = () => {
-              const fresh = getPersonaScenarioNotes(entity.avatar || null);
-              snTitle.textContent = `Scenario Notes (${fresh.activeNotes.length}/${fresh.notes.length} active)`;
-              snList.innerHTML = '';
-              if (!fresh.notes.length) {
-                  const empty = document.createElement('div');
-                  empty.style.cssText = 'font-size:11px;color:var(--scp-text-muted);font-style:italic;';
-                  empty.textContent = 'No Scenario Notes yet. Add one for route-, alternate-greeting-, or character-specific persona details.';
-                  snList.appendChild(empty);
-                  return;
-              }
-              for (const note of fresh.notes) {
-                  const cardRow = document.createElement('div');
-                  cardRow.className = 'scp-char-field-row';
-                  const top = document.createElement('div');
-                  top.className = 'scp-char-field-label-row';
-
-                  const leftWrap = document.createElement('label');
-                  leftWrap.style.cssText = 'display:flex;align-items:center;gap:6px;cursor:pointer;flex:1;min-width:0;';
-                  const toggleCb = document.createElement('input');
-                  toggleCb.type = 'checkbox';
-                  toggleCb.checked = !!note.isActive;
-                  toggleCb.title = 'Toggle active for current character/group';
-                  toggleCb.addEventListener('change', async () => {
-                      await editPersona(entity.avatar || null, [{ op: 'set_scenario_note_active', id: note.id, active: toggleCb.checked }]);
-                      renderNotes();
-                  });
-
-                  const nameInp = document.createElement('input');
-                  nameInp.type = 'text';
-                  nameInp.className = 'scp-char-field-input';
-                  nameInp.style.cssText = 'flex:1;min-width:0;padding:3px 7px;font-size:12px;';
-                  nameInp.value = note.name;
-                  leftWrap.append(toggleCb, nameInp);
-
-                  const ctrls = document.createElement('div');
-                  ctrls.style.cssText = 'display:flex;gap:4px;flex-shrink:0;';
-
-                  const saveNoteBtn = document.createElement('button');
-                  saveNoteBtn.type = 'button';
-                  saveNoteBtn.className = 'scp-prop-mini-btn';
-                  saveNoteBtn.textContent = 'Save';
-                  saveNoteBtn.title = 'Save Scenario Note changes';
-
-                  const delNoteBtn = document.createElement('button');
-                  delNoteBtn.type = 'button';
-                  delNoteBtn.className = 'scp-prop-mini-btn';
-                  delNoteBtn.textContent = '✕';
-                  delNoteBtn.title = 'Delete Scenario Note';
-                  delNoteBtn.addEventListener('click', async () => {
-                      await editPersona(entity.avatar || null, [{ op: 'delete_scenario_note', id: note.id }]);
-                      toastr.info(`Deleted Scenario Note "${note.name}".`, EXT_DISPLAY);
-                      renderNotes();
-                  });
-
-                  ctrls.append(saveNoteBtn, delNoteBtn);
-                  top.append(leftWrap, ctrls);
-
-                  const ta = document.createElement('textarea');
-                  ta.rows = 3;
-                  ta.className = 'scp-char-field-textarea';
-                  ta.value = note.description;
-
-                  saveNoteBtn.addEventListener('click', async () => {
-                      const nextName = nameInp.value.trim() || note.name;
-                      const res = await editPersona(entity.avatar || null, [{
-                          op: 'edit_scenario_note',
-                          id: note.id,
-                          new_name: nextName,
-                          description: ta.value,
-                      }]);
-                      if (res.failed.length) {
-                          toastr.error(res.failed[0].error || 'Failed to save Scenario Note', EXT_DISPLAY);
-                      } else {
-                          toastr.success(`Saved Scenario Note "${nextName}".`, EXT_DISPLAY);
-                          renderNotes();
-                      }
-                  });
-
-                  cardRow.append(top, ta);
-                  snList.appendChild(cardRow);
-              }
-          };
-
-          addNoteBtn.addEventListener('click', async () => {
-              const fresh = getPersonaScenarioNotes(entity.avatar || null);
-              const defaultName = `Scenario Note ${fresh.notes.length + 1}`;
-              const res = await editPersona(entity.avatar || null, [{
-                  op: 'add_scenario_note',
-                  name: defaultName,
-                  description: '',
-                  activate: true,
-              }]);
-              if (res.failed.length) {
-                  toastr.error(res.failed[0].error || 'Failed to add Scenario Note', EXT_DISPLAY);
-              } else {
-                  renderNotes();
-              }
-          });
-
-          renderNotes();
-          pane.appendChild(snSection);
-      }
-
-      // Dedicated Alternate Greetings list editor for character cards
-      if (!entity.isPersona) {
-          const agSection = document.createElement('div');
-          agSection.className = 'scp-char-section';
-          const agHeader = document.createElement('div');
-          agHeader.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;';
-          const agTitle = document.createElement('div');
-          agTitle.className = 'scp-char-section-title';
-          agTitle.style.marginBottom = '0';
-          const addBtn = document.createElement('button');
-          addBtn.type = 'button';
-          addBtn.className = 'scp-action-btn';
-          addBtn.innerHTML = `${I.plus}<span>Add Greeting</span>`;
-          agHeader.append(agTitle, addBtn);
-          agSection.appendChild(agHeader);
-
-          const agList = document.createElement('div');
-          agList.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
-          agSection.appendChild(agList);
-
-          const markGreetingsDirty = () => {
-              greetingsDirty = JSON.stringify(draftGreetings) !== JSON.stringify(initialGreetings);
-              updateBtns();
-          };
-
-          const renderGreetings = () => {
-              agTitle.textContent = `Alternate Greetings (${draftGreetings.length})`;
-              agList.innerHTML = '';
-              if (!draftGreetings.length) {
-                  const empty = document.createElement('div');
-                  empty.style.cssText = 'font-size:11px;color:var(--scp-text-muted);font-style:italic;';
-                  empty.textContent = 'No alternate greetings yet.';
-                  agList.appendChild(empty);
-                  return;
-              }
-              draftGreetings.forEach((text, idx) => {
-                  const cardRow = document.createElement('div');
-                  cardRow.className = 'scp-char-field-row';
-                  const top = document.createElement('div');
-                  top.className = 'scp-char-field-label-row';
-                  const lbl = document.createElement('span');
-                  lbl.className = 'scp-char-field-label';
-                  lbl.textContent = `Greeting #${idx + 1}`;
-                  const ctrls = document.createElement('div');
-                  ctrls.style.cssText = 'display:flex;gap:4px;';
-
-                  const mkMini = (txt, title, disabled, onClick) => {
-                      const b = document.createElement('button');
-                      b.type = 'button';
-                      b.className = 'scp-prop-mini-btn';
-                      b.textContent = txt;
-                      b.title = title;
-                      b.disabled = disabled;
-                      b.addEventListener('click', onClick);
-                      return b;
-                  };
-                  ctrls.append(
-                      mkMini('↑', 'Move up', idx === 0, () => {
-                          [draftGreetings[idx - 1], draftGreetings[idx]] = [draftGreetings[idx], draftGreetings[idx - 1]];
-                          markGreetingsDirty(); renderGreetings();
-                      }),
-                      mkMini('↓', 'Move down', idx === draftGreetings.length - 1, () => {
-                          [draftGreetings[idx + 1], draftGreetings[idx]] = [draftGreetings[idx], draftGreetings[idx + 1]];
-                          markGreetingsDirty(); renderGreetings();
-                      }),
-                      mkMini('✕', 'Remove greeting', false, () => {
-                          draftGreetings.splice(idx, 1);
-                          markGreetingsDirty(); renderGreetings();
-                      }),
-                  );
-                  top.append(lbl, ctrls);
-
-                  const ta = document.createElement('textarea');
-                  ta.rows = 3;
-                  ta.className = 'scp-char-field-textarea';
-                  ta.value = text;
-                  ta.addEventListener('input', () => {
-                      draftGreetings[idx] = ta.value;
-                      markGreetingsDirty();
-                  });
-
-                  cardRow.append(top, ta);
-                  agList.appendChild(cardRow);
-              });
-          };
-
-          addBtn.addEventListener('click', () => {
-              draftGreetings.push('');
-              markGreetingsDirty();
-              renderGreetings();
-          });
-          renderGreetings();
-          pane.appendChild(agSection);
-      }
-
-      // Expose save function at module level for close dialog
-      _currentSaveFn = async () => {
-          if (!Object.keys(dirty).length && !greetingsDirty) return true;
-          const origLabel = saveBtn.innerHTML;
-          saveBtn.disabled = true;
-          saveBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i><span>Saving…</span>`;
-          try {
-              if (entity.isPersona) {
-                  if (dirty.user_persona !== undefined) {
-                      const res = await editPersona(entity.avatar || null, [{ op: 'set_description', description: dirty.user_persona }]);
-                      if (res.failed.length) throw new Error(res.failed[0].error || 'Failed to save persona');
-                      delete dirty.user_persona;
-                  }
-              } else {
-                  const ops = [];
-                  for (const [key, val] of Object.entries(dirty)) {
-                      if (key === 'name') ops.push({ field: 'name', action: 'rename_character', value: val });
-                      else if (key === 'tags') ops.push({ field: 'tags', action: 'set_tags', tags: String(val || '').split(',').map(s => s.trim()).filter(Boolean) });
-                      else ops.push({ field: key, action: 'overwrite', value: val });
-                  }
-                  if (greetingsDirty) {
-                      ops.push({ field: 'alternate_greetings', action: 'set_all_greetings', value: [...draftGreetings] });
-                  }
-                  const res = await applyCardOpsEngine(charRef, ops);
-                  if (res.failed.length) {
-                      throw new Error(res.failed.map(f => f.error).join('; '));
-                  }
-                  for (const key of Object.keys(dirty)) delete dirty[key];
-                  greetingsDirty = false;
-              }
-              _currentIsDirty = false;
-              toastr.success('Saved.', EXT_DISPLAY);
-              _renderCharDetail(entity);
-              return true;
-          } catch (e) {
-              toastr.error(`Failed: ${e.message}`, EXT_DISPLAY);
-              saveBtn.innerHTML = origLabel;
-              updateBtns();
-              return false;
-          }
-      };
-
-      saveBtn.addEventListener('click', async () => {
-          if (saveBtn.disabled) return;
-          await _currentSaveFn();
-      });
-
-      revertBtn.addEventListener('click', () => {
-          for (const key of Object.keys(dirty)) delete dirty[key];
-          draftGreetings = [...initialGreetings];
-          greetingsDirty = false;
-          _currentIsDirty = false;
-          _renderCharDetail(entity);
-      });
-
-      return pane;
-  }
-
-  // ─── Overrides Tab ────────────────────────────────────────────────────────────
-
-  function _buildOverrideRow(entity, fieldDef) {
-      const row = document.createElement('div');
-      row.className = 'scp-char-ov-row';
-
-      const label = document.createElement('label');
-      label.className = 'scp-sp-check';
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      const span = document.createElement('span');
-      span.textContent = fieldDef.label;
-      label.appendChild(cb);
-      label.appendChild(span);
-
-      const resetBtn = document.createElement('button');
-      resetBtn.className = 'scp-sp-ov-clear';
-      resetBtn.title = 'Clear override';
-      resetBtn.textContent = '↺';
-
-      const refresh = () => {
-          const s = getSettings();
-          let ov = getCharFieldOverride(s, entity.id, fieldDef.key);
-          const globalDefault = getEffectiveCharField(s, fieldDef.key);
-          
-          if (ov !== undefined && ov === globalDefault) {
-              setCharFieldOverride(s, entity.id, fieldDef.key, undefined);
-              saveSettings();
-              ov = undefined;
-          }
-          
-          const hasOv = ov !== undefined;
-          cb.checked = hasOv ? ov : globalDefault;
-          row.classList.toggle('scp-char-ov-row-active', hasOv);
-          resetBtn.disabled = !hasOv;
-          resetBtn.classList.toggle('active', hasOv);
-      };
-      refresh();
-      
-      row._refreshOverride = refresh;
-
-      cb.addEventListener('change', () => {
-          const s = getSettings();
-          const globalDefault = getEffectiveCharField(s, fieldDef.key);
-          if (cb.checked === globalDefault) {
-              setCharFieldOverride(s, entity.id, fieldDef.key, undefined);
-          } else {
-              setCharFieldOverride(s, entity.id, fieldDef.key, cb.checked);
-          }
-          saveSettings();
-          refresh();
-      });
-
-      resetBtn.addEventListener('click', () => {
-          setCharFieldOverride(getSettings(), entity.id, fieldDef.key, undefined);
-          saveSettings();
-          refresh();
-      });
-
-      row.appendChild(label);
-      row.appendChild(resetBtn);
-      return row;
-  }
-
-  function _buildOverridesTab(entity) {
-      const pane = document.createElement('div');
-      pane.className = 'scp-char-pane scp-char-pane-overrides';
-
-      const hint = document.createElement('div');
-      hint.className = 'scp-char-ov-hint';
-      hint.textContent = `Override which fields of ${entity.name} are sent to AI context. Unchecked falls back to global settings.`;
-      pane.appendChild(hint);
-
-      OV_FIELDS.forEach(f => pane.appendChild(_buildOverrideRow(entity, f)));
-      return pane;
-  }
-
-  // ─── Detail Panel ─────────────────────────────────────────────────────────────
-
-  function _renderCharDetail(entity) {
-      const main = document.getElementById('scp-char-main');
-      if (!main) return;
-      main.innerHTML = '';
-
-      // Reset dirty state for new entity render
-      _currentIsDirty = false;
-      _currentSaveFn = null;
-
-      const banner = _buildBanner(entity);
-      main.appendChild(banner);
-
-      // Action buttons in banner top-right
-      const bannerActions = document.createElement('div');
-      bannerActions.className = 'scp-char-banner-actions';
-
-      const saveBtn = document.createElement('button');
-      saveBtn.className = 'scp-action-btn scp-char-banner-save-btn';
-      saveBtn.innerHTML = `${I.check}<span>Save</span>`;
-      saveBtn.disabled = true;
-      saveBtn.style.opacity = '0.4';
-
-      const revertBtn = document.createElement('button');
-      revertBtn.className = 'scp-action-btn';
-      revertBtn.innerHTML = `${I.x}<span>Revert</span>`;
-      revertBtn.disabled = true;
-      revertBtn.style.opacity = '0.4';
-
-      bannerActions.appendChild(saveBtn);
-      bannerActions.appendChild(revertBtn);
-
-      const backupResourceKey = entity.isPersona
-          ? (entity.avatar ? `persona:${entity.avatar}` : null)
-          : (entity.char?.avatar ? `card:${entity.char.avatar}` : null);
-      if (backupResourceKey) {
-          const backups = listBackups(backupResourceKey);
-          if (backups.length) {
-              const bkSel = document.createElement('select');
-              bkSel.className = 'scp-sp-select';
-              bkSel.style.cssText = 'font-size:11px;max-width:130px;padding:3px 6px;';
-              bkSel.title = entity.isPersona ? 'Restore a pre-edit backup of this persona' : 'Restore a pre-edit backup of this character card';
-              const ph = document.createElement('option');
-              ph.value = '';
-              ph.textContent = `↺ Backups (${backups.length})`;
-              bkSel.appendChild(ph);
-              for (const b of backups) {
-                  const o = document.createElement('option');
-                  o.value = b.id;
-                  const ts = new Date(b.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-                  o.textContent = `${ts} — ${b.label.slice(0, 32)}`;
-                  bkSel.appendChild(o);
-              }
-              bkSel.addEventListener('change', async () => {
-                  const bId = bkSel.value;
-                  if (!bId) return;
-                  bkSel.disabled = true;
-                  const ok = entity.isPersona
-                      ? await undoPersonaEdit(entity.avatar, bId)
-                      : await undoCardEdit(entity.char, bId);
-                  bkSel.disabled = false;
-                  bkSel.value = '';
-                  if (ok) {
-                      toastr.success(entity.isPersona ? 'Persona restored from backup.' : 'Character restored from backup.', EXT_DISPLAY);
-                      _renderCharDetail(entity);
-                  } else {
-                      toastr.error('Failed to restore backup.', EXT_DISPLAY);
-                  }
-              });
-              bannerActions.appendChild(bkSel);
-          }
-      }
-
-      banner.appendChild(bannerActions);
-
-      const tabs = document.createElement('div');
-      tabs.className = 'scp-char-tabs';
-      const tabInfo = document.createElement('button');
-      tabInfo.className = 'scp-char-tab active';
-      tabInfo.textContent = 'Current Info';
-      const tabOv = document.createElement('button');
-      tabOv.className = 'scp-char-tab';
-      tabOv.textContent = 'Overrides';
-      tabOv.disabled = entity.isPersona;
-      tabs.appendChild(tabInfo);
-      tabs.appendChild(tabOv);
-      main.appendChild(tabs);
-
-      const paneInfo = _buildCurrentInfoTab(entity, saveBtn, revertBtn);
-      const paneOv = entity.isPersona ? null : _buildOverridesTab(entity);
-      main.appendChild(paneInfo);
-      if (paneOv) { paneOv.style.display = 'none'; main.appendChild(paneOv); }
-
-      const showInfoTab = () => {
-          tabInfo.classList.add('active'); tabOv.classList.remove('active');
-          paneInfo.style.display = ''; if (paneOv) paneOv.style.display = 'none';
-          bannerActions.style.display = 'flex';
-          _lastActiveTab = 'info';
-      };
-      const showOvTab = () => {
-          if (entity.isPersona) return;
-          tabOv.classList.add('active'); tabInfo.classList.remove('active');
-          paneInfo.style.display = 'none'; paneOv.style.display = '';
-          bannerActions.style.display = 'none';
-          _lastActiveTab = 'overrides';
-      };
-
-      tabInfo.addEventListener('click', showInfoTab);
-      tabOv.addEventListener('click', showOvTab);
-
-      // Restore last active tab
-      if (_lastActiveTab === 'overrides' && !entity.isPersona) {
-          showOvTab();
-      }
-
-      // Restore scroll position after layout
-      requestAnimationFrame(() => { main.scrollTop = _lastScrollTop; });
-  }
-
-  // ─── Public API ───────────────────────────────────────────────────────────────
-
-  function openCharacterManager() {
-      const overlay = document.getElementById('scp-char-overlay');
-      if (!overlay) return;
-
-      // Move panel inside copilot window for inline display
-      const win = document.getElementById('scp-window');
-      if (win && overlay.parentElement !== win) {
-          win.appendChild(overlay);
-      }
-
-      applyCustomTheme(getSettings().customTheme || THEME_PRESETS.default);
-      _renderCharList();
-      overlay.style.display = 'flex';
-      bringWindowToFront();
-  }
-
-  async function closeCharacterManager() {
-      const overlay = document.getElementById('scp-char-overlay');
-      if (!overlay) return;
-
-      // Save scroll position before close
-      const mainEl = document.getElementById('scp-char-main');
-      if (mainEl) _lastScrollTop = mainEl.scrollTop;
-
-      if (_currentIsDirty && _currentSaveFn) {
-          _showUnsavedDialog(
-              async () => {
-                  const ok = await _currentSaveFn();
-                  if (ok !== false) {
-                      _currentIsDirty = false; _currentSaveFn = null;
-                      overlay.style.display = 'none';
-                  }
-              },
-              () => {
-                  _currentIsDirty = false; _currentSaveFn = null;
-                  overlay.style.display = 'none';
-              }
-          );
-          return;
-      }
-
-      _currentIsDirty = false;
-      _currentSaveFn = null;
-      overlay.style.display = 'none';
-  }
-
-  function resetCharManagerOnChatChange() {
-      if (_currentIsDirty) return;
-      _selectedEntityId = null;
-      _lastScrollTop = 0;
-      const overlay = document.getElementById('scp-char-overlay');
-      if (overlay && overlay.style.display !== 'none' && overlay.style.display !== '') {
-          _renderCharList();
-      }
-  }
-
-  function setupCharacterManagerListeners() {
-      const overlay = document.getElementById('scp-char-overlay');
-      if (!overlay) return;
-      let _mouseDownTarget = null;
-      overlay.addEventListener('mousedown', e => { _mouseDownTarget = e.target; });
-      overlay.addEventListener('click', e => { if (e.target === overlay && _mouseDownTarget === overlay) closeCharacterManager(); });
-      document.getElementById('scp-char-close')?.addEventListener('click', () => closeCharacterManager());
-
-      document.querySelectorAll('#scp-char-scope-tabs .scp-mgr-scope-btn').forEach(btn => {
-          btn.addEventListener('click', () => {
-              _charScope = btn.dataset.scope || 'session';
-              _renderCharList();
-          });
-      });
-
-      document.getElementById('scp-char-search')?.addEventListener('input', (e) => {
-          _charSearchQuery = e.target.value || '';
-          _renderCharList();
-      });
-  }
-
-  var featureCharacterManagerUi = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    closeCharacterManager: closeCharacterManager,
-    openCharacterManager: openCharacterManager,
-    resetCharManagerOnChatChange: resetCharManagerOnChatChange,
-    setupCharacterManagerListeners: setupCharacterManagerListeners
-  });
-
-  function renderMarkdown(text) {
-      const codeBlocks = [];
-      let out = text.replace(/```(\w*)\n?([\s\S]*?)```/g, (_, lang, code) => {
-          if (lang && lang.toLowerCase() === 'html') {
-              const id = `scp-hb-${state.htmlBlockCounter++}`;
-              state.htmlBlockRegistry.set(id, code.trim());
-              return `\x00H${id}\x00`;
-          }
-          const i = codeBlocks.length;
-          const escaped = code.trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-          codeBlocks.push(`<pre class="scp-code-block${lang ? ` lang-${lang}` : ''}"><code>${escaped}</code></pre>`);
-          return `\x00B${i}\x00`;
-      });
-
-      out = out.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-      out = out.replace(/`([^`\n]+)`/g, '<code class="scp-inline-code">$1</code>');
-
-      const applyInline = (s) => {
-          let res = s;
-          res = res.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
-          res = res.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
-          res = res.replace(/~~(.+?)~~/g, '<del>$1</del>');
-          res = res.replace(/\*([^<>*\n]+)\*/g, '<em>$1</em>');
-          return res;
-      };
-
-      const lines = out.split('\n');
-
-      const getULIndent = (l) => { const m = l.match(/^(\s*)[*\-+]\s+\S/); return m ? m[1].length : -1; };
-      const getOLIndent = (l) => { const m = l.match(/^(\s*)\d+\.\s+\S/); return m ? m[1].length : -1; };
-      const isListLine = (l) => getULIndent(l) >= 0 || getOLIndent(l) >= 0;
-
-      const buildNestedList = (listLines) => {
-          const stack = [];
-          let r = '';
-          const closeUntil = (targetIndent, targetType) => {
-              while (stack.length) {
-                  const top = stack[stack.length - 1];
-                  if (top.indent > targetIndent || (top.indent === targetIndent && top.type !== targetType)) {
-                      r += `</li></${top.type}>`;
-                      stack.pop();
-                  } else {
-                      break;
-                  }
-              }
-          };
-          for (let line of listLines) {
-              if (!line.trim()) continue;
-              if (!isListLine(line)) {
-                  r += `<br>${applyInline(line.trim())}`;
-                  continue;
-              }
-              const ulI = getULIndent(line);
-              const olI = getOLIndent(line);
-              const indent = ulI >= 0 ? ulI : olI;
-              const type = ulI >= 0 ? 'ul' : 'ol';
-              const cls = `scp-list${type === 'ol' ? ' scp-list-ol' : ''}`;
-              
-              let content = type === 'ul'
-                  ? line.replace(/^\s*[*\-+]\s+/, '')
-                  : line.replace(/^\s*\d+\.\s+/, '');
-              
-              content = applyInline(content);
-              closeUntil(indent, type);
-              
-              if (stack.length && stack[stack.length - 1].indent === indent && stack[stack.length - 1].type === type) {
-                  r += `</li><li>${content}`;
-              } else {
-                  r += `<${type} class="${cls}"><li>${content}`;
-                  stack.push({ indent, type });
-              }
-          }
-          while (stack.length) r += `</li></${stack.pop().type}>`;
-          return r;
-      };
-
-      const segs = [];
-      const pushBlock = (h) => segs.push({ t: 'block', h });
-      const pushInline = (h) => segs.push({ t: 'inline', h });
-
-      let listBuf = [];
-      let tableRows = [];
-      let bqLines = [];
-
-      const flushList = () => {
-          if (!listBuf.length) return;
-          pushBlock(buildNestedList(listBuf));
-          listBuf = [];
-      };
-      const flushTable = () => {
-          if (!tableRows.length) return;
-          pushBlock(`<div class="scp-table-wrap"><table class="scp-table"><tbody>${tableRows.join('')}</tbody></table></div>`);
-          tableRows = [];
-      };
-      const flushBq = () => {
-          if (!bqLines.length) return;
-          pushBlock(`<blockquote class="scp-blockquote">${bqLines.join('<br>')}</blockquote>`);
-          bqLines = [];
-      };
-
-      for (let i = 0; i < lines.length; i++) {
-          const line = lines[i];
-          const trimLine = line.trim();
-
-          if (/^(---+|\*\*\*+|___+)$/.test(trimLine)) {
-              flushList(); flushTable(); flushBq();
-              pushBlock('<hr class="scp-hr">');
-              continue;
-          }
-
-          const hm = line.match(/^(#{1,6})\s+(.+)/);
-          if (hm) {
-              flushList(); flushTable(); flushBq();
-              pushBlock(`<span class="scp-h${hm[1].length}">${applyInline(hm[2])}</span>`);
-              continue;
-          }
-
-          const bq = line.match(/^&gt;\s*(.*)/);
-          if (bq) { flushList(); flushTable(); bqLines.push(applyInline(bq[1])); continue; }
-
-          const tm = trimLine.match(/^\|(.*)\|$/);
-          if (tm) {
-              flushList(); flushBq();
-              if (/^[|\s\-:]+$/.test(trimLine)) continue;
-              const cells = tm[1].split('|').map(c => applyInline(c.trim()));
-              const tag = tableRows.length === 0 ? 'th' : 'td';
-              tableRows.push(`<tr>${cells.map(c => `<${tag}>${c}</${tag}>`).join('')}</tr>`);
-              continue;
-          }
-
-          if (isListLine(line)) {
-              flushTable(); flushBq();
-              listBuf.push(line);
-              continue;
-          }
-
-          if (listBuf.length > 0 && trimLine && /^\s+/.test(line)) {
-              listBuf.push(line);
-              continue;
-          }
-
-          if (!trimLine) {
-              let nextNonEmpty = '';
-              for (let j = i + 1; j < lines.length; j++) {
-                  if (lines[j].trim()) { nextNonEmpty = lines[j]; break; }
-              }
-              if (nextNonEmpty && isListLine(nextNonEmpty)) {
-                  listBuf.push('');
-              } else {
-                  flushList(); flushTable(); flushBq();
-                  pushInline('');
-              }
-              continue;
-          }
-
-          flushList(); flushTable(); flushBq();
-          pushInline(applyInline(line));
-      }
-      flushList(); flushTable(); flushBq();
-
-      let result = '';
-      for (let i = 0; i < segs.length; i++) {
-          const seg = segs[i];
-          if (seg.t === 'inline' && i > 0 && segs[i - 1].t === 'inline') result += '<br>';
-          result += seg.h;
-      }
-      out = result;
-
-      out = out.replace(/\x00H(scp-hb-\d+)\x00/g, (_, id) => `<div class="scp-html-block-ph" data-hbid="${id}"></div>`);
-      out = out.replace(/\x00B(\d+)\x00/g, (_, i) => codeBlocks[+i]);
-      out = out.replace(/\x00TC_(\d+)\x00/g, (_, i) => `<div class="scp-tool-call-ph" data-tcid="${i}"></div>`);
-      out = out.replace(/(<div class="scp-tool-call-ph"[^>]*><\/div>)(?:<br>|\s)*/g, '$1');
-
-      return out;
-  }
-
-  function prepareHtmlForIframe(code) {
-      const cs = `<script>(function(){
-function isTransparent(c){return !c||c==='transparent'||c==='rgba(0, 0, 0, 0)'||c==='rgba(0,0,0,0)';}
-function hasVisualBg(el){
-if(!el) return false;
-var cs=window.getComputedStyle(el);
-if(!isTransparent(cs.backgroundColor)) return true;
-if(cs.backgroundImage&&cs.backgroundImage!=='none') return true;
-return false;
-}
-function applyFallbackTheme(){
-var b=document.body,d=document.documentElement;
-var hasBg=false;
-if(hasVisualBg(d)||hasVisualBg(b)) hasBg=true;
-if(!hasBg){
-    var styled=document.querySelectorAll('[style]');
-    for(var i=0;i<styled.length;i++){if(hasVisualBg(styled[i])){hasBg=true;break;}}
-}
-if(!hasBg){
-    var styleText='';
-    var styleEls=document.querySelectorAll('style');
-    for(var j=0;j<styleEls.length;j++) styleText+=styleEls[j].textContent;
-    if(/(?:body|html|:root)\\s*\\{[^}]*background/i.test(styleText)) hasBg=true;
-}
-if(!hasBg){
-    b.style.backgroundColor='#ffffff';
-    b.style.color='#1a1a1a';
-    window.parent.postMessage({type:'scp-iframe-bg',hasBg:false},'*');
-} else {
-    window.parent.postMessage({type:'scp-iframe-bg',hasBg:true},'*');
-}
-}
-function sh(){var b=document.body,d=document.documentElement;var h=Math.max(b?b.scrollHeight:0,b?b.offsetHeight:0,d.scrollHeight,d.offsetHeight);window.parent.postMessage({type:'scp-iframe-h',h:h},'*');}
-window.addEventListener('load',function(){
-applyFallbackTheme();
-sh();setTimeout(sh,150);setTimeout(sh,500);
-if(window.ResizeObserver&&document.body){new ResizeObserver(sh).observe(document.body);}
-else{var t;try{new MutationObserver(function(){clearTimeout(t);t=setTimeout(sh,80);}).observe(document.documentElement,{childList:true,subtree:true,attributes:true,characterData:true});}catch(e){}}
-});
-window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:String(m)},'*');return true;};
-})();</script>`;
-      const hasHtml = /<html[\s>]/i.test(code);
-      if (hasHtml) {
-          return /<\/body>/i.test(code) ? code.replace(/<\/body>/i, cs + '</body>') : code + cs;
-      }
-      return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box}html,body{margin:0;padding:8px;font-family:system-ui,sans-serif;background:transparent}</style></head><body>${code}${cs}</body></html>`;
-  }
-
-  function createHTMLBlockEl(code) {
-      const wrap = document.createElement('div');
-      wrap.className = 'scp-html-block';
-
-      const toolbar = document.createElement('div');
-      toolbar.className = 'scp-html-block-toolbar';
-      const label = document.createElement('span');
-      label.className = 'scp-html-block-label';
-      label.textContent = 'HTML';
-      const previewBtn = document.createElement('button');
-      previewBtn.className = 'scp-html-block-btn active';
-      previewBtn.textContent = 'Preview';
-      const codeBtn = document.createElement('button');
-      codeBtn.className = 'scp-html-block-btn';
-      codeBtn.textContent = 'Code';
-      const copyBtn = document.createElement('button');
-      copyBtn.className = 'scp-html-block-btn';
-      copyBtn.textContent = 'Copy';
-      copyBtn.addEventListener('click', e => { e.stopPropagation(); copyText(code); });
-      toolbar.append(label, previewBtn, codeBtn, copyBtn);
-
-      const errorEl = document.createElement('div');
-      errorEl.className = 'scp-html-block-error';
-      errorEl.style.display = 'none';
-
-      const iframe = document.createElement('iframe');
-      iframe.className = 'scp-html-block-iframe';
-      iframe.setAttribute('sandbox', 'allow-scripts allow-forms');
-      iframe.setAttribute('referrerpolicy', 'no-referrer');
-      iframe.srcdoc = prepareHtmlForIframe(code);
-
-      const codePre = document.createElement('pre');
-      codePre.className = 'scp-code-block scp-html-block-code';
-      codePre.style.display = 'none';
-      codePre.textContent = code;
-
-      previewBtn.addEventListener('click', () => {
-          iframe.style.display = '';
-          codePre.style.display = 'none';
-          previewBtn.classList.add('active');
-          codeBtn.classList.remove('active');
-      });
-      codeBtn.addEventListener('click', () => {
-          iframe.style.display = 'none';
-          codePre.style.display = '';
-          codeBtn.classList.add('active');
-          previewBtn.classList.remove('active');
-      });
-
-      wrap.append(toolbar, errorEl, iframe, codePre);
-      return wrap;
-  }
-
-  function postProcessHTMLBlocks(el) {
-      el.querySelectorAll('.scp-html-block-ph').forEach(ph => {
-          const code = state.htmlBlockRegistry.get(ph.dataset.hbid);
-          if (code !== undefined) ph.replaceWith(createHTMLBlockEl(code));
-      });
-  }
-
-  function extractToolCallPlaceholders(text, startIndex = 0) {
-      let tcIndex = startIndex;
-      let result = text;
-      
-      result = result.replace(/```tool_call\n?([\s\S]*?)```/gi, (match, inner) => {
-          const blockTcs = parseToolCallsFromText(`\`\`\`tool_call\n${inner}\n\`\`\``);
-          let phs = '';
-          const count = Math.max(1, blockTcs.length);
-          for (let i = 0; i < count; i++) {
-              phs += `\x00TC_${tcIndex++}\x00`;
-          }
-          return phs;
-      });
-      
-      result = result.replace(/```tool_call\n?([\s\S]*)$/gi, (match, inner) => {
-          const blockTcs = parseToolCallsFromText(`\`\`\`tool_call\n${inner}\n\`\`\``);
-          let phs = '';
-          const count = Math.max(1, blockTcs.length);
-          for (let i = 0; i < count; i++) {
-              phs += `\x00TC_${tcIndex++}\x00`;
-          }
-          return phs;
-      });
-      
-      return { text: result, nextIndex: tcIndex };
-  }
-
   function buildAltGreetingsPicker(container, isOverride = false) {
       if (!container) return;
       container.innerHTML = '';
@@ -20583,17 +19650,6 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
           inp.click();
       });
   }
-
-  var featureAttachments = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    _addAttachments: _addAttachments,
-    _attachmentId: _attachmentId,
-    _openImageLightbox: _openImageLightbox,
-    _openTextLightbox: _openTextLightbox,
-    _processAttachmentsBeforeSend: _processAttachmentsBeforeSend,
-    _renderAttachmentPreviews: _renderAttachmentPreviews,
-    _setupAttachButton: _setupAttachButton
-  });
 
   // Unified Multi-Entity Canon Changeset Executor (v3.0).
   // Coordinates character card edits (across multiple active & non-active cards),
@@ -24174,34 +23230,234 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
     updateSwipeBar: updateSwipeBar
   });
 
-  /** Where the host serves this extension from, and the version its manifest declares. */
-  let extVersion = '?';
-  let __extPath = 'third-party/ST-Copilot';
+  let _sessFilter = 'current';
 
-  if (document.currentScript && document.currentScript.src) {
-      const match = new URL(document.currentScript.src).pathname.match(/\/scripts\/extensions\/(.+)\/[^/]+\.js$/);
-      if (match) __extPath = match[1];
-  } else {
-      for (let s of document.getElementsByTagName('script')) {
-          if (s.src && s.src.includes('index.js') && s.src.toLowerCase().includes('copilot')) {
-              const match = new URL(s.src).pathname.match(/\/scripts\/extensions\/(.+)\/[^/]+\.js$/);
-              if (match) { __extPath = match[1]; break; }
+  let _sessSearchQuery = '';
+
+  function updatePinButtonUI() {
+      const pinned = isActiveSessionPinned();
+      const pinBtn = document.getElementById('scp-pin-sess-btn');
+      const pinBadge = document.getElementById('scp-sess-trigger-pin');
+      if (pinBtn) {
+          pinBtn.classList.toggle('active', pinned);
+          pinBtn.title = pinned
+              ? 'Session is pinned across chats — click to unpin'
+              : 'Pin session across chats (keeps this canon session open when you switch characters)';
+      }
+      if (pinBadge) pinBadge.style.display = pinned ? '' : 'none';
+  }
+
+  function refreshSessionDropdown() {
+      const bucket = getChatBucket();
+      const activeSess = getActiveSession(false) || bucket.sessions.find(s => s.id === bucket.activeSessionId);
+      const nameEl = document.getElementById('scp-sess-name');
+      const listEl = document.getElementById('scp-sess-list');
+      if (!nameEl || !listEl) return;
+
+      nameEl.textContent = activeSess?.name || 'No Sessions';
+      updatePinButtonUI();
+
+      document.querySelectorAll('#scp-sess-tabs .scp-sess-filter-btn').forEach(btn => {
+          btn.classList.toggle('active', btn.dataset.sessFilter === _sessFilter);
+      });
+
+      const entries = listCentralSessions({ filter: _sessFilter, query: _sessSearchQuery });
+      listEl.innerHTML = '';
+
+      if (!entries.length) {
+          const msg = _sessSearchQuery
+              ? 'No sessions match that search.'
+              : (_sessFilter === 'pinned'
+                  ? 'No pinned sessions yet — click 📌 to pin a canon session.'
+                  : 'No sessions — create one below');
+          listEl.innerHTML = `<div class="scp-sess-empty-label">${escHtml(msg)}</div>`;
+          return;
+      }
+
+      for (const meta of entries) {
+          const isCurrent = activeSess && meta.id === activeSess.id;
+          const item = document.createElement('div');
+          item.className = `scp-sess-item${isCurrent ? ' active' : ''}`;
+          item.dataset.id = meta.id;
+
+          const mainCol = document.createElement('div');
+          mainCol.className = 'scp-sess-item-main';
+
+          const topRow = document.createElement('div');
+          topRow.className = 'scp-sess-item-top';
+
+          const dot = document.createElement('span');
+          dot.className = 'scp-sess-item-dot';
+          const nameSpan = document.createElement('span');
+          nameSpan.className = 'scp-sess-item-name';
+          nameSpan.textContent = `${meta.isPinned ? '📌 ' : ''}${meta.name || 'Session'}`;
+          const count = document.createElement('span');
+          count.className = 'scp-sess-item-count';
+          count.textContent = meta.messageCount ?? 0;
+
+          topRow.append(dot, nameSpan, count);
+          if (meta.isTemporary) {
+              const badge = document.createElement('span');
+              badge.className = 'scp-sess-tmp-badge';
+              badge.title = 'Temporary session — will be deleted on switch';
+              badge.textContent = 'tmp';
+              topRow.appendChild(badge);
           }
+          mainCol.appendChild(topRow);
+
+          const charTags = (meta.links?.characters || []).slice(0, 3).map(c => `🎭 ${String(c).replace(/\.[^/.]+$/, '')}`);
+          const bookTags = (meta.links?.lorebooks || []).slice(0, 2).map(b => `📚 ${b}`);
+          const allTags = [...charTags, ...bookTags];
+          if (allTags.length) {
+              const tagsRow = document.createElement('div');
+              tagsRow.className = 'scp-sess-item-tags';
+              tagsRow.textContent = allTags.join(' · ');
+              mainCol.appendChild(tagsRow);
+          }
+
+          item.appendChild(mainCol);
+
+          if (isCurrent && activeSess) {
+              const tmpBtn = document.createElement('button');
+              tmpBtn.className = `scp-sess-tmp-btn${activeSess.isTemporary ? ' active' : ''}`;
+              tmpBtn.title = activeSess.isTemporary ? 'Make permanent' : 'Make temporary';
+              tmpBtn.innerHTML = '⏱';
+              tmpBtn.addEventListener('click', e => {
+                  e.stopPropagation();
+                  activeSess.isTemporary = !activeSess.isTemporary;
+                  saveSessionsToMetadata();
+                  refreshSessionDropdown();
+              });
+              item.appendChild(tmpBtn);
+          }
+
+          item.addEventListener('click', async () => {
+              if (activeSess && activeSess.isTemporary && activeSess.id !== meta.id) {
+                  const ok = await showCustomDialog({
+                      type: 'confirm',
+                      title: 'Delete Temporary Session?',
+                      message: 'Your current session is temporary. Switching will permanently delete it. Continue?',
+                  });
+                  if (!ok) return;
+              }
+
+              const loaded = await loadAndActivateSession(meta.id);
+              if (!loaded) {
+                  setActiveSession(meta.id);
+              }
+              refreshSessionDropdown();
+              renderSession(getCurrentSession());
+              renderContextPills();
+              document.getElementById('scp-sess-panel')?.classList.remove('open');
+              document.getElementById('scp-sess-trigger')?.classList.remove('open');
+          });
+          listEl.appendChild(item);
       }
   }
 
-  async function loadManifestVersion() {
-      try {
-          const res = await fetch(`/scripts/extensions/${__extPath}/manifest.json`);
-          if (res.ok) {
-              const manifest = await res.json();
-              extVersion = manifest.version || CHANGELOG[0]?.version || '?';
-          } else {
-              extVersion = CHANGELOG[0]?.version || '?';
-          }
-      } catch (_) {
-          extVersion = CHANGELOG[0]?.version || '?';
+  function closeSessionPanel() {
+      document.getElementById('scp-sess-panel')?.classList.remove('open');
+      document.getElementById('scp-sess-trigger')?.classList.remove('open');
+  }
+
+  function bindSessionControls() {
+      document.getElementById('scp-pin-sess-btn')?.addEventListener('click', () => {
+          const pinned = togglePinActiveSession();
+          updatePinButtonUI();
+          refreshSessionDropdown();
+          toastr.info(
+              pinned
+                  ? 'Session pinned — stays open across character & chat switches.'
+                  : 'Session unpinned.',
+              EXT_DISPLAY,
+              { timeOut: 2500 }
+          );
+      });
+
+      document.querySelectorAll('#scp-sess-tabs .scp-sess-filter-btn').forEach(btn => {
+          btn.addEventListener('click', e => {
+              e.stopPropagation();
+              _sessFilter = btn.dataset.sessFilter || 'current';
+              refreshSessionDropdown();
+          });
+      });
+
+      const sessSearchInp = document.getElementById('scp-sess-search');
+      if (sessSearchInp) {
+          sessSearchInp.addEventListener('click', e => e.stopPropagation());
+          sessSearchInp.addEventListener('input', () => {
+              _sessSearchQuery = sessSearchInp.value;
+              refreshSessionDropdown();
+          });
       }
+
+      // Session dropdown
+      document.getElementById('scp-sess-trigger')?.addEventListener('click', e => {
+          e.stopPropagation();
+          if (state.generating) { toastr.warning('Please wait for generation to finish.', EXT_DISPLAY); return; }
+          const panel = document.getElementById('scp-sess-panel'); const trigger = document.getElementById('scp-sess-trigger');
+          const isOpen = panel.classList.contains('open');
+          panel.classList.toggle('open', !isOpen); trigger.classList.toggle('open', !isOpen);
+          if (!isOpen) {
+              refreshSessionDropdown();
+              setTimeout(() => document.getElementById('scp-sess-search')?.focus(), 40);
+          }
+      });
+
+      document.getElementById('scp-new-sess-btn')?.addEventListener('click', async () => {
+          const bucket = getChatBucket();
+          const activeSess = bucket.sessions.find(s => s.id === bucket.activeSessionId);
+          if (activeSess && activeSess.isTemporary) {
+              const ok = await showCustomDialog({
+                  type: 'confirm',
+                  title: 'Delete Temporary Session?',
+                  message: 'Your current session is temporary. Creating a new one will permanently delete it. Continue?'
+              });
+              if (!ok) return;
+          }
+
+          const defaultName = `Session ${bucket.sessions.length + 1}`;
+          const result = await showSessionDialog({ defaultName });
+          if (result === null) return;
+          
+          createSession(result.name.trim() || defaultName, result.isTemporary);
+          refreshSessionDropdown(); 
+          renderSession(getCurrentSession());
+          closeSessionPanel();
+      });
+
+      document.getElementById('scp-rename-sess-btn')?.addEventListener('click', async () => {
+          const sess = getCurrentSession();
+          const oldName = sess.name;
+          const newName = await showCustomDialog({ type: 'prompt', title: 'Rename Session', message: 'New session name:', defaultValue: sess.name });
+          if (!newName?.trim() || newName.trim() === oldName) return;
+          sess.name = newName.trim(); 
+          saveSessionsToMetadata();
+          refreshSessionDropdown();
+          _dbgAdd('SESSION_RENAMED', { id: sess.id, oldName, newName: sess.name });
+      });
+
+      document.getElementById('scp-del-sess-btn')?.addEventListener('click', async () => {
+          const bucket = getChatBucket();
+          if (!bucket.sessions.length) return;
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Session', message: 'Delete this session and all its messages? This cannot be undone.' });
+          if (!ok) return;
+          const newSess = deleteCurrentSession();
+          refreshSessionDropdown(); renderSession(newSess);
+      });
+
+      document.getElementById('scp-export-sess-btn')?.addEventListener('click', () => { 
+          closeSessionPanel();
+          exportCurrentSession(); 
+      });
+      
+      document.getElementById('scp-import-sess-btn')?.addEventListener('click', () => { 
+          closeSessionPanel();
+          importSession(() => {
+              refreshSessionDropdown();
+              renderSession(getCurrentSession());
+          }); 
+      });
   }
 
   // Reads why a provider stopped (finish reason, safety block, in-stream error) from the raw
@@ -26024,202 +25280,975 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
       }
   }
 
-  // Backward-compatible barrel re-exporting the split LLM modules.
+  const FIELD_GROUPS = [
+      { title: 'Identity', fields: [
+          { key: 'name', label: 'Name' },
+          { key: 'tags', label: 'Tags' },
+          { key: 'description', label: 'Description', multiline: true },
+          { key: 'personality', label: 'Personality', multiline: true },
+      ]},
+      { title: 'Scene', fields: [
+          { key: 'scenario', label: 'Scenario', multiline: true },
+          { key: 'first_mes', label: 'First Message', multiline: true },
+          { key: 'mes_example', label: 'Example Dialogue', multiline: true },
+      ]},
+      { title: 'Advanced', fields: [
+          { key: 'system_prompt', label: 'Main Prompt Override', multiline: true },
+          { key: 'post_history_instructions', label: 'Post-History Instructions', multiline: true },
+          { key: 'creator_notes', label: 'Creator Notes', multiline: true },
+      ]},
+  ];
 
-  var api = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    _buildAiContextForHistoryMsg: _buildAiContextForHistoryMsg,
-    _compactToolCallsForStorage: _compactToolCallsForStorage,
-    _getLiveConnection: _getLiveConnection,
-    _joinContinuation: _joinContinuation,
-    _liveChatCompletionFields: _liveChatCompletionFields,
-    assembleMessages: assembleMessages,
-    buildContinuationRequest: buildContinuationRequest,
-    buildMacroContextBlock: buildMacroContextBlock,
-    buildSystemContent: buildSystemContent,
-    buildUserPersonaPromptBlock: buildUserPersonaPromptBlock,
-    cacheFullToolCalls: cacheFullToolCalls,
-    callGenerate: callGenerate,
-    deepExtract: deepExtract,
-    estimateTokens: estimateTokens,
-    formatPayloadAsText: formatPayloadAsText,
-    getFullToolCalls: getFullToolCalls,
-    getMainChatSlice: getMainChatSlice,
-    getPayloadTokenBreakdown: getPayloadTokenBreakdown,
-    registerPersonaPromptBuilder: registerPersonaPromptBuilder,
-    resolveReasoningParams: resolveReasoningParams,
-    runContinue: runContinue,
-    runGenerate: runGenerate,
-    runToolRounds: runToolRounds
-  });
+  const OV_FIELDS = [
+      { key: 'tags', label: 'Tags' }, { key: 'description', label: 'Description' },
+      { key: 'personality', label: 'Personality' }, { key: 'scenario', label: 'Scenario' },
+      { key: 'first_mes', label: 'First Message' }, { key: 'mes_example', label: 'Example Dialogue' },
+      { key: 'authors_note', label: "Author's Note" }, { key: 'system_prompt', label: 'Main Prompt Override' },
+      { key: 'post_history_instructions', label: 'Post-History Instructions' },
+      { key: 'alternate_greetings', label: 'Alternate Greetings' },
+      { key: 'creator_notes', label: 'Creator Notes' },
+  ];
 
-  registerPersonaPromptBuilder(buildPersonaAIInstructions);
+  // ─── Module State ─────────────────────────────────────────────────────────────
 
-  async function injectUI() {
+  let _selectedEntityId = null;
+  let _lastActiveTab = 'info';
+  let _lastScrollTop = 0;
+  let _currentIsDirty = false;
+  let _currentSaveFn = null;
+  let _charScope = 'session'; // 'session' | 'all'
+  let _charSearchQuery = '';
+
+  // ─── Helpers ──────────────────────────────────────────────────────────────────
+
+  function _showUnsavedDialog(onSave, onDiscard) {
+      const overlay = document.createElement('div');
+      overlay.className = 'scp-dialog-overlay';
+      overlay.style.zIndex = '2147483055';
+      overlay.innerHTML = `
+        <div class="scp-dialog-box">
+            <div class="scp-dialog-title">Unsaved Changes</div>
+            <div class="scp-dialog-msg">You have unsaved changes to character fields. What would you like to do?</div>
+            <div class="scp-dialog-btns">
+                <button class="scp-dialog-btn scp-dialog-cancel" id="_uc_cancel">Cancel</button>
+                <button class="scp-dialog-btn scp-dialog-cancel" id="_uc_discard" style="color:var(--scp-danger,#ff5c5c)">Discard</button>
+                <button class="scp-dialog-btn scp-dialog-ok" id="_uc_save">Save &amp; Exit</button>
+            </div>
+        </div>`;
+      document.body.appendChild(overlay);
+      requestAnimationFrame(() => overlay.classList.add('visible'));
+      const close = () => { overlay.classList.remove('visible'); setTimeout(() => overlay.remove(), 150); };
+      let _md = null;
+      overlay.addEventListener('mousedown', e => { _md = e.target; });
+      overlay.addEventListener('click', e => { if (e.target === overlay && _md === overlay) close(); });
+      overlay.querySelector('#_uc_cancel').addEventListener('click', () => close());
+      overlay.querySelector('#_uc_discard').addEventListener('click', () => { close(); onDiscard(); });
+      overlay.querySelector('#_uc_save').addEventListener('click', async () => { close(); await onSave(); });
+  }
+
+  function _getPersonaEntity() {
       const ctx = SillyTavern.getContext();
-      const parseTemplate = (html) => {
-          if (!html) return '';
-          return html.replace(/\$\{I\.([a-zA-Z0-9_]+)\}/g, (_, iconName) => I[iconName] || '');
-      };
-      const loadAndInject = async (templateName) => {
-          const html = await ctx.renderExtensionTemplateAsync(__extPath, templateName);
-          if (html) {
-              const wrapper = document.createElement('div');
-              wrapper.innerHTML = parseTemplate(html);
-              while (wrapper.firstChild) document.body.appendChild(wrapper.firstChild);
-          } else {
-              console.error(`[${EXT_DISPLAY}] Couldn't load HTML: ${templateName}.html`);
+      const avatar = getActivePersonaId();
+      return { id: '__persona__', name: ctx.name1 || 'User', avatar: avatar || '', isPersona: true };
+  }
+
+  function _avatarUrl(entity) {
+      const ctx = SillyTavern.getContext();
+      try {
+          if (entity.isPersona) {
+              if (typeof ctx.getThumbnailUrl === 'function') return ctx.getThumbnailUrl('persona', entity.avatar);
+              return `/User Avatars/${entity.avatar}`;
           }
+          if (typeof ctx.getThumbnailUrl === 'function') return ctx.getThumbnailUrl('avatar', entity.avatar);
+          return `/characters/${entity.avatar}`;
+      } catch (_) { return ''; }
+  }
+
+  async function _calcTotalTokens(entity) {
+      const apiMod = await Promise.resolve().then(function () { return api; });
+      let text = '';
+      if (entity.isPersona) {
+          text = getUserPersona();
+      } else {
+          const fields = ['description', 'personality', 'scenario', 'first_mes', 'mes_example', 'system_prompt', 'post_history_instructions'];
+          text = fields.map(f => String(getCharFieldValue(entity.char, f) || '')).join('\n');
+      }
+      return apiMod.estimateTokens(text);
+  }
+
+  // ─── List ─────────────────────────────────────────────────────────────────────
+
+  function _getCharWorkspaceMode(avatar) {
+      const ws = getEffectiveWorkspaceItems(getActiveSession(false));
+      const found = ws.find(it => it.type === 'character' && it.id === avatar);
+      return found ? found.mode : null;
+  }
+
+  function _buildCharListRow(entity, s) {
+      const row = document.createElement('div');
+      row.className = 'scp-char-row';
+      row.dataset.id = entity.id;
+
+      const avatarImg = document.createElement('img');
+      avatarImg.className = 'scp-char-row-avatar';
+      avatarImg.src = _avatarUrl(entity);
+      avatarImg.onerror = () => { avatarImg.style.visibility = 'hidden'; };
+
+      const name = document.createElement('span');
+      name.className = 'scp-char-row-name';
+      name.textContent = entity.name;
+
+      row.appendChild(avatarImg);
+      row.appendChild(name);
+
+      if (entity.isPersona) {
+          const lock = document.createElement('span');
+          lock.className = 'scp-char-row-lock';
+          lock.innerHTML = I.lock;
+          lock.title = 'Adding Persona to context is managed in global settings.';
+          row.appendChild(lock);
+      } else {
+          const wsMode = _getCharWorkspaceMode(entity.id);
+          const wsPill = document.createElement('button');
+          wsPill.type = 'button';
+          wsPill.className = `scp-mgr-ws-pill${wsMode ? ` scp-mgr-ws-pill--${wsMode}` : ''}`;
+          wsPill.textContent = wsMode === 'full' ? 'Full' : wsMode === 'index' ? 'Idx' : wsMode === 'muted' ? 'Mute' : '+ Sess';
+          wsPill.title = wsMode
+              ? `In session workspace (${wsMode}) — click to cycle Idx → Full → Remove`
+              : 'Add character to active session workspace (Index tier)';
+          wsPill.addEventListener('click', e => {
+              e.stopPropagation();
+              const sess = getCurrentSession();
+              const cur = _getCharWorkspaceMode(entity.id);
+              if (!cur) {
+                  attachWorkspaceItem(sess, { type: 'character', id: entity.id, label: entity.name, mode: 'index' });
+              } else if (cur === 'index') {
+                  setWorkspaceItemMode(sess, 'character', entity.id, 'full');
+              } else if (cur === 'full') {
+                  if (entity.isActiveChatChar) {
+                      setWorkspaceItemMode(sess, 'character', entity.id, 'index');
+                  } else {
+                      detachWorkspaceItem(sess, 'character', entity.id);
+                  }
+              } else {
+                  setWorkspaceItemMode(sess, 'character', entity.id, 'index');
+              }
+              renderContextPills();
+              _renderCharList();
+          });
+          row.appendChild(wsPill);
+      }
+
+      row.addEventListener('click', () => _selectEntity(entity));
+      return row;
+  }
+
+  function _selectEntity(entity) {
+      if (_selectedEntityId === entity.id) return;
+
+      const doSelect = () => {
+          _lastScrollTop = 0;
+          _selectedEntityId = entity.id;
+          document.querySelectorAll('#scp-char-list .scp-char-row').forEach(r => r.classList.toggle('selected', r.dataset.id === entity.id));
+          _renderCharDetail(entity);
       };
-      const templates = ['window', 'lorebook_manager', 'character_manager', 'settings_overlay', 'chat_picker'];
-      await Promise.all(templates.map(loadAndInject));
 
-      const iconEl = document.getElementById(ICON_ID);
-      if (iconEl && iconEl.parentElement !== document.body) {
-          document.body.appendChild(iconEl);
+      if (_currentIsDirty && _currentSaveFn) {
+          _showUnsavedDialog(
+              async () => {
+                  const ok = await _currentSaveFn();
+                  if (ok !== false) doSelect();
+              },
+              () => doSelect()
+          );
+      } else {
+          doSelect();
       }
   }
 
-  let _sessFilter = 'current';
-  let _sessSearchQuery = '';
+  function _renderCharList() {
+      const listEl = document.getElementById('scp-char-list');
+      if (!listEl) return;
+      listEl.innerHTML = '';
+      getSettings();
+      const personaEntity = _getPersonaEntity();
 
-  function updatePinButtonUI() {
-      const pinned = isActiveSessionPinned();
-      const pinBtn = document.getElementById('scp-pin-sess-btn');
-      const pinBadge = document.getElementById('scp-sess-trigger-pin');
-      if (pinBtn) {
-          pinBtn.classList.toggle('active', pinned);
-          pinBtn.title = pinned
-              ? 'Session is pinned across chats — click to unpin'
-              : 'Pin session across chats (keeps this canon session open when you switch characters)';
-      }
-      if (pinBadge) pinBadge.style.display = pinned ? '' : 'none';
-  }
-
-  function refreshSessionDropdown() {
-      const bucket = getChatBucket();
-      const activeSess = getActiveSession(false) || bucket.sessions.find(s => s.id === bucket.activeSessionId);
-      const nameEl = document.getElementById('scp-sess-name');
-      const listEl = document.getElementById('scp-sess-list');
-      if (!nameEl || !listEl) return;
-
-      nameEl.textContent = activeSess?.name || 'No Sessions';
-      updatePinButtonUI();
-
-      document.querySelectorAll('#scp-sess-tabs .scp-sess-filter-btn').forEach(btn => {
-          btn.classList.toggle('active', btn.dataset.sessFilter === _sessFilter);
+      document.querySelectorAll('#scp-char-scope-tabs .scp-mgr-scope-btn').forEach(btn => {
+          btn.classList.toggle('active', btn.dataset.scope === _charScope);
       });
 
-      const entries = listCentralSessions({ filter: _sessFilter, query: _sessSearchQuery });
-      listEl.innerHTML = '';
+      const activeChatEnts = getActiveCharacterEntities();
+      const activeIds = new Set(activeChatEnts.map(e => e.id));
+      const allInstalled = getAllCharacters();
+      let charEntities = [];
 
-      if (!entries.length) {
-          const msg = _sessSearchQuery
-              ? 'No sessions match that search.'
-              : (_sessFilter === 'pinned'
-                  ? 'No pinned sessions yet — click 📌 to pin a canon session.'
-                  : 'No sessions — create one below');
-          listEl.innerHTML = `<div class="scp-sess-empty-label">${escHtml(msg)}</div>`;
+      if (_charScope === 'all') {
+          charEntities = allInstalled
+              .filter(c => c && c.avatar)
+              .map(c => ({
+                  id: c.avatar,
+                  name: c.name || c.avatar,
+                  avatar: c.avatar,
+                  char: c,
+                  isActiveChatChar: activeIds.has(c.avatar),
+              }));
+      } else {
+          const wsItems = getEffectiveWorkspaceItems(getActiveSession(false));
+          const seen = new Set();
+          for (const e of activeChatEnts) {
+              seen.add(e.id);
+              charEntities.push({ ...e, isActiveChatChar: true });
+          }
+          for (const it of wsItems) {
+              if (it.type !== 'character' || seen.has(it.id)) continue;
+              const ch = allInstalled.find(c => c?.avatar === it.id);
+              if (ch) {
+                  seen.add(it.id);
+                  charEntities.push({
+                      id: ch.avatar,
+                      name: ch.name || ch.avatar,
+                      avatar: ch.avatar,
+                      char: ch,
+                      isActiveChatChar: false,
+                  });
+              }
+          }
+      }
+
+      const q = _charSearchQuery.trim().toLowerCase();
+      const filteredChars = q
+          ? charEntities.filter(e => String(e.name || '').toLowerCase().includes(q) || String(e.id || '').toLowerCase().includes(q))
+          : charEntities;
+
+      const frag = document.createDocumentFragment();
+      if (!q || personaEntity.name.toLowerCase().includes(q)) {
+          frag.appendChild(_buildCharListRow(personaEntity));
+      }
+      filteredChars.forEach(ent => frag.appendChild(_buildCharListRow(ent)));
+      listEl.appendChild(frag);
+
+      if (!filteredChars.length) {
+          const empty = document.createElement('div');
+          empty.className = 'scp-char-list-empty';
+          empty.textContent = q
+              ? 'No characters match your filter.'
+              : (_charScope === 'session' ? 'No characters in session. Switch to "All Cards" to browse all installed cards.' : 'No installed characters found.');
+          listEl.appendChild(empty);
+      }
+
+      const allEntities = [personaEntity, ...filteredChars];
+      const lastEntity = _selectedEntityId ? allEntities.find(e => e.id === _selectedEntityId) : null;
+      if (lastEntity || allEntities[0]) {
+          const target = lastEntity || allEntities[0];
+          if (_selectedEntityId === target.id) {
+              document.querySelectorAll('#scp-char-list .scp-char-row').forEach(r => r.classList.toggle('selected', r.dataset.id === target.id));
+          } else {
+              _selectEntity(target);
+          }
+      }
+  }
+
+  // ─── Banner ───────────────────────────────────────────────────────────────────
+
+  function _buildBanner(entity) {
+      const banner = document.createElement('div');
+      banner.className = 'scp-char-banner';
+      banner.style.setProperty('--scp-char-banner-img', `url("${_avatarUrl(entity)}")`);
+
+      const avatar = document.createElement('img');
+      avatar.className = 'scp-char-banner-avatar';
+      avatar.src = _avatarUrl(entity);
+      avatar.onerror = () => { avatar.style.visibility = 'hidden'; };
+
+      const info = document.createElement('div');
+      info.className = 'scp-char-banner-info';
+      const nameEl = document.createElement('div');
+      nameEl.className = 'scp-char-banner-name';
+      nameEl.textContent = entity.name;
+      const tokenEl = document.createElement('div');
+      tokenEl.className = 'scp-char-banner-tokens';
+      tokenEl.textContent = '~… tkns total';
+      info.appendChild(nameEl);
+      info.appendChild(tokenEl);
+
+      banner.appendChild(avatar);
+      banner.appendChild(info);
+
+      _calcTotalTokens(entity).then(n => { if (tokenEl.isConnected) tokenEl.textContent = `~${n} tkns total`; });
+
+      return banner;
+  }
+
+  // ─── Field Row ────────────────────────────────────────────────────────────────
+
+  function _buildFieldRow(fieldDef, getValueFn, onDirtyFn) {
+      const row = document.createElement('div');
+      row.className = 'scp-char-field-row';
+
+      const labelRow = document.createElement('div');
+      labelRow.className = 'scp-char-field-label-row';
+      const label = document.createElement('span');
+      label.className = 'scp-char-field-label';
+      label.textContent = fieldDef.label;
+      const tokenSpan = document.createElement('span');
+      tokenSpan.className = 'scp-char-field-tokens';
+      labelRow.appendChild(label);
+      labelRow.appendChild(tokenSpan);
+      row.appendChild(labelRow);
+
+      const initialVal = String(getValueFn() || '');
+      const input = document.createElement(fieldDef.multiline ? 'textarea' : 'input');
+      if (fieldDef.multiline) { input.rows = 5; input.className = 'scp-char-field-textarea'; }
+      else { input.type = 'text'; input.className = 'scp-char-field-input'; }
+      input.value = initialVal;
+      row.appendChild(input);
+
+      const triggerExactCalc = async (text) => {
+          try {
+              const apiMod = await Promise.resolve().then(function () { return api; });
+              const n = await apiMod.estimateTokens(text);
+              if (tokenSpan.isConnected) tokenSpan.textContent = `[~${n} tkns]`;
+          } catch (e) {
+              if (tokenSpan.isConnected) tokenSpan.textContent = `[Error]`;
+          }
+      };
+
+      triggerExactCalc(initialVal);
+
+      let debounceId = null;
+      input.addEventListener('input', () => {
+          tokenSpan.textContent = `[...]`;
+          if (onDirtyFn) onDirtyFn(input.value, initialVal);
+          clearTimeout(debounceId);
+          debounceId = setTimeout(() => triggerExactCalc(input.value), 600);
+      });
+
+      return row;
+  }
+
+  // ─── Current Info Tab ─────────────────────────────────────────────────────────
+
+  function _buildCurrentInfoTab(entity, saveBtn, revertBtn) {
+      const pane = document.createElement('div');
+      pane.className = 'scp-char-pane scp-char-pane-info';
+
+      const groups = entity.isPersona
+          ? [{ title: 'Identity', fields: [{ key: 'user_persona', label: 'Persona Description', multiline: true }] }]
+          : FIELD_GROUPS;
+      const charRef = entity.isPersona ? null : entity.char;
+      const dirty = {};
+
+      const initialGreetings = !entity.isPersona && Array.isArray(charRef?.data?.alternate_greetings)
+          ? [...charRef.data.alternate_greetings]
+          : [];
+      let draftGreetings = [...initialGreetings];
+      let greetingsDirty = false;
+
+      const updateBtns = () => {
+          const has = Object.keys(dirty).length > 0 || greetingsDirty;
+          saveBtn.disabled = !has;
+          revertBtn.disabled = !has;
+          saveBtn.style.opacity = has ? '1' : '0.4';
+          revertBtn.style.opacity = has ? '1' : '0.4';
+          _currentIsDirty = has;
+      };
+
+      const personaNotesInfo = entity.isPersona ? getPersonaScenarioNotes(entity.avatar || null) : null;
+      const showScenarioNotesSection = entity.isPersona && (supportsPersonaScenarioNotes() || (personaNotesInfo?.notes?.length || 0) > 0);
+
+      groups.forEach(group => {
+          const section = document.createElement('div');
+          section.className = 'scp-char-section';
+          const h = document.createElement('div');
+          h.className = 'scp-char-section-title';
+          h.textContent = entity.isPersona && showScenarioNotesSection ? 'Base Persona' : group.title;
+          section.appendChild(h);
+          group.fields.forEach(f => {
+              const getFieldFn = () => {
+                  if (entity.isPersona && f.key === 'user_persona') {
+                      const info = getPersonaScenarioNotes(entity.avatar || null);
+                      if (info.baseDescription || info.notes.length > 0) return info.baseDescription;
+                      return getUserPersona();
+                  }
+                  return getCharFieldValue(charRef, f.key);
+              };
+              section.appendChild(_buildFieldRow(f, getFieldFn, (val, initialVal) => {
+                  if (val === initialVal) delete dirty[f.key];
+                  else dirty[f.key] = val;
+                  updateBtns();
+              }));
+          });
+          pane.appendChild(section);
+      });
+
+      if (showScenarioNotesSection) {
+          const snSection = document.createElement('div');
+          snSection.className = 'scp-char-section';
+          const snHeader = document.createElement('div');
+          snHeader.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;gap:8px;';
+          const snTitle = document.createElement('div');
+          snTitle.className = 'scp-char-section-title';
+          snTitle.style.marginBottom = '0';
+          const addNoteBtn = document.createElement('button');
+          addNoteBtn.type = 'button';
+          addNoteBtn.className = 'scp-action-btn';
+          addNoteBtn.innerHTML = `${I.plus}<span>Add Scenario Note</span>`;
+          snHeader.append(snTitle, addNoteBtn);
+          snSection.appendChild(snHeader);
+
+          const snHint = document.createElement('div');
+          snHint.style.cssText = 'font-size:11px;color:var(--scp-text-muted);margin-bottom:8px;';
+          snHint.textContent = `Check notes to activate them for the current character/group (${personaNotesInfo?.scopeKey || '__default__'}).`;
+          snSection.appendChild(snHint);
+
+          const snList = document.createElement('div');
+          snList.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
+          snSection.appendChild(snList);
+
+          const renderNotes = () => {
+              const fresh = getPersonaScenarioNotes(entity.avatar || null);
+              snTitle.textContent = `Scenario Notes (${fresh.activeNotes.length}/${fresh.notes.length} active)`;
+              snList.innerHTML = '';
+              if (!fresh.notes.length) {
+                  const empty = document.createElement('div');
+                  empty.style.cssText = 'font-size:11px;color:var(--scp-text-muted);font-style:italic;';
+                  empty.textContent = 'No Scenario Notes yet. Add one for route-, alternate-greeting-, or character-specific persona details.';
+                  snList.appendChild(empty);
+                  return;
+              }
+              for (const note of fresh.notes) {
+                  const cardRow = document.createElement('div');
+                  cardRow.className = 'scp-char-field-row';
+                  const top = document.createElement('div');
+                  top.className = 'scp-char-field-label-row';
+
+                  const leftWrap = document.createElement('label');
+                  leftWrap.style.cssText = 'display:flex;align-items:center;gap:6px;cursor:pointer;flex:1;min-width:0;';
+                  const toggleCb = document.createElement('input');
+                  toggleCb.type = 'checkbox';
+                  toggleCb.checked = !!note.isActive;
+                  toggleCb.title = 'Toggle active for current character/group';
+                  toggleCb.addEventListener('change', async () => {
+                      await editPersona(entity.avatar || null, [{ op: 'set_scenario_note_active', id: note.id, active: toggleCb.checked }]);
+                      renderNotes();
+                  });
+
+                  const nameInp = document.createElement('input');
+                  nameInp.type = 'text';
+                  nameInp.className = 'scp-char-field-input';
+                  nameInp.style.cssText = 'flex:1;min-width:0;padding:3px 7px;font-size:12px;';
+                  nameInp.value = note.name;
+                  leftWrap.append(toggleCb, nameInp);
+
+                  const ctrls = document.createElement('div');
+                  ctrls.style.cssText = 'display:flex;gap:4px;flex-shrink:0;';
+
+                  const saveNoteBtn = document.createElement('button');
+                  saveNoteBtn.type = 'button';
+                  saveNoteBtn.className = 'scp-prop-mini-btn';
+                  saveNoteBtn.textContent = 'Save';
+                  saveNoteBtn.title = 'Save Scenario Note changes';
+
+                  const delNoteBtn = document.createElement('button');
+                  delNoteBtn.type = 'button';
+                  delNoteBtn.className = 'scp-prop-mini-btn';
+                  delNoteBtn.textContent = '✕';
+                  delNoteBtn.title = 'Delete Scenario Note';
+                  delNoteBtn.addEventListener('click', async () => {
+                      await editPersona(entity.avatar || null, [{ op: 'delete_scenario_note', id: note.id }]);
+                      toastr.info(`Deleted Scenario Note "${note.name}".`, EXT_DISPLAY);
+                      renderNotes();
+                  });
+
+                  ctrls.append(saveNoteBtn, delNoteBtn);
+                  top.append(leftWrap, ctrls);
+
+                  const ta = document.createElement('textarea');
+                  ta.rows = 3;
+                  ta.className = 'scp-char-field-textarea';
+                  ta.value = note.description;
+
+                  saveNoteBtn.addEventListener('click', async () => {
+                      const nextName = nameInp.value.trim() || note.name;
+                      const res = await editPersona(entity.avatar || null, [{
+                          op: 'edit_scenario_note',
+                          id: note.id,
+                          new_name: nextName,
+                          description: ta.value,
+                      }]);
+                      if (res.failed.length) {
+                          toastr.error(res.failed[0].error || 'Failed to save Scenario Note', EXT_DISPLAY);
+                      } else {
+                          toastr.success(`Saved Scenario Note "${nextName}".`, EXT_DISPLAY);
+                          renderNotes();
+                      }
+                  });
+
+                  cardRow.append(top, ta);
+                  snList.appendChild(cardRow);
+              }
+          };
+
+          addNoteBtn.addEventListener('click', async () => {
+              const fresh = getPersonaScenarioNotes(entity.avatar || null);
+              const defaultName = `Scenario Note ${fresh.notes.length + 1}`;
+              const res = await editPersona(entity.avatar || null, [{
+                  op: 'add_scenario_note',
+                  name: defaultName,
+                  description: '',
+                  activate: true,
+              }]);
+              if (res.failed.length) {
+                  toastr.error(res.failed[0].error || 'Failed to add Scenario Note', EXT_DISPLAY);
+              } else {
+                  renderNotes();
+              }
+          });
+
+          renderNotes();
+          pane.appendChild(snSection);
+      }
+
+      // Dedicated Alternate Greetings list editor for character cards
+      if (!entity.isPersona) {
+          const agSection = document.createElement('div');
+          agSection.className = 'scp-char-section';
+          const agHeader = document.createElement('div');
+          agHeader.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;';
+          const agTitle = document.createElement('div');
+          agTitle.className = 'scp-char-section-title';
+          agTitle.style.marginBottom = '0';
+          const addBtn = document.createElement('button');
+          addBtn.type = 'button';
+          addBtn.className = 'scp-action-btn';
+          addBtn.innerHTML = `${I.plus}<span>Add Greeting</span>`;
+          agHeader.append(agTitle, addBtn);
+          agSection.appendChild(agHeader);
+
+          const agList = document.createElement('div');
+          agList.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
+          agSection.appendChild(agList);
+
+          const markGreetingsDirty = () => {
+              greetingsDirty = JSON.stringify(draftGreetings) !== JSON.stringify(initialGreetings);
+              updateBtns();
+          };
+
+          const renderGreetings = () => {
+              agTitle.textContent = `Alternate Greetings (${draftGreetings.length})`;
+              agList.innerHTML = '';
+              if (!draftGreetings.length) {
+                  const empty = document.createElement('div');
+                  empty.style.cssText = 'font-size:11px;color:var(--scp-text-muted);font-style:italic;';
+                  empty.textContent = 'No alternate greetings yet.';
+                  agList.appendChild(empty);
+                  return;
+              }
+              draftGreetings.forEach((text, idx) => {
+                  const cardRow = document.createElement('div');
+                  cardRow.className = 'scp-char-field-row';
+                  const top = document.createElement('div');
+                  top.className = 'scp-char-field-label-row';
+                  const lbl = document.createElement('span');
+                  lbl.className = 'scp-char-field-label';
+                  lbl.textContent = `Greeting #${idx + 1}`;
+                  const ctrls = document.createElement('div');
+                  ctrls.style.cssText = 'display:flex;gap:4px;';
+
+                  const mkMini = (txt, title, disabled, onClick) => {
+                      const b = document.createElement('button');
+                      b.type = 'button';
+                      b.className = 'scp-prop-mini-btn';
+                      b.textContent = txt;
+                      b.title = title;
+                      b.disabled = disabled;
+                      b.addEventListener('click', onClick);
+                      return b;
+                  };
+                  ctrls.append(
+                      mkMini('↑', 'Move up', idx === 0, () => {
+                          [draftGreetings[idx - 1], draftGreetings[idx]] = [draftGreetings[idx], draftGreetings[idx - 1]];
+                          markGreetingsDirty(); renderGreetings();
+                      }),
+                      mkMini('↓', 'Move down', idx === draftGreetings.length - 1, () => {
+                          [draftGreetings[idx + 1], draftGreetings[idx]] = [draftGreetings[idx], draftGreetings[idx + 1]];
+                          markGreetingsDirty(); renderGreetings();
+                      }),
+                      mkMini('✕', 'Remove greeting', false, () => {
+                          draftGreetings.splice(idx, 1);
+                          markGreetingsDirty(); renderGreetings();
+                      }),
+                  );
+                  top.append(lbl, ctrls);
+
+                  const ta = document.createElement('textarea');
+                  ta.rows = 3;
+                  ta.className = 'scp-char-field-textarea';
+                  ta.value = text;
+                  ta.addEventListener('input', () => {
+                      draftGreetings[idx] = ta.value;
+                      markGreetingsDirty();
+                  });
+
+                  cardRow.append(top, ta);
+                  agList.appendChild(cardRow);
+              });
+          };
+
+          addBtn.addEventListener('click', () => {
+              draftGreetings.push('');
+              markGreetingsDirty();
+              renderGreetings();
+          });
+          renderGreetings();
+          pane.appendChild(agSection);
+      }
+
+      // Expose save function at module level for close dialog
+      _currentSaveFn = async () => {
+          if (!Object.keys(dirty).length && !greetingsDirty) return true;
+          const origLabel = saveBtn.innerHTML;
+          saveBtn.disabled = true;
+          saveBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i><span>Saving…</span>`;
+          try {
+              if (entity.isPersona) {
+                  if (dirty.user_persona !== undefined) {
+                      const res = await editPersona(entity.avatar || null, [{ op: 'set_description', description: dirty.user_persona }]);
+                      if (res.failed.length) throw new Error(res.failed[0].error || 'Failed to save persona');
+                      delete dirty.user_persona;
+                  }
+              } else {
+                  const ops = [];
+                  for (const [key, val] of Object.entries(dirty)) {
+                      if (key === 'name') ops.push({ field: 'name', action: 'rename_character', value: val });
+                      else if (key === 'tags') ops.push({ field: 'tags', action: 'set_tags', tags: String(val || '').split(',').map(s => s.trim()).filter(Boolean) });
+                      else ops.push({ field: key, action: 'overwrite', value: val });
+                  }
+                  if (greetingsDirty) {
+                      ops.push({ field: 'alternate_greetings', action: 'set_all_greetings', value: [...draftGreetings] });
+                  }
+                  const res = await applyCardOpsEngine(charRef, ops);
+                  if (res.failed.length) {
+                      throw new Error(res.failed.map(f => f.error).join('; '));
+                  }
+                  for (const key of Object.keys(dirty)) delete dirty[key];
+                  greetingsDirty = false;
+              }
+              _currentIsDirty = false;
+              toastr.success('Saved.', EXT_DISPLAY);
+              _renderCharDetail(entity);
+              return true;
+          } catch (e) {
+              toastr.error(`Failed: ${e.message}`, EXT_DISPLAY);
+              saveBtn.innerHTML = origLabel;
+              updateBtns();
+              return false;
+          }
+      };
+
+      saveBtn.addEventListener('click', async () => {
+          if (saveBtn.disabled) return;
+          await _currentSaveFn();
+      });
+
+      revertBtn.addEventListener('click', () => {
+          for (const key of Object.keys(dirty)) delete dirty[key];
+          draftGreetings = [...initialGreetings];
+          greetingsDirty = false;
+          _currentIsDirty = false;
+          _renderCharDetail(entity);
+      });
+
+      return pane;
+  }
+
+  // ─── Overrides Tab ────────────────────────────────────────────────────────────
+
+  function _buildOverrideRow(entity, fieldDef) {
+      const row = document.createElement('div');
+      row.className = 'scp-char-ov-row';
+
+      const label = document.createElement('label');
+      label.className = 'scp-sp-check';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      const span = document.createElement('span');
+      span.textContent = fieldDef.label;
+      label.appendChild(cb);
+      label.appendChild(span);
+
+      const resetBtn = document.createElement('button');
+      resetBtn.className = 'scp-sp-ov-clear';
+      resetBtn.title = 'Clear override';
+      resetBtn.textContent = '↺';
+
+      const refresh = () => {
+          const s = getSettings();
+          let ov = getCharFieldOverride(s, entity.id, fieldDef.key);
+          const globalDefault = getEffectiveCharField(s, fieldDef.key);
+          
+          if (ov !== undefined && ov === globalDefault) {
+              setCharFieldOverride(s, entity.id, fieldDef.key, undefined);
+              saveSettings();
+              ov = undefined;
+          }
+          
+          const hasOv = ov !== undefined;
+          cb.checked = hasOv ? ov : globalDefault;
+          row.classList.toggle('scp-char-ov-row-active', hasOv);
+          resetBtn.disabled = !hasOv;
+          resetBtn.classList.toggle('active', hasOv);
+      };
+      refresh();
+      
+      row._refreshOverride = refresh;
+
+      cb.addEventListener('change', () => {
+          const s = getSettings();
+          const globalDefault = getEffectiveCharField(s, fieldDef.key);
+          if (cb.checked === globalDefault) {
+              setCharFieldOverride(s, entity.id, fieldDef.key, undefined);
+          } else {
+              setCharFieldOverride(s, entity.id, fieldDef.key, cb.checked);
+          }
+          saveSettings();
+          refresh();
+      });
+
+      resetBtn.addEventListener('click', () => {
+          setCharFieldOverride(getSettings(), entity.id, fieldDef.key, undefined);
+          saveSettings();
+          refresh();
+      });
+
+      row.appendChild(label);
+      row.appendChild(resetBtn);
+      return row;
+  }
+
+  function _buildOverridesTab(entity) {
+      const pane = document.createElement('div');
+      pane.className = 'scp-char-pane scp-char-pane-overrides';
+
+      const hint = document.createElement('div');
+      hint.className = 'scp-char-ov-hint';
+      hint.textContent = `Override which fields of ${entity.name} are sent to AI context. Unchecked falls back to global settings.`;
+      pane.appendChild(hint);
+
+      OV_FIELDS.forEach(f => pane.appendChild(_buildOverrideRow(entity, f)));
+      return pane;
+  }
+
+  // ─── Detail Panel ─────────────────────────────────────────────────────────────
+
+  function _renderCharDetail(entity) {
+      const main = document.getElementById('scp-char-main');
+      if (!main) return;
+      main.innerHTML = '';
+
+      // Reset dirty state for new entity render
+      _currentIsDirty = false;
+      _currentSaveFn = null;
+
+      const banner = _buildBanner(entity);
+      main.appendChild(banner);
+
+      // Action buttons in banner top-right
+      const bannerActions = document.createElement('div');
+      bannerActions.className = 'scp-char-banner-actions';
+
+      const saveBtn = document.createElement('button');
+      saveBtn.className = 'scp-action-btn scp-char-banner-save-btn';
+      saveBtn.innerHTML = `${I.check}<span>Save</span>`;
+      saveBtn.disabled = true;
+      saveBtn.style.opacity = '0.4';
+
+      const revertBtn = document.createElement('button');
+      revertBtn.className = 'scp-action-btn';
+      revertBtn.innerHTML = `${I.x}<span>Revert</span>`;
+      revertBtn.disabled = true;
+      revertBtn.style.opacity = '0.4';
+
+      bannerActions.appendChild(saveBtn);
+      bannerActions.appendChild(revertBtn);
+
+      const backupResourceKey = entity.isPersona
+          ? (entity.avatar ? `persona:${entity.avatar}` : null)
+          : (entity.char?.avatar ? `card:${entity.char.avatar}` : null);
+      if (backupResourceKey) {
+          const backups = listBackups(backupResourceKey);
+          if (backups.length) {
+              const bkSel = document.createElement('select');
+              bkSel.className = 'scp-sp-select';
+              bkSel.style.cssText = 'font-size:11px;max-width:130px;padding:3px 6px;';
+              bkSel.title = entity.isPersona ? 'Restore a pre-edit backup of this persona' : 'Restore a pre-edit backup of this character card';
+              const ph = document.createElement('option');
+              ph.value = '';
+              ph.textContent = `↺ Backups (${backups.length})`;
+              bkSel.appendChild(ph);
+              for (const b of backups) {
+                  const o = document.createElement('option');
+                  o.value = b.id;
+                  const ts = new Date(b.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                  o.textContent = `${ts} — ${b.label.slice(0, 32)}`;
+                  bkSel.appendChild(o);
+              }
+              bkSel.addEventListener('change', async () => {
+                  const bId = bkSel.value;
+                  if (!bId) return;
+                  bkSel.disabled = true;
+                  const ok = entity.isPersona
+                      ? await undoPersonaEdit(entity.avatar, bId)
+                      : await undoCardEdit(entity.char, bId);
+                  bkSel.disabled = false;
+                  bkSel.value = '';
+                  if (ok) {
+                      toastr.success(entity.isPersona ? 'Persona restored from backup.' : 'Character restored from backup.', EXT_DISPLAY);
+                      _renderCharDetail(entity);
+                  } else {
+                      toastr.error('Failed to restore backup.', EXT_DISPLAY);
+                  }
+              });
+              bannerActions.appendChild(bkSel);
+          }
+      }
+
+      banner.appendChild(bannerActions);
+
+      const tabs = document.createElement('div');
+      tabs.className = 'scp-char-tabs';
+      const tabInfo = document.createElement('button');
+      tabInfo.className = 'scp-char-tab active';
+      tabInfo.textContent = 'Current Info';
+      const tabOv = document.createElement('button');
+      tabOv.className = 'scp-char-tab';
+      tabOv.textContent = 'Overrides';
+      tabOv.disabled = entity.isPersona;
+      tabs.appendChild(tabInfo);
+      tabs.appendChild(tabOv);
+      main.appendChild(tabs);
+
+      const paneInfo = _buildCurrentInfoTab(entity, saveBtn, revertBtn);
+      const paneOv = entity.isPersona ? null : _buildOverridesTab(entity);
+      main.appendChild(paneInfo);
+      if (paneOv) { paneOv.style.display = 'none'; main.appendChild(paneOv); }
+
+      const showInfoTab = () => {
+          tabInfo.classList.add('active'); tabOv.classList.remove('active');
+          paneInfo.style.display = ''; if (paneOv) paneOv.style.display = 'none';
+          bannerActions.style.display = 'flex';
+          _lastActiveTab = 'info';
+      };
+      const showOvTab = () => {
+          if (entity.isPersona) return;
+          tabOv.classList.add('active'); tabInfo.classList.remove('active');
+          paneInfo.style.display = 'none'; paneOv.style.display = '';
+          bannerActions.style.display = 'none';
+          _lastActiveTab = 'overrides';
+      };
+
+      tabInfo.addEventListener('click', showInfoTab);
+      tabOv.addEventListener('click', showOvTab);
+
+      // Restore last active tab
+      if (_lastActiveTab === 'overrides' && !entity.isPersona) {
+          showOvTab();
+      }
+
+      // Restore scroll position after layout
+      requestAnimationFrame(() => { main.scrollTop = _lastScrollTop; });
+  }
+
+  // ─── Public API ───────────────────────────────────────────────────────────────
+
+  function openCharacterManager() {
+      const overlay = document.getElementById('scp-char-overlay');
+      if (!overlay) return;
+
+      // Move panel inside copilot window for inline display
+      const win = document.getElementById('scp-window');
+      if (win && overlay.parentElement !== win) {
+          win.appendChild(overlay);
+      }
+
+      applyCustomTheme(getSettings().customTheme || THEME_PRESETS.default);
+      _renderCharList();
+      overlay.style.display = 'flex';
+      bringWindowToFront();
+  }
+
+  async function closeCharacterManager() {
+      const overlay = document.getElementById('scp-char-overlay');
+      if (!overlay) return;
+
+      // Save scroll position before close
+      const mainEl = document.getElementById('scp-char-main');
+      if (mainEl) _lastScrollTop = mainEl.scrollTop;
+
+      if (_currentIsDirty && _currentSaveFn) {
+          _showUnsavedDialog(
+              async () => {
+                  const ok = await _currentSaveFn();
+                  if (ok !== false) {
+                      _currentIsDirty = false; _currentSaveFn = null;
+                      overlay.style.display = 'none';
+                  }
+              },
+              () => {
+                  _currentIsDirty = false; _currentSaveFn = null;
+                  overlay.style.display = 'none';
+              }
+          );
           return;
       }
 
-      for (const meta of entries) {
-          const isCurrent = activeSess && meta.id === activeSess.id;
-          const item = document.createElement('div');
-          item.className = `scp-sess-item${isCurrent ? ' active' : ''}`;
-          item.dataset.id = meta.id;
+      _currentIsDirty = false;
+      _currentSaveFn = null;
+      overlay.style.display = 'none';
+  }
 
-          const mainCol = document.createElement('div');
-          mainCol.className = 'scp-sess-item-main';
-
-          const topRow = document.createElement('div');
-          topRow.className = 'scp-sess-item-top';
-
-          const dot = document.createElement('span');
-          dot.className = 'scp-sess-item-dot';
-          const nameSpan = document.createElement('span');
-          nameSpan.className = 'scp-sess-item-name';
-          nameSpan.textContent = `${meta.isPinned ? '📌 ' : ''}${meta.name || 'Session'}`;
-          const count = document.createElement('span');
-          count.className = 'scp-sess-item-count';
-          count.textContent = meta.messageCount ?? 0;
-
-          topRow.append(dot, nameSpan, count);
-          if (meta.isTemporary) {
-              const badge = document.createElement('span');
-              badge.className = 'scp-sess-tmp-badge';
-              badge.title = 'Temporary session — will be deleted on switch';
-              badge.textContent = 'tmp';
-              topRow.appendChild(badge);
-          }
-          mainCol.appendChild(topRow);
-
-          const charTags = (meta.links?.characters || []).slice(0, 3).map(c => `🎭 ${String(c).replace(/\.[^/.]+$/, '')}`);
-          const bookTags = (meta.links?.lorebooks || []).slice(0, 2).map(b => `📚 ${b}`);
-          const allTags = [...charTags, ...bookTags];
-          if (allTags.length) {
-              const tagsRow = document.createElement('div');
-              tagsRow.className = 'scp-sess-item-tags';
-              tagsRow.textContent = allTags.join(' · ');
-              mainCol.appendChild(tagsRow);
-          }
-
-          item.appendChild(mainCol);
-
-          if (isCurrent && activeSess) {
-              const tmpBtn = document.createElement('button');
-              tmpBtn.className = `scp-sess-tmp-btn${activeSess.isTemporary ? ' active' : ''}`;
-              tmpBtn.title = activeSess.isTemporary ? 'Make permanent' : 'Make temporary';
-              tmpBtn.innerHTML = '⏱';
-              tmpBtn.addEventListener('click', e => {
-                  e.stopPropagation();
-                  activeSess.isTemporary = !activeSess.isTemporary;
-                  saveSessionsToMetadata();
-                  refreshSessionDropdown();
-              });
-              item.appendChild(tmpBtn);
-          }
-
-          item.addEventListener('click', async () => {
-              if (activeSess && activeSess.isTemporary && activeSess.id !== meta.id) {
-                  const ok = await showCustomDialog({
-                      type: 'confirm',
-                      title: 'Delete Temporary Session?',
-                      message: 'Your current session is temporary. Switching will permanently delete it. Continue?',
-                  });
-                  if (!ok) return;
-              }
-
-              const loaded = await loadAndActivateSession(meta.id);
-              if (!loaded) {
-                  setActiveSession(meta.id);
-              }
-              refreshSessionDropdown();
-              renderSession(getCurrentSession());
-              renderContextPills();
-              document.getElementById('scp-sess-panel')?.classList.remove('open');
-              document.getElementById('scp-sess-trigger')?.classList.remove('open');
-          });
-          listEl.appendChild(item);
+  function resetCharManagerOnChatChange() {
+      if (_currentIsDirty) return;
+      _selectedEntityId = null;
+      _lastScrollTop = 0;
+      const overlay = document.getElementById('scp-char-overlay');
+      if (overlay && overlay.style.display !== 'none' && overlay.style.display !== '') {
+          _renderCharList();
       }
   }
 
-  function addWandButton() {
-      const menu = document.getElementById('extensionsMenu');
-      if (!menu || document.getElementById('scp-wand-btn')) return;
-      const btn = document.createElement('div');
-      btn.id = 'scp-wand-btn';
-      btn.classList.add('list-group-item', 'flex-container', 'flexGap5');
-      btn.innerHTML = `<div class="fa-solid fa-robot extensionsMenuExtensionButton"></div><span>${EXT_DISPLAY}</span>`;
-      btn.style.display = getSettings().enabled ? '' : 'none';
-      btn.addEventListener('click', () => toggleVisibility());
-      menu.appendChild(btn);
+  function setupCharacterManagerListeners() {
+      const overlay = document.getElementById('scp-char-overlay');
+      if (!overlay) return;
+      let _mouseDownTarget = null;
+      overlay.addEventListener('mousedown', e => { _mouseDownTarget = e.target; });
+      overlay.addEventListener('click', e => { if (e.target === overlay && _mouseDownTarget === overlay) closeCharacterManager(); });
+      document.getElementById('scp-char-close')?.addEventListener('click', () => closeCharacterManager());
+
+      document.querySelectorAll('#scp-char-scope-tabs .scp-mgr-scope-btn').forEach(btn => {
+          btn.addEventListener('click', () => {
+              _charScope = btn.dataset.scope || 'session';
+              _renderCharList();
+          });
+      });
+
+      document.getElementById('scp-char-search')?.addEventListener('input', (e) => {
+          _charSearchQuery = e.target.value || '';
+          _renderCharList();
+      });
   }
 
-  function attachWindowListeners() {
+  var featureCharacterManagerUi = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    closeCharacterManager: closeCharacterManager,
+    openCharacterManager: openCharacterManager,
+    resetCharManagerOnChatChange: resetCharManagerOnChatChange,
+    setupCharacterManagerListeners: setupCharacterManagerListeners
+  });
+
+  function bindWindowControls() {
       const windowEl = document.getElementById(WIN_ID);
       const iconEl = document.getElementById(ICON_ID);
-      const modalEl = document.getElementById(MODAL_ID);
 
       if (windowEl) {
           makeDraggable(document.getElementById('scp-drag-handle'), windowEl);
@@ -26294,54 +26323,13 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
       if (iconEl) makeIconDraggable(iconEl);
 
       document.getElementById('scp-ghost-btn')?.addEventListener('click', () => toggleGhostMode());
+  }
 
-      document.getElementById('scp-pin-sess-btn')?.addEventListener('click', () => {
-          const pinned = togglePinActiveSession();
-          updatePinButtonUI();
-          refreshSessionDropdown();
-          toastr.info(
-              pinned
-                  ? 'Session pinned — stays open across character & chat switches.'
-                  : 'Session unpinned.',
-              EXT_DISPLAY,
-              { timeOut: 2500 }
-          );
-      });
-
-      document.querySelectorAll('#scp-sess-tabs .scp-sess-filter-btn').forEach(btn => {
-          btn.addEventListener('click', e => {
-              e.stopPropagation();
-              _sessFilter = btn.dataset.sessFilter || 'current';
-              refreshSessionDropdown();
-          });
-      });
-
-      const sessSearchInp = document.getElementById('scp-sess-search');
-      if (sessSearchInp) {
-          sessSearchInp.addEventListener('click', e => e.stopPropagation());
-          sessSearchInp.addEventListener('input', () => {
-              _sessSearchQuery = sessSearchInp.value;
-              refreshSessionDropdown();
-          });
-      }
-
-      // Session dropdown
-      document.getElementById('scp-sess-trigger')?.addEventListener('click', e => {
-          e.stopPropagation();
-          if (state.generating) { toastr.warning('Please wait for generation to finish.', EXT_DISPLAY); return; }
-          const panel = document.getElementById('scp-sess-panel'); const trigger = document.getElementById('scp-sess-trigger');
-          const isOpen = panel.classList.contains('open');
-          panel.classList.toggle('open', !isOpen); trigger.classList.toggle('open', !isOpen);
-          if (!isOpen) {
-              refreshSessionDropdown();
-              setTimeout(() => document.getElementById('scp-sess-search')?.focus(), 40);
-          }
-      });
+  function closeDropdownsOnOutsideClick() {
       document.addEventListener('click', e => {
           const dd = document.getElementById('scp-sess-dropdown');
           if (dd && !dd.contains(e.target)) {
-              document.getElementById('scp-sess-panel')?.classList.remove('open');
-              document.getElementById('scp-sess-trigger')?.classList.remove('open');
+              closeSessionPanel();
           }
           const menuDd = document.getElementById('scp-menu-dropdown');
           if (menuDd && !menuDd.contains(e.target)) {
@@ -26354,70 +26342,9 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
               });
           }
       });
+  }
 
-      document.getElementById('scp-new-sess-btn')?.addEventListener('click', async () => {
-          const bucket = getChatBucket();
-          const activeSess = bucket.sessions.find(s => s.id === bucket.activeSessionId);
-          if (activeSess && activeSess.isTemporary) {
-              const ok = await showCustomDialog({
-                  type: 'confirm',
-                  title: 'Delete Temporary Session?',
-                  message: 'Your current session is temporary. Creating a new one will permanently delete it. Continue?'
-              });
-              if (!ok) return;
-          }
-
-          const defaultName = `Session ${bucket.sessions.length + 1}`;
-          const result = await showSessionDialog({ defaultName });
-          if (result === null) return;
-          
-          Promise.resolve().then(function () { return session; }).then(m => {
-              m.createSession(result.name.trim() || defaultName, result.isTemporary);
-              refreshSessionDropdown(); 
-              renderSession(getCurrentSession());
-              document.getElementById('scp-sess-panel')?.classList.remove('open');
-              document.getElementById('scp-sess-trigger')?.classList.remove('open');
-          });
-      });
-
-      document.getElementById('scp-rename-sess-btn')?.addEventListener('click', async () => {
-          const sess = getCurrentSession();
-          const oldName = sess.name;
-          const newName = await showCustomDialog({ type: 'prompt', title: 'Rename Session', message: 'New session name:', defaultValue: sess.name });
-          if (!newName?.trim() || newName.trim() === oldName) return;
-          sess.name = newName.trim(); 
-          Promise.resolve().then(function () { return session; }).then(m => m.saveSessionsToMetadata());
-          refreshSessionDropdown();
-          _dbgAdd('SESSION_RENAMED', { id: sess.id, oldName, newName: sess.name });
-      });
-
-      document.getElementById('scp-del-sess-btn')?.addEventListener('click', async () => {
-          const bucket = getChatBucket();
-          if (!bucket.sessions.length) return;
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Session', message: 'Delete this session and all its messages? This cannot be undone.' });
-          if (!ok) return;
-          const newSess = deleteCurrentSession();
-          refreshSessionDropdown(); renderSession(newSess);
-      });
-
-      document.getElementById('scp-export-sess-btn')?.addEventListener('click', () => { 
-          document.getElementById('scp-sess-panel')?.classList.remove('open');
-          document.getElementById('scp-sess-trigger')?.classList.remove('open');
-          exportCurrentSession(); 
-      });
-      
-      document.getElementById('scp-import-sess-btn')?.addEventListener('click', () => { 
-          document.getElementById('scp-sess-panel')?.classList.remove('open');
-          document.getElementById('scp-sess-trigger')?.classList.remove('open');
-          importSession(() => {
-              refreshSessionDropdown();
-              renderSession(getCurrentSession());
-          }); 
-      });
-
-      _setupAttachButton();
-
-      // Toolbar actions
+  function bindToolbar() {
       document.getElementById('scp-regen-btn')?.addEventListener('click', () => {
           const sess = getCurrentSession();
           if (!sess.messages.length || state.generating) return;
@@ -26425,8 +26352,8 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
           for (let i = sess.messages.length - 1; i >= 0; i--) { if (sess.messages[i].role === 'user') { lastUserIdx = i; break; } }
           if (lastUserIdx === -1) return;
           const userMsg = sess.messages[lastUserIdx];
-          Promise.resolve().then(function () { return session; }).then(m => m.truncateAfter(sess, userMsg.id));
-          Promise.resolve().then(function () { return uiChat; }).then(m => m.removeMsgElAfter(userMsg.id));
+          truncateAfter(sess, userMsg.id);
+          removeMsgElAfter(userMsg.id);
           runGenerate(sess, userMsg.content, false);
       });
 
@@ -26461,7 +26388,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
 
       document.getElementById('scp-qp-toggle-btn')?.addEventListener('click', () => {
           const s = getSettings(); s.quickPromptsVisible = !s.quickPromptsVisible; saveSettings();
-          Promise.resolve().then(function () { return uiWidgets; }).then(m => m.renderQuickPromptsBar());
+          renderQuickPromptsBar();
       });
 
       document.getElementById('scp-inspect-btn')?.addEventListener('click', () => openInspector());
@@ -26475,7 +26402,9 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
               qpBar.scrollLeft += delta;
           }, { passive: false });
       }
-      
+  }
+
+  function bindSearch() {
       document.getElementById('scp-search-close')?.addEventListener('click', () => closeSearch());
       document.getElementById('scp-search-prev')?.addEventListener('click', () => navigateSearch(-1));
       document.getElementById('scp-search-next')?.addEventListener('click', () => navigateSearch(1));
@@ -26493,6 +26422,10 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
               if (e.key === 'Escape') { e.stopPropagation(); closeSearch(); }
           });
       }
+  }
+
+  function bindComposer() {
+      _setupAttachButton();
 
       document.getElementById('scp-stop-btn')?.addEventListener('click', () => {
           state.abortController?.abort();
@@ -26521,26 +26454,25 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
           const rawText = inputEl?.value.trim();
           if (!rawText && !state.pendingAttachments.length || state.generating) return;
           
-          const { expandMacros, getEffectiveSettings } = await Promise.resolve().then(function () { return session; });
           const _s = getEffectiveSettings();
           const text = _s.autoExpandMacros ? expandMacros(rawText || '') : (rawText || '');
           if (inputEl) { inputEl.value = ''; autoResize(inputEl); }
           
-          Promise.resolve().then(function () { return featureAttachments; }).then(async m => {
-              const processedAtts = await m._processAttachmentsBeforeSend(state.pendingAttachments, false);
-              state.pendingAttachments = [];
-              m._renderAttachmentPreviews();
-              runGenerate(getCurrentSession(), text, true, processedAtts).catch(console.error);
-          });
+          const processedAtts = await _processAttachmentsBeforeSend(state.pendingAttachments, false);
+          state.pendingAttachments = [];
+          _renderAttachmentPreviews();
+          runGenerate(getCurrentSession(), text, true, processedAtts).catch(console.error);
       });
+  }
 
-      // Modals
+  function bindInspector() {
+      const modalEl = document.getElementById(MODAL_ID);
+
       document.getElementById('scp-modal-close')?.addEventListener('click', () => { if (modalEl) modalEl.style.display = 'none'; });
       let _modalMouseDown = null;
       modalEl?.addEventListener('mousedown', e => { _modalMouseDown = e.target; });
       modalEl?.addEventListener('click', e => { if (e.target === modalEl && _modalMouseDown === modalEl) modalEl.style.display = 'none'; });
       
-      // Diff Modal
       const diffModal = document.getElementById('scp-diff-modal');
       document.getElementById('scp-diff-close')?.addEventListener('click', () => { if (diffModal) diffModal.style.display = 'none'; });
       let _diffMouseDown = null;
@@ -26578,10 +26510,12 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
           if (activeTab?.dataset.tab === 'json') {
               copyText(document.getElementById('scp-ctx-json')?.textContent || '');
           } else {
-              Promise.resolve().then(function () { return uiWidgets; }).then(m => copyText(formatPayloadAsText(m._lastInspectorMessages || [])));
+              copyText(formatPayloadAsText(_lastInspectorMessages || []));
           }
       });
+  }
 
+  function bindDepthAndEffort() {
       const depthSlider = document.getElementById('scp-depth-slider');
       if (depthSlider) {
           depthSlider.value = getSettings().contextDepth;
@@ -26616,6 +26550,86 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
           });
       }
       setupDepthClickEdit();
+  }
+
+  function attachWindowListeners() {
+      bindWindowControls();
+      bindSessionControls();
+      closeDropdownsOnOutsideClick();
+      bindToolbar();
+      bindSearch();
+      bindComposer();
+      bindInspector();
+      bindDepthAndEffort();
+  }
+
+  /** Where the host serves this extension from, and the version its manifest declares. */
+  let extVersion = '?';
+  let __extPath = 'third-party/ST-Copilot';
+
+  if (document.currentScript && document.currentScript.src) {
+      const match = new URL(document.currentScript.src).pathname.match(/\/scripts\/extensions\/(.+)\/[^/]+\.js$/);
+      if (match) __extPath = match[1];
+  } else {
+      for (let s of document.getElementsByTagName('script')) {
+          if (s.src && s.src.includes('index.js') && s.src.toLowerCase().includes('copilot')) {
+              const match = new URL(s.src).pathname.match(/\/scripts\/extensions\/(.+)\/[^/]+\.js$/);
+              if (match) { __extPath = match[1]; break; }
+          }
+      }
+  }
+
+  async function loadManifestVersion() {
+      try {
+          const res = await fetch(`/scripts/extensions/${__extPath}/manifest.json`);
+          if (res.ok) {
+              const manifest = await res.json();
+              extVersion = manifest.version || CHANGELOG[0]?.version || '?';
+          } else {
+              extVersion = CHANGELOG[0]?.version || '?';
+          }
+      } catch (_) {
+          extVersion = CHANGELOG[0]?.version || '?';
+      }
+  }
+
+  registerPersonaPromptBuilder(buildPersonaAIInstructions);
+
+  async function injectUI() {
+      const ctx = SillyTavern.getContext();
+      const parseTemplate = (html) => {
+          if (!html) return '';
+          return html.replace(/\$\{I\.([a-zA-Z0-9_]+)\}/g, (_, iconName) => I[iconName] || '');
+      };
+      const loadAndInject = async (templateName) => {
+          const html = await ctx.renderExtensionTemplateAsync(__extPath, templateName);
+          if (html) {
+              const wrapper = document.createElement('div');
+              wrapper.innerHTML = parseTemplate(html);
+              while (wrapper.firstChild) document.body.appendChild(wrapper.firstChild);
+          } else {
+              console.error(`[${EXT_DISPLAY}] Couldn't load HTML: ${templateName}.html`);
+          }
+      };
+      const templates = ['window', 'lorebook_manager', 'character_manager', 'settings_overlay', 'chat_picker'];
+      await Promise.all(templates.map(loadAndInject));
+
+      const iconEl = document.getElementById(ICON_ID);
+      if (iconEl && iconEl.parentElement !== document.body) {
+          document.body.appendChild(iconEl);
+      }
+  }
+
+  function addWandButton() {
+      const menu = document.getElementById('extensionsMenu');
+      if (!menu || document.getElementById('scp-wand-btn')) return;
+      const btn = document.createElement('div');
+      btn.id = 'scp-wand-btn';
+      btn.classList.add('list-group-item', 'flex-container', 'flexGap5');
+      btn.innerHTML = `<div class="fa-solid fa-robot extensionsMenuExtensionButton"></div><span>${EXT_DISPLAY}</span>`;
+      btn.style.display = getSettings().enabled ? '' : 'none';
+      btn.addEventListener('click', () => toggleVisibility());
+      menu.appendChild(btn);
   }
 
   async function init() {
@@ -27217,9 +27231,33 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
     dbgDownload: dbgDownload
   });
 
-  exports.refreshSessionDropdown = refreshSessionDropdown;
-  exports.updatePinButtonUI = updatePinButtonUI;
+  // Backward-compatible barrel re-exporting the split LLM modules.
 
-  return exports;
+  var api = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    _buildAiContextForHistoryMsg: _buildAiContextForHistoryMsg,
+    _compactToolCallsForStorage: _compactToolCallsForStorage,
+    _getLiveConnection: _getLiveConnection,
+    _joinContinuation: _joinContinuation,
+    _liveChatCompletionFields: _liveChatCompletionFields,
+    assembleMessages: assembleMessages,
+    buildContinuationRequest: buildContinuationRequest,
+    buildMacroContextBlock: buildMacroContextBlock,
+    buildSystemContent: buildSystemContent,
+    buildUserPersonaPromptBlock: buildUserPersonaPromptBlock,
+    cacheFullToolCalls: cacheFullToolCalls,
+    callGenerate: callGenerate,
+    deepExtract: deepExtract,
+    estimateTokens: estimateTokens,
+    formatPayloadAsText: formatPayloadAsText,
+    getFullToolCalls: getFullToolCalls,
+    getMainChatSlice: getMainChatSlice,
+    getPayloadTokenBreakdown: getPayloadTokenBreakdown,
+    registerPersonaPromptBuilder: registerPersonaPromptBuilder,
+    resolveReasoningParams: resolveReasoningParams,
+    runContinue: runContinue,
+    runGenerate: runGenerate,
+    runToolRounds: runToolRounds
+  });
 
-})({});
+})();
