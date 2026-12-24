@@ -5987,21 +5987,67 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
    * - Commits all card-file edits in ONE POST /api/characters/merge-attributes call
    * - Runs rename_character last so file paths remain valid throughout
    */
-  async function applyCardOpsEngine(char, ops) {
-      if (!char || !Array.isArray(ops) || !ops.length) {
-          return { applied: [], failed: Array.isArray(ops) ? ops.map(op => ({ op, error: 'No active character' })) : [], backupId: null, char };
+  /**
+   * Applies one text edit (overwrite, prepend, append or patches) and returns the new text.
+   * @param {string} current
+   * @param {object} op
+   * @param {string} label names the field in error messages
+   */
+  function _editText(current, op, label) {
+      const value = String(op.value ?? op.text ?? '');
+      switch (op.action) {
+          case 'overwrite': case 'set_field': case 'replace_greeting':
+              return value;
+          case 'prepend': case 'prepend_field':
+              return value + (current ? '\n\n' + current : '');
+          case 'append_text': case 'append_field':
+              return (current ? current + '\n\n' : '') + value;
+          case 'replace': case 'patch_field': case 'patch_greeting':
+              return (op.patches || []).reduce((text, patch) => {
+                  const search = patch.search || patch.anchor || '';
+                  const { result, matched } = applySearchReplaceToField(text, search, patch.replace ?? '');
+                  if (!matched) throw new Error(`Anchor not found in ${label}: "${search.slice(0, 60)}"`);
+                  return result;
+              }, current);
+          default:
+              throw new Error(`Unsupported action "${op.action}" on ${label}`);
       }
+  }
 
-      const ctx = SillyTavern.getContext();
-      const origAvatar = char.avatar;
-      const preSnapshot = _snapshotCard(char);
-      const backupId = createBackup(`card:${origAvatar}`, `${ops.length} edit(s) to "${char.name || origAvatar}"`, preSnapshot);
+  /** What a proposed change would do, for the diff view. Patches that don't match are skipped. */
+  function previewCharChange(c, char) {
+      if (c.field === 'alternate_greetings' && (c.action === 'append' || c.action === 'add_greeting')) {
+          return { original: '', next: String(c.value ?? '') };
+      }
+      const original = c.field === 'alternate_greetings'
+          ? String(char.data?.alternate_greetings?.[(c.index || 1) - 1] || '')
+          : String(getCharFieldValue(char, c.field) || '');
+      const tagList = original.split(',').map(t => t.trim()).filter(Boolean);
+      const changed = c.tags || [];
+      switch (c.action) {
+          case 'remove_greeting': return { original, next: '' };
+          case 'rename_character': return { original, next: String(c.value ?? '') };
+          case 'set_tags': return { original, next: changed.join(', ') };
+          case 'add_tags': return { original, next: [...new Set([...tagList, ...changed])].join(', ') };
+          case 'remove_tags': {
+              const removed = new Set(changed.map(t => t.toLowerCase()));
+              return { original, next: tagList.filter(t => !removed.has(t.toLowerCase())).join(', ') };
+          }
+          case 'overwrite': case 'prepend': case 'append_text': case 'replace_greeting':
+              return { original, next: _editText(original, c, c.field) };
+          default: {
+              const next = (c.patches || []).reduce((text, p) => applySearchReplaceToField(text, p.search || p.anchor || '', p.replace ?? '').result, original);
+              return { original, next };
+          }
+      }
+  }
 
-      const applied = [];
-      const failed = [];
-
+  /**
+   * Collects edits to a card without touching the live one, so an edit that fails validation
+   * changes nothing. `working` is the edited card; `payload` holds only what changed, for the server.
+   */
+  function _createCardDraft(char) {
       const srcData = char.data && typeof char.data === 'object' ? char.data : {};
-      // Clone working card state so failed validation never mutates the live card.
       // Prefer authoritative V2/V3 data.* fields over legacy V1 top-level fields, which on
       // imported V3 cards are often empty or stale and would otherwise cause false V1/V2 mismatches.
       const working = _deepCloneSafe({
@@ -6018,337 +6064,218 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           tags: Array.isArray(srcData.tags) ? [...srcData.tags] : getTagsForCharacter(char),
           data: srcData,
       });
-      if (!Array.isArray(working.data.alternate_greetings)) {
-          working.data.alternate_greetings = typeof working.data.alternate_greetings === 'string' && working.data.alternate_greetings
-              ? [working.data.alternate_greetings]
-              : [];
+      const greetings = working.data.alternate_greetings;
+      if (!Array.isArray(greetings)) working.data.alternate_greetings = typeof greetings === 'string' && greetings ? [greetings] : [];
+      if (!Array.isArray(working.data.tags)) working.data.tags = [...working.tags];
+      return { working, payload: { avatar: char.avatar, data: {} }, tagsChanged: false };
+  }
+
+  function _setDraftField({ working, payload }, field, value) {
+      if (V3_READONLY_COMPLEX_FIELDS.has(field)) {
+          throw new Error(`"${field}" is a structured card object and cannot be overwritten as plain text`);
       }
-      if (!Array.isArray(working.data.tags)) {
-          working.data.tags = [...working.tags];
+      const setData = v => { working.data[field] = v; payload.data[field] = v; };
+      if (V3_ARRAY_STRING_FIELDS.has(field)) {
+          if (!Array.isArray(value)) throw new Error(`"${field}" must be an array of strings`);
+          setData(value.map(item => String(item ?? '')));
+          return;
+      }
+      if (V3_OBJECT_FIELDS.has(field)) {
+          if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`"${field}" must be a plain object`);
+          setData(_deepCloneSafe(value));
+          return;
+      }
+      if (field === 'depth_prompt') {
+          const current = working.data.extensions?.depth_prompt;
+          const next = typeof value === 'object' && value !== null
+              ? { ...(current || {}), ...value }
+              : { ...(current || { depth: 4, role: 'system' }), prompt: String(value ?? '') };
+          working.data.extensions = { ...(working.data.extensions || {}), depth_prompt: next };
+          payload.data.extensions = { ...(payload.data.extensions || {}), depth_prompt: next };
+          return;
+      }
+      const text = String(value ?? '');
+      setData(text);
+      // V1 readers look for these at the top level.
+      const mirror = field === 'creator_notes' ? 'creatorcomment' : (V1_MIRROR_FIELDS.has(field) ? field : null);
+      if (mirror) { working[mirror] = text; payload[mirror] = text; }
+  }
+
+  function _editAspect({ working, payload }, op) {
+      const AE_KEY = 'st-description-swap-fields';
+      const aeName = op.field.split('evolutia_char:')[1];
+      const aeState = working.data.extensions?.[AE_KEY];
+      if (!aeState) throw new Error('Evolutia state missing');
+      const activeId = aeState.activeAlterEgoId || 'base';
+      const alterEgos = Array.isArray(aeState.alterEgos) ? aeState.alterEgos : [];
+      const activeEgo = alterEgos.find(a => a.id === activeId) || alterEgos[0];
+      const fields = [activeEgo?.fields, aeState.fields].find(Array.isArray) || [];
+      const key = v => String(v || '').trim().toLowerCase();
+      const target = fields.find(x => key(x.name) === key(aeName) || key(x.id) === key(aeName));
+      if (!target) throw new Error(`Aspect field "${aeName}" not found`);
+      target.content = _editText(String(target.content || ''), op, `"${op.field}"`);
+      payload.data.extensions = { ...(payload.data.extensions || {}), [AE_KEY]: aeState };
+  }
+
+  function _reorderGreetings(greetings, order) {
+      if (order.length !== greetings.length) throw new Error(`reorder_greetings length (${order.length}) must match greetings count (${greetings.length})`);
+      const seen = new Set();
+      return order.map(pos => {
+          const idx = pos - 1;
+          if (idx < 0 || idx >= greetings.length || seen.has(idx)) throw new Error(`Invalid greeting index ${pos} in reorder_greetings`);
+          seen.add(idx);
+          return greetings[idx];
+      });
+  }
+
+  function _editGreetings({ working, payload }, op) {
+      let greetings = [...working.data.alternate_greetings];
+      const indexOf = fallback => {
+          const idx = (parseInt(op.index, 10) || fallback) - 1;
+          if (idx < 0 || idx >= greetings.length) throw new Error(`Greeting index ${op.index} out of range (1..${greetings.length})`);
+          return idx;
+      };
+      if (op.action === 'append' || op.action === 'add_greeting') greetings.push(String(op.value ?? op.text ?? ''));
+      else if (op.action === 'remove_greeting') greetings.splice(indexOf(0), 1); // no index must not remove the first one
+      else if (op.action === 'reorder_greetings') greetings = _reorderGreetings(greetings, Array.isArray(op.order) ? op.order : []);
+      else if (op.action === 'set_all_greetings' && Array.isArray(op.value)) greetings = op.value.map(g => String(g ?? ''));
+      else {
+          const idx = indexOf(1);
+          greetings[idx] = _editText(greetings[idx] || '', op, `greeting #${op.index ?? 1}`);
+      }
+      working.data.alternate_greetings = greetings;
+      payload.data.alternate_greetings = [...greetings];
+  }
+
+  function _editTags(draft, op) {
+      const toList = v => Array.isArray(v)
+          ? v.map(x => String(x || '').trim()).filter(Boolean)
+          : _sanitizeProposedTags(String(v || '')).split(',').map(t => t.trim()).filter(Boolean);
+      const lower = list => new Set(list.map(t => t.toLowerCase()));
+      const current = draft.working.data.tags;
+      const given = toList(op.tags ?? op.value);
+      let tags = [...current];
+      if (op.action === 'set_tags' || op.action === 'overwrite') tags = given;
+      else if (op.action === 'add_tags' || op.action === 'append_text') {
+          const seen = lower(current);
+          for (const t of given) if (!seen.has(t.toLowerCase())) { tags.push(t); seen.add(t.toLowerCase()); }
+      } else if (op.action === 'remove_tags') tags = current.filter(t => !lower(given).has(t.toLowerCase()));
+      else if (op.action === 'prepend') tags = [...given, ...current.filter(t => !lower(given).has(t.toLowerCase()))];
+      else if (op.action === 'replace') tags = toList(_editText(current.join(', '), op, 'tags'));
+
+      draft.working.data.tags = tags;
+      draft.working.tags = [...tags];
+      draft.payload.data.tags = [...tags];
+      draft.payload.tags = [...tags];
+      draft.tagsChanged = true;
+  }
+
+  function _editDraft(draft, op) {
+      const { field } = op;
+      if (field.startsWith('evolutia_char:')) return _editAspect(draft, op);
+      if (field === 'alternate_greetings') return _editGreetings(draft, op);
+      if (field === 'tags') return _editTags(draft, op);
+
+      // Structured V3 fields arrive as arrays or objects rather than text.
+      if (op.action === 'overwrite' || op.action === 'set_field') return _setDraftField(draft, field, op.value ?? '');
+      const { working } = draft;
+      const current = field === 'creator_notes'
+          ? String(working.data.creator_notes ?? working.creatorcomment ?? '')
+          : String(working.data[field] ?? working[field] ?? '');
+      return _setDraftField(draft, field, _editText(current, op, `"${field}"`));
+  }
+
+  /** Validates the draft, saves it in one request, and brings the live card up to date. */
+  async function _commitDraft(ctx, char, { working, payload, tagsChanged }) {
+      const validation = validateCharacterCard(working);
+      if (!validation.ok) throw new Error(`Card validation failed: ${validation.errors.join('; ')}`);
+
+      const res = await fetch('/api/characters/merge-attributes', {
+          method: 'POST',
+          headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text().catch(() => res.statusText)}`);
+
+      // Keep character_book and extensions this code does not know about.
+      const { extensions, ...data } = payload.data;
+      char.data = Object.assign(char.data || {}, data);
+      if (extensions) char.data.extensions = { ...(char.data.extensions || {}), ...extensions };
+      for (const f of [...V1_MIRROR_FIELDS, 'creatorcomment']) {
+          if (payload[f] !== undefined) char[f] = payload[f];
+      }
+      if (tagsChanged) {
+          char.tags = [...working.tags];
+          _syncTagsInHost(ctx, char, working.tags);
+          if (typeof ctx.importTags === 'function') {
+              try { await ctx.importTags(char, { importSetting: 3 }); } catch (_) {}
+          }
+      }
+      await refreshCharacter(char.avatar);
+      _emitCharacterEdited(ctx, char);
+  }
+
+  function _renamedTo(char, op) {
+      const current = char.name || '';
+      // A name is one line, so text is added without the blank line used in card fields.
+      if (op.action === 'prepend') return String(op.value ?? '') + current;
+      if (op.action === 'append_text') return current + String(op.value ?? '');
+      if (op.action === 'replace') return _editText(current, op, 'name').trim();
+      return String(op.value ?? '').trim();
+  }
+
+  const _isRename = op => op.field === 'name' || op.action === 'rename_character';
+  const _isStoredElsewhere = op => op.field === 'authors_note' || op.field === 'user_persona' || op.field.startsWith('evolutia_user:');
+
+  async function applyCardOpsEngine(char, ops) {
+      if (!char || !Array.isArray(ops) || !ops.length) {
+          return { applied: [], failed: Array.isArray(ops) ? ops.map(op => ({ op, error: 'No active character' })) : [], backupId: null, char };
       }
 
-      const mergePayload = { avatar: char.avatar, data: {} };
-      let hasCardMutation = false;
-      let tagsMutated = false;
-      const pendingCardOps = [];
-      const renameOps = [];
-      const sideChannelOps = [];
-
-      for (const op of ops) {
-          if (!op || !op.field) {
-              failed.push({ op, error: 'Missing field' });
-              continue;
-          }
-          if (op.field === 'name' || op.action === 'rename_character') {
-              renameOps.push(op);
-          } else if (op.field === 'authors_note' || op.field === 'user_persona' || op.field.startsWith('evolutia_user:')) {
-              sideChannelOps.push(op);
-          } else {
-              pendingCardOps.push(op);
-          }
-      }
-
-      const setFieldOnWorking = (field, value) => {
-          if (V3_READONLY_COMPLEX_FIELDS.has(field)) {
-              throw new Error(`"${field}" is a structured card object and cannot be overwritten as plain text`);
-          }
-          if (V3_ARRAY_STRING_FIELDS.has(field)) {
-              if (!Array.isArray(value)) {
-                  throw new Error(`"${field}" must be an array of strings`);
-              }
-              const arr = value.map(item => String(item ?? ''));
-              working.data[field] = arr;
-              mergePayload.data[field] = arr;
-              hasCardMutation = true;
-              return;
-          }
-          if (V3_OBJECT_FIELDS.has(field)) {
-              if (!value || typeof value !== 'object' || Array.isArray(value)) {
-                  throw new Error(`"${field}" must be a plain object`);
-              }
-              const cloned = _deepCloneSafe(value);
-              working.data[field] = cloned;
-              mergePayload.data[field] = cloned;
-              hasCardMutation = true;
-              return;
-          }
-          if (field === 'creator_notes') {
-              const s = String(value ?? '');
-              working.data.creator_notes = s;
-              working.creatorcomment = s;
-              mergePayload.data.creator_notes = s;
-              mergePayload.creatorcomment = s;
-          } else if (V1_MIRROR_FIELDS.has(field)) {
-              const s = String(value ?? '');
-              working.data[field] = s;
-              working[field] = s;
-              mergePayload.data[field] = s;
-              mergePayload[field] = s;
-          } else if (field === 'depth_prompt') {
-              if (!working.data.extensions || typeof working.data.extensions !== 'object') working.data.extensions = {};
-              const dp = typeof value === 'object' && value !== null
-                  ? { ...(working.data.extensions.depth_prompt || {}), ...value }
-                  : { ...(working.data.extensions.depth_prompt || { depth: 4, role: 'system' }), prompt: String(value ?? '') };
-              working.data.extensions.depth_prompt = dp;
-              if (!mergePayload.data.extensions) mergePayload.data.extensions = {};
-              mergePayload.data.extensions.depth_prompt = dp;
-          } else {
-              const s = String(value ?? '');
-              working.data[field] = s;
-              mergePayload.data[field] = s;
-          }
-          hasCardMutation = true;
+      const ctx = SillyTavern.getContext();
+      const backupId = createBackup(`card:${char.avatar}`, `${ops.length} edit(s) to "${char.name || char.avatar}"`, _snapshotCard(char));
+      const applied = [];
+      const failed = [];
+      const attempt = async (op, run) => {
+          try { await run(); return true; } catch (e) { failed.push({ op, error: e.message }); return false; }
       };
 
-      const cardOpsSucceeded = [];
+      const valid = ops.filter(op => op?.field || (failed.push({ op, error: 'Missing field' }), false));
+      const renames = valid.filter(_isRename);
+      const elsewhere = valid.filter(op => !_isRename(op) && _isStoredElsewhere(op));
+      const cardOps = valid.filter(op => !_isRename(op) && !_isStoredElsewhere(op));
 
-      for (const op of pendingCardOps) {
-          const { field, action } = op;
-          try {
-              if (field.startsWith('evolutia_char:')) {
-                  const aeName = field.split('evolutia_char:')[1];
-                  const AE_KEY = 'st-description-swap-fields';
-                  if (!working.data.extensions) working.data.extensions = {};
-                  const aeState = working.data.extensions[AE_KEY];
-                  if (!aeState) throw new Error('Evolutia state missing');
-                  const activeId = aeState.activeAlterEgoId || 'base';
-                  const alterEgos = Array.isArray(aeState.alterEgos) ? aeState.alterEgos : [];
-                  const activeEgo = alterEgos.find(a => a.id === activeId) || alterEgos[0];
-                  const fields = Array.isArray(activeEgo?.fields) ? activeEgo.fields : (Array.isArray(aeState.fields) ? aeState.fields : []);
-                  const target = fields.find(x => {
-                      const targetKey = String(aeName).trim().toLowerCase();
-                      return String(x.name || '').trim().toLowerCase() === targetKey || String(x.id || '').trim().toLowerCase() === targetKey;
-                  });
-                  if (!target) throw new Error(`Aspect field "${aeName}" not found`);
-
-                  let nextVal = String(target.content || '');
-                  if (action === 'overwrite') nextVal = String(op.value ?? '');
-                  else if (action === 'prepend') nextVal = String(op.value ?? '') + (nextVal ? '\n\n' + nextVal : '');
-                  else if (action === 'append_text') nextVal = (nextVal ? nextVal + '\n\n' : '') + String(op.value ?? '');
-                  else if (action === 'replace') {
-                      for (const p of (op.patches || [])) {
-                          const { result, matched } = applySearchReplaceToField(nextVal, p.search || p.anchor || '', p.replace ?? '');
-                          if (!matched) throw new Error(`Anchor not found in "${field}": "${(p.search || '').slice(0, 50)}"`);
-                          nextVal = result;
-                      }
-                  }
-                  target.content = nextVal;
-                  if (!mergePayload.data.extensions) mergePayload.data.extensions = {};
-                  mergePayload.data.extensions[AE_KEY] = aeState;
-                  hasCardMutation = true;
-                  cardOpsSucceeded.push(op);
-                  continue;
-              }
-
-              if (field === 'alternate_greetings') {
-                  const greetings = working.data.alternate_greetings;
-                  if (action === 'append' || action === 'add_greeting') {
-                      greetings.push(String(op.value ?? op.text ?? ''));
-                  } else if (action === 'remove_greeting') {
-                      const idx = (parseInt(op.index, 10) || 0) - 1;
-                      if (idx < 0 || idx >= greetings.length) throw new Error(`Greeting index ${op.index} out of range (1..${greetings.length})`);
-                      greetings.splice(idx, 1);
-                  } else if (action === 'reorder_greetings') {
-                      const order = Array.isArray(op.order) ? op.order : [];
-                      if (order.length !== greetings.length) throw new Error(`reorder_greetings length (${order.length}) must match greetings count (${greetings.length})`);
-                      const seen = new Set();
-                      const reordered = [];
-                      for (const pos of order) {
-                          const idx = pos - 1;
-                          if (idx < 0 || idx >= greetings.length || seen.has(idx)) throw new Error(`Invalid greeting index ${pos} in reorder_greetings`);
-                          seen.add(idx);
-                          reordered.push(greetings[idx]);
-                      }
-                      working.data.alternate_greetings = reordered;
-                  } else if (action === 'set_all_greetings' && Array.isArray(op.value)) {
-                      working.data.alternate_greetings = op.value.map(g => String(g ?? ''));
-                  } else {
-                      const idx = (parseInt(op.index, 10) || 1) - 1;
-                      if (idx < 0 || idx >= greetings.length) throw new Error(`Greeting index ${op.index} out of range (1..${greetings.length})`);
-                      if (action === 'overwrite' || action === 'replace_greeting') {
-                          greetings[idx] = String(op.value ?? op.text ?? '');
-                      } else if (action === 'prepend') {
-                          greetings[idx] = String(op.value ?? '') + (greetings[idx] ? '\n\n' + greetings[idx] : '');
-                      } else if (action === 'append_text') {
-                          greetings[idx] = (greetings[idx] ? greetings[idx] + '\n\n' : '') + String(op.value ?? '');
-                      } else if (action === 'replace' || action === 'patch_greeting') {
-                          let current = greetings[idx];
-                          for (const patch of (op.patches || [])) {
-                              const { result, matched } = applySearchReplaceToField(current, patch.search || patch.anchor || '', patch.replace ?? '');
-                              if (!matched) throw new Error(`Anchor not found in greeting #${op.index}`);
-                              current = result;
-                          }
-                          greetings[idx] = current;
-                      } else {
-                          throw new Error(`Unsupported alternate_greetings action "${action}"`);
-                      }
-                  }
-                  mergePayload.data.alternate_greetings = [...working.data.alternate_greetings];
-                  hasCardMutation = true;
-                  cardOpsSucceeded.push(op);
-                  continue;
-              }
-
-              if (field === 'tags') {
-                  let currentTags = [...working.data.tags];
-                  const toArr = (v) => Array.isArray(v)
-                      ? v.map(x => String(x || '').trim()).filter(Boolean)
-                      : _sanitizeProposedTags(String(v || '')).split(',').map(s => s.trim()).filter(Boolean);
-
-                  if (action === 'set_tags' || action === 'overwrite') {
-                      currentTags = toArr(op.tags ?? op.value);
-                  } else if (action === 'add_tags' || action === 'append_text') {
-                      const existingLower = new Set(currentTags.map(t => t.toLowerCase()));
-                      for (const t of toArr(op.tags ?? op.value)) {
-                          if (!existingLower.has(t.toLowerCase())) {
-                              currentTags.push(t);
-                              existingLower.add(t.toLowerCase());
-                          }
-                      }
-                  } else if (action === 'remove_tags') {
-                      const rmLower = new Set(toArr(op.tags ?? op.value).map(t => t.toLowerCase()));
-                      currentTags = currentTags.filter(t => !rmLower.has(t.toLowerCase()));
-                  } else if (action === 'prepend') {
-                      const toAdd = toArr(op.tags ?? op.value);
-                      const addLower = new Set(toAdd.map(t => t.toLowerCase()));
-                      currentTags = [...toAdd, ...currentTags.filter(t => !addLower.has(t.toLowerCase()))];
-                  } else if (action === 'replace') {
-                      let tagStr = currentTags.join(', ');
-                      for (const patch of (op.patches || [])) {
-                          const { result, matched } = applySearchReplaceToField(tagStr, patch.search || patch.anchor || '', patch.replace ?? '');
-                          if (!matched) throw new Error(`Anchor not found in tags`);
-                          tagStr = result;
-                      }
-                      currentTags = toArr(tagStr);
-                  }
-                  working.data.tags = currentTags;
-                  working.tags = [...currentTags];
-                  mergePayload.data.tags = [...currentTags];
-                  mergePayload.tags = [...currentTags];
-                  hasCardMutation = true;
-                  tagsMutated = true;
-                  cardOpsSucceeded.push(op);
-                  continue;
-              }
-
-              // Standard text/V2 fields
-              const currentVal = field === 'creator_notes'
-                  ? String(working.data.creator_notes ?? working.creatorcomment ?? '')
-                  : String(working.data[field] ?? working[field] ?? '');
-
-              if (action === 'overwrite' || action === 'set_field') {
-                  setFieldOnWorking(field, op.value ?? '');
-              } else if (action === 'prepend' || action === 'prepend_field') {
-                  setFieldOnWorking(field, String(op.value ?? '') + (currentVal ? '\n\n' + currentVal : ''));
-              } else if (action === 'append_text' || action === 'append_field') {
-                  setFieldOnWorking(field, (currentVal ? currentVal + '\n\n' : '') + String(op.value ?? ''));
-              } else if (action === 'replace' || action === 'patch_field') {
-                  let nextVal = currentVal;
-                  for (const patch of (op.patches || [])) {
-                      const { result, matched } = applySearchReplaceToField(nextVal, patch.search || patch.anchor || '', patch.replace ?? '');
-                      if (!matched) throw new Error(`Anchor not found in "${field}": "${(patch.search || '').slice(0, 60)}"`);
-                      nextVal = result;
-                  }
-                  setFieldOnWorking(field, nextVal);
-              } else {
-                  throw new Error(`Unsupported action "${action}" on "${field}"`);
-              }
-              cardOpsSucceeded.push(op);
-          } catch (err) {
-              failed.push({ op, error: err.message });
-          }
+      // All changes to the card file go out in one request.
+      const draft = _createCardDraft(char);
+      const drafted = [];
+      for (const op of cardOps) {
+          if (await attempt(op, () => _editDraft(draft, op))) drafted.push(op);
       }
-
-      // Validate & commit ALL card-file mutations in ONE atomic request.
-      if (hasCardMutation) {
-          const validation = validateCharacterCard(working);
-          if (!validation.ok) {
-              const msg = `Card validation failed: ${validation.errors.join('; ')}`;
-              for (const op of cardOpsSucceeded) failed.push({ op, error: msg });
-          } else {
-              try {
-                  const res = await fetch('/api/characters/merge-attributes', {
-                      method: 'POST',
-                      headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-                      body: JSON.stringify(mergePayload),
-                  });
-                  if (!res.ok) {
-                      const errText = await res.text().catch(() => res.statusText);
-                      throw new Error(`HTTP ${res.status}: ${errText}`);
-                  }
-
-                  // Sync live in-memory char object cleanly (preserving character_book & unknown extensions).
-                  if (!char.data) char.data = {};
-                  for (const [k, v] of Object.entries(mergePayload.data)) {
-                      if (k === 'extensions' && v && typeof v === 'object') {
-                          char.data.extensions = { ...(char.data.extensions || {}), ...v };
-                      } else {
-                          char.data[k] = v;
-                      }
-                  }
-                  for (const f of V1_MIRROR_FIELDS) {
-                      if (mergePayload[f] !== undefined) char[f] = mergePayload[f];
-                  }
-                  if (mergePayload.creatorcomment !== undefined) char.creatorcomment = mergePayload.creatorcomment;
-                  if (tagsMutated) {
-                      char.tags = [...working.tags];
-                      _syncTagsInHost(ctx, char, working.tags);
-                      if (typeof ctx.importTags === 'function') {
-                          try { await ctx.importTags(char, { importSetting: 3 }); } catch (_) {}
-                      }
-                  }
-
-                  await refreshCharacter(char.avatar);
-                  _emitCharacterEdited(ctx, char);
-                  applied.push(...cardOpsSucceeded);
-              } catch (e) {
-                  for (const op of cardOpsSucceeded) failed.push({ op, error: e.message });
-              }
-          }
-      }
-
-      // Side-channel ops (authors_note, evolutia_user, legacy user_persona)
-      for (const op of sideChannelOps) {
+      if (drafted.length) {
           try {
-              let nextVal = String(getCharFieldValue(char, op.field) || '');
-              if (op.action === 'overwrite') nextVal = String(op.value ?? '');
-              else if (op.action === 'prepend') nextVal = String(op.value ?? '') + (nextVal ? '\n\n' + nextVal : '');
-              else if (op.action === 'append_text') nextVal = (nextVal ? nextVal + '\n\n' : '') + String(op.value ?? '');
-              else if (op.action === 'replace') {
-                  for (const patch of (op.patches || [])) {
-                      const { result, matched } = applySearchReplaceToField(nextVal, patch.search || patch.anchor || '', patch.replace ?? '');
-                      if (!matched) throw new Error(`Anchor not found in "${op.field}"`);
-                      nextVal = result;
-                  }
-              }
-              await saveCharacterField(char, op.field, nextVal);
-              applied.push(op);
+              await _commitDraft(ctx, char, draft);
+              applied.push(...drafted);
           } catch (e) {
-              failed.push({ op, error: e.message });
+              for (const op of drafted) failed.push({ op, error: e.message });
           }
       }
 
-      // Rename ops LAST so all preceding merge-attributes calls target the original avatar filename.
-      for (const op of renameOps) {
-          try {
-              let nextName = String(op.value ?? '').trim();
-              if (op.action === 'prepend') nextName = String(op.value ?? '') + (char.name || '');
-              else if (op.action === 'append_text') nextName = (char.name || '') + String(op.value ?? '');
-              else if (op.action === 'replace') {
-                  let cur = char.name || '';
-                  for (const patch of (op.patches || [])) {
-                      const { result, matched } = applySearchReplaceToField(cur, patch.search || patch.anchor || '', patch.replace ?? '');
-                      if (!matched) throw new Error('Anchor not found in name');
-                      cur = result;
-                  }
-                  nextName = cur.trim();
-              }
-              if (!nextName) throw new Error('Character name cannot be empty');
-              await _renameCharacterOnServer(ctx, char, nextName);
-              applied.push(op);
-          } catch (e) {
-              failed.push({ op, error: e.message });
-          }
+      for (const op of elsewhere) {
+          const ok = await attempt(op, async () => {
+              const current = String(getCharFieldValue(char, op.field) || '');
+              await saveCharacterField(char, op.field, _editText(current, op, `"${op.field}"`));
+          });
+          if (ok) applied.push(op);
+      }
+
+      // Last, so that everything before still finds the card under its original file name.
+      for (const op of renames) {
+          const ok = await attempt(op, async () => {
+              const name = _renamedTo(char, op);
+              if (!name) throw new Error('Character name cannot be empty');
+              await _renameCharacterOnServer(ctx, char, name);
+          });
+          if (ok) applied.push(op);
       }
 
       return { applied, failed, backupId: applied.length > 0 ? backupId : null, char };
@@ -17729,35 +17656,6 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       return val.length > 160 ? val.slice(0, 160) + '…' : val;
   }
 
-  function _computeCharDiff(c, char) {
-      if (c.field === 'alternate_greetings') {
-          const arr = Array.isArray(char.data?.alternate_greetings) ? char.data.alternate_greetings : [];
-          if (c.action === 'append' || c.action === 'add_greeting') return { original: '', next: String(c.value ?? '') };
-          const idx = (c.index || 1) - 1;
-          const orig = arr[idx] || '';
-          if (c.action === 'remove_greeting') return { original: orig, next: '' };
-          if (c.action === 'overwrite' || c.action === 'replace_greeting') return { original: orig, next: String(c.value ?? '') };
-          if (c.action === 'prepend') return { original: orig, next: String(c.value ?? '') + (orig ? '\n\n' + orig : '') };
-          if (c.action === 'append_text') return { original: orig, next: (orig ? orig + '\n\n' : '') + String(c.value ?? '') };
-          let cur = orig;
-          for (const p of (c.patches || [])) cur = applySearchReplaceToField(cur, p.search || p.anchor || '', p.replace ?? '').result;
-          return { original: orig, next: cur };
-      }
-      const orig = String(getCharFieldValue(char, c.field) || '');
-      if (c.action === 'overwrite' || c.action === 'rename_character') return { original: orig, next: String(c.value ?? '') };
-      if (c.action === 'prepend') return { original: orig, next: String(c.value ?? '') + (orig ? '\n\n' + orig : '') };
-      if (c.action === 'append_text') return { original: orig, next: (orig ? orig + '\n\n' : '') + String(c.value ?? '') };
-      if (c.action === 'set_tags') return { original: orig, next: (c.tags || []).join(', ') };
-      if (c.action === 'add_tags') return { original: orig, next: [...new Set([...orig.split(',').map(s => s.trim()).filter(Boolean), ...(c.tags || [])])].join(', ') };
-      if (c.action === 'remove_tags') {
-          const rm = new Set((c.tags || []).map(t => t.toLowerCase()));
-          return { original: orig, next: orig.split(',').map(s => s.trim()).filter(s => s && !rm.has(s.toLowerCase())).join(', ') };
-      }
-      let cur = orig;
-      for (const p of (c.patches || [])) cur = applySearchReplaceToField(cur, p.search || p.anchor || '', p.replace ?? '').result;
-      return { original: orig, next: cur };
-  }
-
   function _buildCharProposalCardForCharacter(changes, msgEl, char) {
       const msgId = msgEl.dataset.id;
       const actionBadges = {
@@ -17803,7 +17701,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           title: `Proposed Card Edits: ${char.name}`,
           items,
           onDiff: (item) => {
-              const { original, next } = _computeCharDiff(item.data, char);
+              const { original, next } = previewCharChange(item.data, char);
               openTextDiffModal(`Diff: ${item.title} (${char.name})`, original, next);
           },
           renderEditPanel: (item, container) => {
@@ -18011,6 +17909,41 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           || null;
   }
 
+  /** Shows what one proposed persona edit would change. */
+  function openPersonaDiff(persona, op) {
+      const info = getPersona(persona);
+      const kind = String(op.op || op.action || '').toLowerCase();
+      if (kind === 'add_scenario_note') {
+          openTextDiffModal(`New Scenario Note: "${op.name || 'Scenario Note'}"`, '', String(op.description ?? op.value ?? op.text ?? ''));
+          return;
+      }
+      if (kind === 'edit_scenario_note' || kind === 'patch_scenario_note' || kind === 'delete_scenario_note') {
+          const existing = _findNoteInInfo(info, op);
+          const origNote = existing?.description || '';
+          let nextNote = origNote;
+          if (kind === 'delete_scenario_note') nextNote = '';
+          else if (kind === 'edit_scenario_note') nextNote = op.description !== undefined ? String(op.description) : (op.value !== undefined ? String(op.value) : origNote);
+          else if (kind === 'patch_scenario_note') {
+              const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
+              for (const p of patches) nextNote = applySearchReplaceToField(nextNote, p.search || p.anchor || '', p.replace ?? '').result;
+          }
+          openTextDiffModal(`Diff: Scenario Note "${existing?.name || op.note || op.name || ''}"`, origNote, nextNote);
+          return;
+      }
+      const orig = info.error ? '' : (info.description || '');
+      let next = orig;
+      if (kind === 'set_description' || kind === 'overwrite') next = String(op.description ?? op.value ?? '');
+      else if (kind === 'prepend_description') next = String(op.value ?? op.text ?? '') + (orig ? '\n\n' + orig : '');
+      else if (kind === 'append_description') next = (orig ? orig + '\n\n' : '') + String(op.value ?? op.text ?? '');
+      else if (kind === 'patch_description' || kind === 'replace') {
+          const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
+          for (const p of patches) {
+              next = applySearchReplaceToField(next, p.search || p.anchor || '', p.replace ?? '').result;
+          }
+      }
+      openTextDiffModal(`Diff: Persona "${info.name || 'Active'}"`, orig, next);
+  }
+
   function renderPersonaProposalCard(changes, msgEl) {
       if (!changes?.length) return;
       const msgId = msgEl.dataset.id;
@@ -18149,38 +18082,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           items,
           onDiff: (item) => {
               if (item.data.kind !== 'edit') return;
-              const info = getPersona(item.data.persona);
-              const op = item.data.op;
-              const kind = String(op.op || op.action || '').toLowerCase();
-              if (kind === 'add_scenario_note') {
-                  openTextDiffModal(`New Scenario Note: "${op.name || 'Scenario Note'}"`, '', String(op.description ?? op.value ?? op.text ?? ''));
-                  return;
-              }
-              if (kind === 'edit_scenario_note' || kind === 'patch_scenario_note' || kind === 'delete_scenario_note') {
-                  const existing = _findNoteInInfo(info, op);
-                  const origNote = existing?.description || '';
-                  let nextNote = origNote;
-                  if (kind === 'delete_scenario_note') nextNote = '';
-                  else if (kind === 'edit_scenario_note') nextNote = op.description !== undefined ? String(op.description) : (op.value !== undefined ? String(op.value) : origNote);
-                  else if (kind === 'patch_scenario_note') {
-                      const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
-                      for (const p of patches) nextNote = applySearchReplaceToField(nextNote, p.search || p.anchor || '', p.replace ?? '').result;
-                  }
-                  openTextDiffModal(`Diff: Scenario Note "${existing?.name || op.note || op.name || ''}"`, origNote, nextNote);
-                  return;
-              }
-              const orig = info.error ? '' : (info.description || '');
-              let next = orig;
-              if (kind === 'set_description' || kind === 'overwrite') next = String(op.description ?? op.value ?? '');
-              else if (kind === 'prepend_description') next = String(op.value ?? op.text ?? '') + (orig ? '\n\n' + orig : '');
-              else if (kind === 'append_description') next = (orig ? orig + '\n\n' : '') + String(op.value ?? op.text ?? '');
-              else if (kind === 'patch_description' || kind === 'replace') {
-                  const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
-                  for (const p of patches) {
-                      next = applySearchReplaceToField(next, p.search || p.anchor || '', p.replace ?? '').result;
-                  }
-              }
-              openTextDiffModal(`Diff: Persona "${info.name || 'Active'}"`, orig, next);
+              openPersonaDiff(item.data.persona, item.data.op);
           },
           renderEditPanel: (item, container) => {
               const mkRow = (lblText, el) => {
@@ -19856,35 +19758,6 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
       return val.length > 160 ? val.slice(0, 160) + '…' : val;
   }
 
-  function _charDiff(c, char) {
-      if (c.field === 'alternate_greetings') {
-          const arr = Array.isArray(char.data?.alternate_greetings) ? char.data.alternate_greetings : [];
-          if (c.action === 'append' || c.action === 'add_greeting') return { original: '', next: String(c.value ?? '') };
-          const idx = (c.index || 1) - 1;
-          const orig = arr[idx] || '';
-          if (c.action === 'remove_greeting') return { original: orig, next: '' };
-          if (c.action === 'overwrite' || c.action === 'replace_greeting') return { original: orig, next: String(c.value ?? '') };
-          if (c.action === 'prepend') return { original: orig, next: String(c.value ?? '') + (orig ? '\n\n' + orig : '') };
-          if (c.action === 'append_text') return { original: orig, next: (orig ? orig + '\n\n' : '') + String(c.value ?? '') };
-          let cur = orig;
-          for (const p of (c.patches || [])) cur = applySearchReplaceToField(cur, p.search || p.anchor || '', p.replace ?? '').result;
-          return { original: orig, next: cur };
-      }
-      const orig = String(getCharFieldValue(char, c.field) || '');
-      if (c.action === 'overwrite' || c.action === 'rename_character') return { original: orig, next: String(c.value ?? '') };
-      if (c.action === 'prepend') return { original: orig, next: String(c.value ?? '') + (orig ? '\n\n' + orig : '') };
-      if (c.action === 'append_text') return { original: orig, next: (orig ? orig + '\n\n' : '') + String(c.value ?? '') };
-      if (c.action === 'set_tags') return { original: orig, next: (c.tags || []).join(', ') };
-      if (c.action === 'add_tags') return { original: orig, next: [...new Set([...orig.split(',').map(s => s.trim()).filter(Boolean), ...(c.tags || [])])].join(', ') };
-      if (c.action === 'remove_tags') {
-          const rm = new Set((c.tags || []).map(t => t.toLowerCase()));
-          return { original: orig, next: orig.split(',').map(s => s.trim()).filter(s => s && !rm.has(s.toLowerCase())).join(', ') };
-      }
-      let cur = orig;
-      for (const p of (c.patches || [])) cur = applySearchReplaceToField(cur, p.search || p.anchor || '', p.replace ?? '').result;
-      return { original: orig, next: cur };
-  }
-
   function _lbPreview(c) {
       if (c.action === 'create_book') return `Create new standalone lorebook "${c.worldName}"`;
       if (c.action === 'bind_character') return `Bind "${c.worldName}" to ${c.character} (${c.slot || 'primary'} slot)`;
@@ -20082,7 +19955,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
           undoLabel: 'Undo All',
           onDiff: async (item) => {
               if (item.data.domain === 'character') {
-                  const { original, next } = _charDiff(item.data.change, item.data.char);
+                  const { original, next } = previewCharChange(item.data.change, item.data.char);
                   openTextDiffModal(`Diff: ${item.title} (${item.data.char.name})`, original, next);
               } else if (item.data.domain === 'lorebook') {
                   const { origEntry } = await resolveLBChangeTarget(item.data.change);
@@ -20092,38 +19965,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
                   }
                   openDiffModal(item.data.change, origEntry);
               } else if (item.data.domain === 'persona' && item.data.kind === 'edit') {
-                  const info = getPersona(item.data.persona);
-                  const op = item.data.op;
-                  const kind = String(op.op || op.action || '').toLowerCase();
-                  if (kind === 'add_scenario_note') {
-                      openTextDiffModal(`New Scenario Note: "${op.name || 'Scenario Note'}"`, '', String(op.description ?? op.value ?? op.text ?? ''));
-                      return;
-                  }
-                  if (kind === 'edit_scenario_note' || kind === 'patch_scenario_note' || kind === 'delete_scenario_note') {
-                      const list = Array.isArray(info?.appendices) ? info.appendices : [];
-                      const lookup = String(op.id || op.note || op.note_name || op.name || '').trim().toLowerCase();
-                      const existing = list.find(n => String(n.id || '').toLowerCase() === lookup || String(n.name || '').toLowerCase() === lookup) || null;
-                      const origNote = existing?.description || '';
-                      let nextNote = origNote;
-                      if (kind === 'delete_scenario_note') nextNote = '';
-                      else if (kind === 'edit_scenario_note') nextNote = op.description !== undefined ? String(op.description) : (op.value !== undefined ? String(op.value) : origNote);
-                      else if (kind === 'patch_scenario_note') {
-                          const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
-                          for (const p of patches) nextNote = applySearchReplaceToField(nextNote, p.search || p.anchor || '', p.replace ?? '').result;
-                      }
-                      openTextDiffModal(`Diff: Scenario Note "${existing?.name || op.note || op.name || ''}"`, origNote, nextNote);
-                      return;
-                  }
-                  const orig = info.error ? '' : (info.description || '');
-                  let next = orig;
-                  if (kind === 'set_description' || kind === 'overwrite') next = String(op.description ?? op.value ?? '');
-                  else if (kind === 'prepend_description') next = String(op.value ?? op.text ?? '') + (orig ? '\n\n' + orig : '');
-                  else if (kind === 'append_description') next = (orig ? orig + '\n\n' : '') + String(op.value ?? op.text ?? '');
-                  else if (kind === 'patch_description' || kind === 'replace') {
-                      const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
-                      for (const p of patches) next = applySearchReplaceToField(next, p.search || p.anchor || '', p.replace ?? '').result;
-                  }
-                  openTextDiffModal(`Diff: Persona "${info.name || 'Active'}"`, orig, next);
+                  openPersonaDiff(item.data.persona, item.data.op);
               }
           },
           onApply: async (selectedItems) => {

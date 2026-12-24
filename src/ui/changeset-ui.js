@@ -8,11 +8,10 @@ import { createGroupedProposalCard } from './proposal-card.js';
 import { bringWindowToFront } from './ui-window.js';
 import { applyUnifiedChangeset, undoUnifiedChangeset } from '../core/changeset.js';
 import { attachToWorkspace } from '../core/workspace.js';
-import { applySearchReplaceToField } from '../utils/util-text.js';
 import { openTextDiffModal } from '../utils/util-diff.js';
 import {
     groupChangesByCharacter,
-    getCharFieldValue,
+    previewCharChange,
     stripCharChangesBlock,
 } from '../features/feature-character-engine.js';
 import {
@@ -35,6 +34,7 @@ import {
     stripPersonaChangesBlock,
 } from '../features/persona-engine.js';
 import {
+    openPersonaDiff,
     reconstructPersonaChangesBlock,
     logPersonaEditHistory,
 } from '../features/persona-ui.js';
@@ -82,35 +82,6 @@ function _charPreview(c) {
     }
     const val = String(c.value ?? '');
     return val.length > 160 ? val.slice(0, 160) + '…' : val;
-}
-
-function _charDiff(c, char) {
-    if (c.field === 'alternate_greetings') {
-        const arr = Array.isArray(char.data?.alternate_greetings) ? char.data.alternate_greetings : [];
-        if (c.action === 'append' || c.action === 'add_greeting') return { original: '', next: String(c.value ?? '') };
-        const idx = (c.index || 1) - 1;
-        const orig = arr[idx] || '';
-        if (c.action === 'remove_greeting') return { original: orig, next: '' };
-        if (c.action === 'overwrite' || c.action === 'replace_greeting') return { original: orig, next: String(c.value ?? '') };
-        if (c.action === 'prepend') return { original: orig, next: String(c.value ?? '') + (orig ? '\n\n' + orig : '') };
-        if (c.action === 'append_text') return { original: orig, next: (orig ? orig + '\n\n' : '') + String(c.value ?? '') };
-        let cur = orig;
-        for (const p of (c.patches || [])) cur = applySearchReplaceToField(cur, p.search || p.anchor || '', p.replace ?? '').result;
-        return { original: orig, next: cur };
-    }
-    const orig = String(getCharFieldValue(char, c.field) || '');
-    if (c.action === 'overwrite' || c.action === 'rename_character') return { original: orig, next: String(c.value ?? '') };
-    if (c.action === 'prepend') return { original: orig, next: String(c.value ?? '') + (orig ? '\n\n' + orig : '') };
-    if (c.action === 'append_text') return { original: orig, next: (orig ? orig + '\n\n' : '') + String(c.value ?? '') };
-    if (c.action === 'set_tags') return { original: orig, next: (c.tags || []).join(', ') };
-    if (c.action === 'add_tags') return { original: orig, next: [...new Set([...orig.split(',').map(s => s.trim()).filter(Boolean), ...(c.tags || [])])].join(', ') };
-    if (c.action === 'remove_tags') {
-        const rm = new Set((c.tags || []).map(t => t.toLowerCase()));
-        return { original: orig, next: orig.split(',').map(s => s.trim()).filter(s => s && !rm.has(s.toLowerCase())).join(', ') };
-    }
-    let cur = orig;
-    for (const p of (c.patches || [])) cur = applySearchReplaceToField(cur, p.search || p.anchor || '', p.replace ?? '').result;
-    return { original: orig, next: cur };
 }
 
 function _lbPreview(c) {
@@ -310,7 +281,7 @@ export function renderUnifiedChangesetCard({ charChanges = [], lbChanges = [], p
         undoLabel: 'Undo All',
         onDiff: async (item) => {
             if (item.data.domain === 'character') {
-                const { original, next } = _charDiff(item.data.change, item.data.char);
+                const { original, next } = previewCharChange(item.data.change, item.data.char);
                 openTextDiffModal(`Diff: ${item.title} (${item.data.char.name})`, original, next);
             } else if (item.data.domain === 'lorebook') {
                 const { origEntry } = await resolveLBChangeTarget(item.data.change);
@@ -320,38 +291,7 @@ export function renderUnifiedChangesetCard({ charChanges = [], lbChanges = [], p
                 }
                 openLBDiffModal(item.data.change, origEntry);
             } else if (item.data.domain === 'persona' && item.data.kind === 'edit') {
-                const info = getPersona(item.data.persona);
-                const op = item.data.op;
-                const kind = String(op.op || op.action || '').toLowerCase();
-                if (kind === 'add_scenario_note') {
-                    openTextDiffModal(`New Scenario Note: "${op.name || 'Scenario Note'}"`, '', String(op.description ?? op.value ?? op.text ?? ''));
-                    return;
-                }
-                if (kind === 'edit_scenario_note' || kind === 'patch_scenario_note' || kind === 'delete_scenario_note') {
-                    const list = Array.isArray(info?.appendices) ? info.appendices : [];
-                    const lookup = String(op.id || op.note || op.note_name || op.name || '').trim().toLowerCase();
-                    const existing = list.find(n => String(n.id || '').toLowerCase() === lookup || String(n.name || '').toLowerCase() === lookup) || null;
-                    const origNote = existing?.description || '';
-                    let nextNote = origNote;
-                    if (kind === 'delete_scenario_note') nextNote = '';
-                    else if (kind === 'edit_scenario_note') nextNote = op.description !== undefined ? String(op.description) : (op.value !== undefined ? String(op.value) : origNote);
-                    else if (kind === 'patch_scenario_note') {
-                        const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
-                        for (const p of patches) nextNote = applySearchReplaceToField(nextNote, p.search || p.anchor || '', p.replace ?? '').result;
-                    }
-                    openTextDiffModal(`Diff: Scenario Note "${existing?.name || op.note || op.name || ''}"`, origNote, nextNote);
-                    return;
-                }
-                const orig = info.error ? '' : (info.description || '');
-                let next = orig;
-                if (kind === 'set_description' || kind === 'overwrite') next = String(op.description ?? op.value ?? '');
-                else if (kind === 'prepend_description') next = String(op.value ?? op.text ?? '') + (orig ? '\n\n' + orig : '');
-                else if (kind === 'append_description') next = (orig ? orig + '\n\n' : '') + String(op.value ?? op.text ?? '');
-                else if (kind === 'patch_description' || kind === 'replace') {
-                    const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
-                    for (const p of patches) next = applySearchReplaceToField(next, p.search || p.anchor || '', p.replace ?? '').result;
-                }
-                openTextDiffModal(`Diff: Persona "${info.name || 'Active'}"`, orig, next);
+                openPersonaDiff(item.data.persona, item.data.op);
             }
         },
         onApply: async (selectedItems) => {
