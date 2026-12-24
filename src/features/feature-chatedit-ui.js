@@ -3,13 +3,13 @@ import { getCurrentSession, addMessage, saveSessionsToMetadata } from '../sessio
 import { escHtml } from '../utils/util-dom.js';
 import { applySearchReplaceToField, applyBulkReplacement } from '../utils/util-text.js';
 import { openTextDiffModal } from '../utils/util-diff.js';
-import { stripChatChangesBlock, reconstructChatChangesBlock, _resolveStMsgByIndexOrId } from './feature-chatedit-engine.js';
+import { applyChatChanges, stripChatChangesBlock, reconstructChatChangesBlock, _resolveStMsgByIndexOrId } from './feature-chatedit-engine.js';
 import { bringWindowToFront } from '../ui/ui-window.js';
 
-import { addHistoryToSwipe, _renderMsgBodyContent } from '../ui/ui-chat.js';
-import { appendLBHistoryEl } from './feature-lorebook-ui.js';
+import { addHistoryToSwipe } from '../ui/message-history.js';
+import { appendLBHistoryEl } from '../ui/message-history.js';
 
-export function logChatEditHistory(changes, statusStr, afterMsgId = null) {
+function logChatEditHistory(changes, statusStr, afterMsgId = null) {
     if (!changes?.length) return;
     try {
         const session = getCurrentSession();
@@ -32,7 +32,11 @@ export function logChatEditHistory(changes, statusStr, afterMsgId = null) {
     } catch(_) {}
 }
 
-export function renderChatProposalCard(changes, msgEl) {
+async function applyAndLog(changes, msgId) {
+    logChatEditHistory(await applyChatChanges(changes), 'Applied', msgId);
+}
+
+export function renderChatProposalCard(changes, msgEl, rerenderMessage) {
     if (!changes?.length) return;
     document.querySelector(`.scp-chat-proposal-card[data-for="${msgEl.dataset.id}"]`)?.remove();
 
@@ -77,7 +81,7 @@ export function renderChatProposalCard(changes, msgEl) {
             stripAndSave(); 
             card.remove(); 
             const msg = getCurrentSession().messages.find(m => m.id === msgEl.dataset.id);
-            if (msg) _renderMsgBodyContent(msgEl, msg);
+            if (msg) rerenderMessage(msgEl, msg);
         } 
     };
 
@@ -360,39 +364,37 @@ export function renderChatProposalCard(changes, msgEl) {
             }
         };
 
-        import('./feature-chatedit-engine.js').then(module => {
-            applyBtn.addEventListener('click', async e => {
-                e.stopPropagation();
-                if (itemStates[ci] !== 'pending' || applyBtn.disabled) return;
-                
-                applyBtn.disabled = true; 
-                applyBtn.textContent = '…';
-                
-                itemStates[ci] = 'applied';
-                item.classList.add('scp-lb-item-applied');
-                btns.querySelectorAll('button').forEach(b => { b.disabled = true; });
+        applyBtn.addEventListener('click', async e => {
+            e.stopPropagation();
+            if (itemStates[ci] !== 'pending' || applyBtn.disabled) return;
+            
+            applyBtn.disabled = true; 
+            applyBtn.textContent = '…';
+            
+            itemStates[ci] = 'applied';
+            item.classList.add('scp-lb-item-applied');
+            btns.querySelectorAll('button').forEach(b => { b.disabled = true; });
+            persistState(); 
+            countBadge.textContent = `${getPending()} pending`; 
+            updateFooterBtns(); 
+            syncBlockToMessage(); 
+
+            try {
+                await applyAndLog([editableChanges[ci]], card.dataset.for);
+                checkAllResolved();
+            } catch(err) {
+                itemStates[ci] = 'pending';
+                item.classList.remove('scp-lb-item-applied');
+                btns.querySelectorAll('button').forEach(b => { b.disabled = false; });
                 persistState(); 
                 countBadge.textContent = `${getPending()} pending`; 
                 updateFooterBtns(); 
                 syncBlockToMessage(); 
 
-                try {
-                    await module.applyChatChanges([editableChanges[ci]], card.dataset.for);
-                    checkAllResolved();
-                } catch(err) {
-                    itemStates[ci] = 'pending';
-                    item.classList.remove('scp-lb-item-applied');
-                    btns.querySelectorAll('button').forEach(b => { b.disabled = false; });
-                    persistState(); 
-                    countBadge.textContent = `${getPending()} pending`; 
-                    updateFooterBtns(); 
-                    syncBlockToMessage(); 
-
-                    toastr.error(`Failed: ${err.message}`, EXT_DISPLAY);
-                    applyBtn.disabled = false; 
-                    applyBtn.textContent = '✓';
-                }
-            });
+                toastr.error(`Failed: ${err.message}`, EXT_DISPLAY);
+                applyBtn.disabled = false; 
+                applyBtn.textContent = '✓';
+            }
         });
         const rejectBtn = document.createElement('button');
         rejectBtn.className = 'scp-lb-proposal-item-reject'; rejectBtn.title = 'Reject'; rejectBtn.textContent = '✕';
@@ -634,43 +636,41 @@ export function renderChatProposalCard(changes, msgEl) {
     };
     updateFooterBtns();
 
-    import('./feature-chatedit-engine.js').then(module => {
-        applyAllBtn.addEventListener('click', async () => {
-            const pendingIndices = [];
-            editableChanges.forEach((_, i) => { if (itemStates[i] === 'pending') pendingIndices.push(i); });
-            const pending = pendingIndices.map(i => editableChanges[i]);
-            if (!pending.length) return;
-            applyAllBtn.disabled = true; applyAllBtn.textContent = 'Applying…';
-            
+    applyAllBtn.addEventListener('click', async () => {
+        const pendingIndices = [];
+        editableChanges.forEach((_, i) => { if (itemStates[i] === 'pending') pendingIndices.push(i); });
+        const pending = pendingIndices.map(i => editableChanges[i]);
+        if (!pending.length) return;
+        applyAllBtn.disabled = true; applyAllBtn.textContent = 'Applying…';
+        
+        pendingIndices.forEach(i => {
+            itemStates[i] = 'applied';
+            itemEls[i]?.classList.add('scp-lb-item-applied');
+            itemEls[i]?.querySelectorAll('button').forEach(b => { b.disabled = true; });
+        });
+        persistState(); 
+        countBadge.textContent = `${getPending()} pending`; 
+        updateFooterBtns(); 
+        syncBlockToMessage(); 
+
+        try {
+            await applyAndLog(pending, card.dataset.for);
+            checkAllResolved();
+        } catch(e) {
             pendingIndices.forEach(i => {
-                itemStates[i] = 'applied';
-                itemEls[i]?.classList.add('scp-lb-item-applied');
-                itemEls[i]?.querySelectorAll('button').forEach(b => { b.disabled = true; });
+                itemStates[i] = 'pending';
+                itemEls[i]?.classList.remove('scp-lb-item-applied');
+                itemEls[i]?.querySelectorAll('button').forEach(b => { b.disabled = false; });
             });
             persistState(); 
             countBadge.textContent = `${getPending()} pending`; 
             updateFooterBtns(); 
             syncBlockToMessage(); 
-
-            try {
-                await module.applyChatChanges(pending, card.dataset.for);
-                checkAllResolved();
-            } catch(e) {
-                pendingIndices.forEach(i => {
-                    itemStates[i] = 'pending';
-                    itemEls[i]?.classList.remove('scp-lb-item-applied');
-                    itemEls[i]?.querySelectorAll('button').forEach(b => { b.disabled = false; });
-                });
-                persistState(); 
-                countBadge.textContent = `${getPending()} pending`; 
-                updateFooterBtns(); 
-                syncBlockToMessage(); 
-                
-                toastr.error(`Failed: ${e.message}`, EXT_DISPLAY);
-                applyAllBtn.disabled = false; 
-                applyAllBtn.textContent = 'Apply All';
-            }
-        });
+            
+            toastr.error(`Failed: ${e.message}`, EXT_DISPLAY);
+            applyAllBtn.disabled = false; 
+            applyAllBtn.textContent = 'Apply All';
+        }
     });
 
     rejectAllBtn.addEventListener('click', () => {

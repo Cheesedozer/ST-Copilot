@@ -1,3 +1,4 @@
+import { updateMsgCount } from './token-meter.js';
 import { THEME_PRESETS, THEME_VAR_DEFS, THEME_CSS_MAP, EXT_DISPLAY, DEFAULT_SYSTEM_PROMPT, DEFAULT_CHAR_EDIT_DIRECTIVE, DEFAULT_LB_MANAGE_PROMPT, DEFAULT_CHAT_EDIT_DIRECTIVE, DEFAULT_CARD_GUIDE_PROMPT, DEFAULT_TOOLS_PROMPT, DEFAULT_MEMORY_PROMPT, I } from '../constants.js';
 import { state } from '../state.js';
 import { getSettings, saveSettings, getEffectiveSettings, setSessionOverride, clearAllSessionOverrides, getBindingKey, hasSessionOverrides, saveSessionsToMetadata, getCurrentSession, getSessionOverrides, getChatBucket, initChatBucket } from '../session.js';
@@ -628,7 +629,7 @@ function _bindSetting(def) {
         getSettings()[def.key] = val; saveSettings();
         _markDirty('config'); _pruneMatchingOverrides();
         if (def.onChange) def.onChange(val, getSettings());
-        if (def.updCtx) import('./ui-chat.js').then(m => m.updateMsgCount(getCurrentSession()));
+        if (def.updCtx) updateMsgCount(getCurrentSession());
     };
 
     if (def.type === 'slider') {
@@ -656,7 +657,7 @@ function _bindCeField(ceDef) {
     const apply = val => {
         const s = getSettings(); if (!s.charEditFields) s.charEditFields = {};
         s.charEditFields[ceDef.fk] = val; saveSettings(); _markDirty('config'); _pruneMatchingOverrides();
-        import('./ui-chat.js').then(m => m.updateMsgCount(getCurrentSession()));
+        updateMsgCount(getCurrentSession());
         if (ceDef.altGreetingPicker) {
             ['scp-ce-alt-greetings-picker', 'scp-sp-ce-alt-greetings-picker'].forEach(id => { const el = document.getElementById(id); if (el) el.style.display = val ? '' : 'none'; });
             import('../features/feature-character-ui.js').then(m => m.refreshAltGreetingsPickers());
@@ -678,7 +679,7 @@ function _syncOvToGlobal(key, newVal) {
         : (typeof globalVal === 'boolean' ? newVal === globalVal : String(newVal) === String(globalVal));
     setSessionOverride(key, isDefault ? undefined : newVal);
     updateSPOverrideIndicators();
-    import('./ui-chat.js').then(m => m.updateMsgCount(getCurrentSession()));
+    updateMsgCount(getCurrentSession());
 }
 
 function _resetOvElToEffective(key) {
@@ -1008,7 +1009,7 @@ export function setupSettingsHandlers() {
         saveSettings(); _markDirty('config');
         const displayVal = defaultVal || (key === 'charEditPrompt' ? DEFAULT_CHAR_EDIT_DIRECTIVE.trim() : key === 'chatEditPrompt' ? DEFAULT_CHAT_EDIT_DIRECTIVE.trim() : key === 'lorebookManagePrompt' ? DEFAULT_LB_MANAGE_PROMPT : key === 'memoryManagePrompt' ? DEFAULT_MEMORY_PROMPT : DEFAULT_SYSTEM_PROMPT);
         [stId, spId].forEach(id => { const el = document.getElementById(id); if (el) el.value = displayVal; });
-        import('./ui-chat.js').then(m => m.updateMsgCount(getCurrentSession()));
+        updateMsgCount(getCurrentSession());
         toastr.success(`${label} reset.`, EXT_DISPLAY);
     };
     document.getElementById('scp-reset-prompt')?.addEventListener('click', () => _resetPrompt('systemPrompt', DEFAULT_SYSTEM_PROMPT, 'scp-sysprompt', 'scp-sp-sysprompt', 'System Prompt'));
@@ -1016,13 +1017,13 @@ export function setupSettingsHandlers() {
         const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Card Craft Guide', message: 'Reset to built-in default?' }); if (!ok) return;
         getSettings().cardGuidePrompt = ''; saveSettings(); _markDirty('config');
         ['scp-card-guide-prompt', 'scp-sp-card-guide-prompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_CARD_GUIDE_PROMPT.trim(); });
-        import('./ui-chat.js').then(m => m.updateMsgCount(getCurrentSession())); toastr.success('Card craft guide reset.', EXT_DISPLAY);
+        updateMsgCount(getCurrentSession()); toastr.success('Card craft guide reset.', EXT_DISPLAY);
     }));
     document.getElementById('scp-reset-char-edit-prompt')?.addEventListener('click', async () => {
         const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Char Edit Prompt', message: 'Reset to built-in default?' }); if (!ok) return;
         getSettings().charEditPrompt = ''; saveSettings(); _markDirty('config');
         ['scp-char-edit-prompt', 'scp-sp-char-edit-prompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_CHAR_EDIT_DIRECTIVE.trim(); });
-        import('./ui-chat.js').then(m => m.updateMsgCount(getCurrentSession())); toastr.success('Char edit prompt reset.', EXT_DISPLAY);
+        updateMsgCount(getCurrentSession()); toastr.success('Char edit prompt reset.', EXT_DISPLAY);
     });
     document.getElementById('scp-reset-lb-prompt')?.addEventListener('click', async () => {
         const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Lorebook Prompt', message: 'Reset to default?' }); if (!ok) return;
@@ -1034,7 +1035,7 @@ export function setupSettingsHandlers() {
         const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Prompt', message: 'Reset memory prompt to default?' }); if (!ok) return;
         getSettings().memoryManagePrompt = ''; saveSettings();
         ['scp-memory-prompt', 'scp-sp-memory-prompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_MEMORY_PROMPT; });
-        import('./ui-chat.js').then(m => m.updateMsgCount(getCurrentSession())); toastr.success('Prompt reset.', EXT_DISPLAY);
+        updateMsgCount(getCurrentSession()); toastr.success('Prompt reset.', EXT_DISPLAY);
     });
 
     // ── Profile management (ST drawer) ──
@@ -1101,7 +1102,7 @@ export function setupSettingsHandlers() {
     // ── Misc buttons ──
     document.getElementById('scp-open-window')?.addEventListener('click', () => import('./ui-window.js').then(m => m.showWindow()));
     document.getElementById('scp-open-full-settings')?.addEventListener('click', () => openSettingsPanel('general'));
-    document.getElementById('scp-download-debug')?.addEventListener('click', () => import('../utils/util-debug.js').then(m => m.dbgDownload()));
+    document.getElementById('scp-download-debug')?.addEventListener('click', () => import('../utils/debug-report.js').then(m => m.dbgDownload()));
     document.getElementById('scp-open-memory-settings')?.addEventListener('click', () => openSettingsPanel('memory'));
     document.getElementById('scp-open-tools-settings')?.addEventListener('click', () => openSettingsPanel('tools'));
     document.getElementById('scp-clear-sessions')?.addEventListener('click', async () => {
@@ -1258,7 +1259,7 @@ export function setupSettingsPanelListeners() {
         const ok = await showCustomDialog({ type: 'confirm', title: 'Reset System Prompt', message: 'Reset to default?' }); if (!ok) return;
         getSettings().systemPrompt = ''; saveSettings();
         ['scp-sp-sysprompt', 'scp-sysprompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_SYSTEM_PROMPT; });
-        import('./ui-chat.js').then(m => m.updateMsgCount(getCurrentSession())); toastr.success('System prompt reset.', EXT_DISPLAY);
+        updateMsgCount(getCurrentSession()); toastr.success('System prompt reset.', EXT_DISPLAY);
     });
     document.getElementById('scp-sp-reset-lb-prompt')?.addEventListener('click', async () => {
         const ok = await showCustomDialog({ type: 'confirm', title: 'Reset LB Prompt', message: 'Reset to default?' }); if (!ok) return;
@@ -1270,13 +1271,13 @@ export function setupSettingsPanelListeners() {
         const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Char Edit Prompt', message: 'Reset to built-in default?' }); if (!ok) return;
         getSettings().charEditPrompt = ''; saveSettings(); _markDirty('config');
         ['scp-sp-char-edit-prompt', 'scp-char-edit-prompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_CHAR_EDIT_DIRECTIVE.trim(); });
-        import('./ui-chat.js').then(m => m.updateMsgCount(getCurrentSession())); toastr.success('Char edit prompt reset.', EXT_DISPLAY);
+        updateMsgCount(getCurrentSession()); toastr.success('Char edit prompt reset.', EXT_DISPLAY);
     });
     document.getElementById('scp-sp-reset-chat-edit-prompt')?.addEventListener('click', async () => {
         const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Chat Edit Prompt', message: 'Reset to default?' }); if (!ok) return;
         getSettings().chatEditPrompt = ''; saveSettings(); _markDirty('config');
         ['scp-sp-chat-edit-prompt', 'scp-chat-edit-prompt-st'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_CHAT_EDIT_DIRECTIVE.trim(); });
-        import('./ui-chat.js').then(m => m.updateMsgCount(getCurrentSession())); toastr.success('Chat edit prompt reset.', EXT_DISPLAY);
+        updateMsgCount(getCurrentSession()); toastr.success('Chat edit prompt reset.', EXT_DISPLAY);
     });
     document.getElementById('scp-sp-reset-memory-prompt')?.addEventListener('click', async () => {
         const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Prompt', message: 'Reset memory prompt to default?' }); if (!ok) return;
@@ -1288,13 +1289,13 @@ export function setupSettingsPanelListeners() {
         const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Prompt', message: 'Reset tools prompt to default?' }); if (!ok) return;
         getSettings().toolsSystemPrompt = ''; saveSettings();
         const ta = document.getElementById('scp-sp-tools-prompt'); if (ta) ta.value = DEFAULT_TOOLS_PROMPT;
-        import('./ui-chat.js').then(m => m.updateMsgCount(getCurrentSession()));
+        updateMsgCount(getCurrentSession());
         toastr.success('Tools prompt reset.', EXT_DISPLAY);
     });
 
     // ── Misc SP ──
     document.getElementById('scp-sp-open-changelog')?.addEventListener('click', () => { closeSettingsPanel(); import('./ui-widgets.js').then(m => m.openChangelog()); });
-    document.getElementById('scp-sp-download-debug')?.addEventListener('click', () => import('../utils/util-debug.js').then(m => m.dbgDownload()));
+    document.getElementById('scp-sp-download-debug')?.addEventListener('click', () => import('../utils/debug-report.js').then(m => m.dbgDownload()));
     document.getElementById('scp-sp-clear-sessions')?.addEventListener('click', async () => {
         const ok = await showCustomDialog({ type: 'confirm', title: 'Clear All Sessions', message: 'Delete ALL Copilot sessions? This cannot be undone.', delayConfirm: 3 }); if (!ok) return;
         const { charId, chatId } = getBindingKey();
@@ -1315,7 +1316,7 @@ export function setupSettingsPanelListeners() {
         const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Session Overrides', message: 'Clear all session overrides for this session?' }); if (!ok) return;
         _revealedOverrideKeys.clear();
         clearAllSessionOverrides(); syncSPFromSettings();
-        import('./ui-chat.js').then(m => m.updateMsgCount(getCurrentSession())); toastr.success('Session overrides cleared.', EXT_DISPLAY);
+        updateMsgCount(getCurrentSession()); toastr.success('Session overrides cleared.', EXT_DISPLAY);
     });
 
     // ── Session Override bindings ──
@@ -1386,7 +1387,7 @@ export function setupSettingsPanelListeners() {
             setSessionOverride(key, undefined);
             _resetOvElToEffective(key);
             updateSPOverrideIndicators();
-            import('./ui-chat.js').then(m => m.updateMsgCount(getCurrentSession()));
+            updateMsgCount(getCurrentSession());
         });
     });
 

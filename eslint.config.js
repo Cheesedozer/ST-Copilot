@@ -21,6 +21,6 @@ export default [
     },
     {
         files: ['tests/**/*.mjs', 'scripts/**/*.mjs', '*.config.js'],
-        languageOptions: { globals: { ...globals.node, ...globals.browser } },
+        languageOptions: { globals: { ...globals.node, ...globals.browser, SillyTavern: 'readonly' } },
     },
 ];

@@ -1,3 +1,6 @@
+import { renderMarkdown, postProcessHTMLBlocks, extractToolCallPlaceholders } from './markdown.js';
+import { updateMsgCount } from './token-meter.js';
+import { scrollToBottom, smartScrollToBottom } from './scroll.js';
 import { I, THEME_PRESETS } from '../constants.js';
 import { state } from '../state.js';
 import { getSettings, saveSettings, getCurrentSession, getActiveSession, saveSessionsToMetadata, deleteMsg, truncateAfter, truncateFrom, expandMacros, getEffectiveSettings, initChatBucket, isBucketForCurrentChat, isActiveSessionPinned, isMessageStarred, toggleStarMessage } from '../session.js';
@@ -6,7 +9,8 @@ import { escHtml, autoResize, showCustomDialog, copyText, createRenderThrottle }
 import { getCharInfo } from '../utils/util-st.js';
 
 import { parseLBChangesFromText, stripLBChangesBlock, clearLastActiveEntries } from '../features/feature-lorebook-engine.js';
-import { renderProposalCard, appendLBHistoryEl } from '../features/feature-lorebook-ui.js';
+import { renderProposalCard } from '../features/feature-lorebook-ui.js';
+import { appendLBHistoryEl } from './message-history.js';
 import { parseCharChangesFromText, stripCharChangesBlock, parseCharCreationFromText, stripCharCreationBlock } from '../features/feature-character-engine.js';
 import { renderCharProposalCard, renderCharCreationCard } from '../features/feature-character-ui.js';
 import { parsePersonaChangesFromText, stripPersonaChangesBlock } from '../features/persona-engine.js';
@@ -22,332 +26,20 @@ import { recordStat, SM } from '../features/feature-stats.js';
 import { _renderAttachmentPreviews, _openImageLightbox, _openTextLightbox } from '../features/feature-attachments.js';
 import { shouldUseUnifiedChangesetCard, renderUnifiedChangesetCard } from './changeset-ui.js';
 
+import { applyCustomTheme, bringWindowToFront } from './ui-window.js';
+import { closeFavoritesPanel, playCompletionSound, renderFavoritesPanel, renderQuickPromptsBar } from './ui-widgets.js';
+import { autoLoadBoundProfile, updateSessionOverrideIndicator } from './ui-settings.js';
+import { refreshAltGreetingsPickers } from '../features/feature-character-ui.js';
+import { renderLBHistoryContent } from './message-history.js';
+
+// The generation pipeline draws into this module, so it is loaded lazily to avoid an import cycle.
 let apiMod = null;
 import('../api.js').then(m => apiMod = m);
-let uiWinMod = null;
-import('./ui-window.js').then(m => uiWinMod = m);
-let uiWdgMod = null;
-import('./ui-widgets.js').then(m => uiWdgMod = m);
-let uiSetMod = null;
-import('./ui-settings.js').then(m => uiSetMod = m);
-let featCharUiMod = null;
-import('../features/feature-character-ui.js').then(m => featCharUiMod = m);
 
 // ─── Text Render and Markdown ────────────────────────────────────────────────
 
-export function renderMarkdown(text) {
-    const codeBlocks = [];
-    let out = text.replace(/```(\w*)\n?([\s\S]*?)```/g, (_, lang, code) => {
-        if (lang && lang.toLowerCase() === 'html') {
-            const id = `scp-hb-${state.htmlBlockCounter++}`;
-            state.htmlBlockRegistry.set(id, code.trim());
-            return `\x00H${id}\x00`;
-        }
-        const i = codeBlocks.length;
-        const escaped = code.trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        codeBlocks.push(`<pre class="scp-code-block${lang ? ` lang-${lang}` : ''}"><code>${escaped}</code></pre>`);
-        return `\x00B${i}\x00`;
-    });
-
-    out = out.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    out = out.replace(/`([^`\n]+)`/g, '<code class="scp-inline-code">$1</code>');
-
-    const applyInline = (s) => {
-        let res = s;
-        res = res.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
-        res = res.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
-        res = res.replace(/~~(.+?)~~/g, '<del>$1</del>');
-        res = res.replace(/\*([^<>*\n]+)\*/g, '<em>$1</em>');
-        return res;
-    };
-
-    const lines = out.split('\n');
-
-    const getULIndent = (l) => { const m = l.match(/^(\s*)[*\-+]\s+\S/); return m ? m[1].length : -1; };
-    const getOLIndent = (l) => { const m = l.match(/^(\s*)\d+\.\s+\S/); return m ? m[1].length : -1; };
-    const isListLine = (l) => getULIndent(l) >= 0 || getOLIndent(l) >= 0;
-
-    const buildNestedList = (listLines) => {
-        const stack = [];
-        let r = '';
-        const closeUntil = (targetIndent, targetType) => {
-            while (stack.length) {
-                const top = stack[stack.length - 1];
-                if (top.indent > targetIndent || (top.indent === targetIndent && top.type !== targetType)) {
-                    r += `</li></${top.type}>`;
-                    stack.pop();
-                } else {
-                    break;
-                }
-            }
-        };
-        for (let line of listLines) {
-            if (!line.trim()) continue;
-            if (!isListLine(line)) {
-                r += `<br>${applyInline(line.trim())}`;
-                continue;
-            }
-            const ulI = getULIndent(line);
-            const olI = getOLIndent(line);
-            const indent = ulI >= 0 ? ulI : olI;
-            const type = ulI >= 0 ? 'ul' : 'ol';
-            const cls = `scp-list${type === 'ol' ? ' scp-list-ol' : ''}`;
-            
-            let content = type === 'ul'
-                ? line.replace(/^\s*[*\-+]\s+/, '')
-                : line.replace(/^\s*\d+\.\s+/, '');
-            
-            content = applyInline(content);
-            closeUntil(indent, type);
-            
-            if (stack.length && stack[stack.length - 1].indent === indent && stack[stack.length - 1].type === type) {
-                r += `</li><li>${content}`;
-            } else {
-                r += `<${type} class="${cls}"><li>${content}`;
-                stack.push({ indent, type });
-            }
-        }
-        while (stack.length) r += `</li></${stack.pop().type}>`;
-        return r;
-    };
-
-    const segs = [];
-    const pushBlock = (h) => segs.push({ t: 'block', h });
-    const pushInline = (h) => segs.push({ t: 'inline', h });
-
-    let listBuf = [];
-    let tableRows = [];
-    let bqLines = [];
-
-    const flushList = () => {
-        if (!listBuf.length) return;
-        pushBlock(buildNestedList(listBuf));
-        listBuf = [];
-    };
-    const flushTable = () => {
-        if (!tableRows.length) return;
-        pushBlock(`<div class="scp-table-wrap"><table class="scp-table"><tbody>${tableRows.join('')}</tbody></table></div>`);
-        tableRows = [];
-    };
-    const flushBq = () => {
-        if (!bqLines.length) return;
-        pushBlock(`<blockquote class="scp-blockquote">${bqLines.join('<br>')}</blockquote>`);
-        bqLines = [];
-    };
-
-    for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        const trimLine = line.trim();
-
-        if (/^(---+|\*\*\*+|___+)$/.test(trimLine)) {
-            flushList(); flushTable(); flushBq();
-            pushBlock('<hr class="scp-hr">');
-            continue;
-        }
-
-        const hm = line.match(/^(#{1,6})\s+(.+)/);
-        if (hm) {
-            flushList(); flushTable(); flushBq();
-            pushBlock(`<span class="scp-h${hm[1].length}">${applyInline(hm[2])}</span>`);
-            continue;
-        }
-
-        const bq = line.match(/^&gt;\s*(.*)/);
-        if (bq) { flushList(); flushTable(); bqLines.push(applyInline(bq[1])); continue; }
-
-        const tm = trimLine.match(/^\|(.*)\|$/);
-        if (tm) {
-            flushList(); flushBq();
-            if (/^[|\s\-:]+$/.test(trimLine)) continue;
-            const cells = tm[1].split('|').map(c => applyInline(c.trim()));
-            const tag = tableRows.length === 0 ? 'th' : 'td';
-            tableRows.push(`<tr>${cells.map(c => `<${tag}>${c}</${tag}>`).join('')}</tr>`);
-            continue;
-        }
-
-        if (isListLine(line)) {
-            flushTable(); flushBq();
-            listBuf.push(line);
-            continue;
-        }
-
-        if (listBuf.length > 0 && trimLine && /^\s+/.test(line)) {
-            listBuf.push(line);
-            continue;
-        }
-
-        if (!trimLine) {
-            let nextNonEmpty = '';
-            for (let j = i + 1; j < lines.length; j++) {
-                if (lines[j].trim()) { nextNonEmpty = lines[j]; break; }
-            }
-            if (nextNonEmpty && isListLine(nextNonEmpty)) {
-                listBuf.push('');
-            } else {
-                flushList(); flushTable(); flushBq();
-                pushInline('');
-            }
-            continue;
-        }
-
-        flushList(); flushTable(); flushBq();
-        pushInline(applyInline(line));
-    }
-    flushList(); flushTable(); flushBq();
-
-    let result = '';
-    for (let i = 0; i < segs.length; i++) {
-        const seg = segs[i];
-        if (seg.t === 'inline' && i > 0 && segs[i - 1].t === 'inline') result += '<br>';
-        result += seg.h;
-    }
-    out = result;
-
-    out = out.replace(/\x00H(scp-hb-\d+)\x00/g, (_, id) => `<div class="scp-html-block-ph" data-hbid="${id}"></div>`);
-    out = out.replace(/\x00B(\d+)\x00/g, (_, i) => codeBlocks[+i]);
-    out = out.replace(/\x00TC_(\d+)\x00/g, (_, i) => `<div class="scp-tool-call-ph" data-tcid="${i}"></div>`);
-    out = out.replace(/(<div class="scp-tool-call-ph"[^>]*><\/div>)(?:<br>|\s)*/g, '$1');
-
-    return out;
-}
-
-export function prepareHtmlForIframe(code) {
-    const cs = `<script>(function(){
-function isTransparent(c){return !c||c==='transparent'||c==='rgba(0, 0, 0, 0)'||c==='rgba(0,0,0,0)';}
-function hasVisualBg(el){
-if(!el) return false;
-var cs=window.getComputedStyle(el);
-if(!isTransparent(cs.backgroundColor)) return true;
-if(cs.backgroundImage&&cs.backgroundImage!=='none') return true;
-return false;
-}
-function applyFallbackTheme(){
-var b=document.body,d=document.documentElement;
-var hasBg=false;
-if(hasVisualBg(d)||hasVisualBg(b)) hasBg=true;
-if(!hasBg){
-    var styled=document.querySelectorAll('[style]');
-    for(var i=0;i<styled.length;i++){if(hasVisualBg(styled[i])){hasBg=true;break;}}
-}
-if(!hasBg){
-    var styleText='';
-    var styleEls=document.querySelectorAll('style');
-    for(var j=0;j<styleEls.length;j++) styleText+=styleEls[j].textContent;
-    if(/(?:body|html|:root)\\s*\\{[^}]*background/i.test(styleText)) hasBg=true;
-}
-if(!hasBg){
-    b.style.backgroundColor='#ffffff';
-    b.style.color='#1a1a1a';
-    window.parent.postMessage({type:'scp-iframe-bg',hasBg:false},'*');
-} else {
-    window.parent.postMessage({type:'scp-iframe-bg',hasBg:true},'*');
-}
-}
-function sh(){var b=document.body,d=document.documentElement;var h=Math.max(b?b.scrollHeight:0,b?b.offsetHeight:0,d.scrollHeight,d.offsetHeight);window.parent.postMessage({type:'scp-iframe-h',h:h},'*');}
-window.addEventListener('load',function(){
-applyFallbackTheme();
-sh();setTimeout(sh,150);setTimeout(sh,500);
-if(window.ResizeObserver&&document.body){new ResizeObserver(sh).observe(document.body);}
-else{var t;try{new MutationObserver(function(){clearTimeout(t);t=setTimeout(sh,80);}).observe(document.documentElement,{childList:true,subtree:true,attributes:true,characterData:true});}catch(e){}}
-});
-window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:String(m)},'*');return true;};
-})();</script>`;
-    const hasHtml = /<html[\s>]/i.test(code);
-    if (hasHtml) {
-        return /<\/body>/i.test(code) ? code.replace(/<\/body>/i, cs + '</body>') : code + cs;
-    }
-    return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box}html,body{margin:0;padding:8px;font-family:system-ui,sans-serif;background:transparent}</style></head><body>${code}${cs}</body></html>`;
-}
-
-export function createHTMLBlockEl(code) {
-    const wrap = document.createElement('div');
-    wrap.className = 'scp-html-block';
-
-    const toolbar = document.createElement('div');
-    toolbar.className = 'scp-html-block-toolbar';
-    const label = document.createElement('span');
-    label.className = 'scp-html-block-label';
-    label.textContent = 'HTML';
-    const previewBtn = document.createElement('button');
-    previewBtn.className = 'scp-html-block-btn active';
-    previewBtn.textContent = 'Preview';
-    const codeBtn = document.createElement('button');
-    codeBtn.className = 'scp-html-block-btn';
-    codeBtn.textContent = 'Code';
-    const copyBtn = document.createElement('button');
-    copyBtn.className = 'scp-html-block-btn';
-    copyBtn.textContent = 'Copy';
-    copyBtn.addEventListener('click', e => { e.stopPropagation(); copyText(code); });
-    toolbar.append(label, previewBtn, codeBtn, copyBtn);
-
-    const errorEl = document.createElement('div');
-    errorEl.className = 'scp-html-block-error';
-    errorEl.style.display = 'none';
-
-    const iframe = document.createElement('iframe');
-    iframe.className = 'scp-html-block-iframe';
-    iframe.setAttribute('sandbox', 'allow-scripts allow-forms');
-    iframe.setAttribute('referrerpolicy', 'no-referrer');
-    iframe.srcdoc = prepareHtmlForIframe(code);
-
-    const codePre = document.createElement('pre');
-    codePre.className = 'scp-code-block scp-html-block-code';
-    codePre.style.display = 'none';
-    codePre.textContent = code;
-
-    previewBtn.addEventListener('click', () => {
-        iframe.style.display = '';
-        codePre.style.display = 'none';
-        previewBtn.classList.add('active');
-        codeBtn.classList.remove('active');
-    });
-    codeBtn.addEventListener('click', () => {
-        iframe.style.display = 'none';
-        codePre.style.display = '';
-        codeBtn.classList.add('active');
-        previewBtn.classList.remove('active');
-    });
-
-    wrap.append(toolbar, errorEl, iframe, codePre);
-    return wrap;
-}
-
-export function postProcessHTMLBlocks(el) {
-    el.querySelectorAll('.scp-html-block-ph').forEach(ph => {
-        const code = state.htmlBlockRegistry.get(ph.dataset.hbid);
-        if (code !== undefined) ph.replaceWith(createHTMLBlockEl(code));
-    });
-}
-
 export { getDisplayContent, formatReasoningLabel } from '../utils/util-reasoning.js';
 import { getDisplayContent, formatReasoningLabel } from '../utils/util-reasoning.js';
-
-export function extractToolCallPlaceholders(text, startIndex = 0) {
-    let tcIndex = startIndex;
-    let result = text;
-    
-    result = result.replace(/```tool_call\n?([\s\S]*?)```/gi, (match, inner) => {
-        const blockTcs = parseToolCallsFromText(`\`\`\`tool_call\n${inner}\n\`\`\``);
-        let phs = '';
-        const count = Math.max(1, blockTcs.length);
-        for (let i = 0; i < count; i++) {
-            phs += `\x00TC_${tcIndex++}\x00`;
-        }
-        return phs;
-    });
-    
-    result = result.replace(/```tool_call\n?([\s\S]*)$/gi, (match, inner) => {
-        const blockTcs = parseToolCallsFromText(`\`\`\`tool_call\n${inner}\n\`\`\``);
-        let phs = '';
-        const count = Math.max(1, blockTcs.length);
-        for (let i = 0; i < count; i++) {
-            phs += `\x00TC_${tcIndex++}\x00`;
-        }
-        return phs;
-    });
-    
-    return { text: result, nextIndex: tcIndex };
-}
 
 // ─── Rendering messages ──────────────────────────────────────────────────────
 
@@ -498,8 +190,8 @@ export function _renderMsgBodyContent(msgEl, msg) {
                 if (personaChanges?.length) renderPersonaProposalCard(personaChanges, msgEl);
             }
             if (charCreation) renderCharCreationCard(charCreation, msgEl);
-            if (chatChanges?.length) renderChatProposalCard(chatChanges, msgEl);
-            if (presetChanges?.length) renderPresetProposalCard(presetChanges, msgEl);
+            if (chatChanges?.length) renderChatProposalCard(chatChanges, msgEl, _renderMsgBodyContent);
+            if (presetChanges?.length) renderPresetProposalCard(presetChanges, msgEl, _renderMsgBodyContent);
         } else {
             contentEl.innerHTML = renderMarkdown(getDisplayContent(displayText, settings).content);
             postProcessHTMLBlocks(contentEl);
@@ -517,7 +209,7 @@ export function _renderMsgBodyContent(msgEl, msg) {
         cEl.className = 'scp-msg-content scp-lb-history-content';
         cEl.style.cssText = 'margin-top:10px; padding:8px 12px; background:var(--scp-accent-bg); border:1px solid var(--scp-accent-dim); border-radius:6px;';
         
-        import('../features/feature-lorebook-ui.js').then(m => m.renderLBHistoryContent({ appliedLines: currentSwipe.historyLines }, cEl));
+        renderLBHistoryContent({ appliedLines: currentSwipe.historyLines }, cEl);
 
         hw.appendChild(cEl);
         
@@ -653,8 +345,8 @@ export function createMsgEl(msg, onCopy, onEdit, onDelete, onRegen) {
         starBtn.title = nowStarred ? 'Unstar' : 'Star message';
         starBtn.classList.toggle('starred', nowStarred);
         wrap.classList.toggle('scp-msg-starred', nowStarred);
-        if (document.getElementById('scp-fav-panel')?.style.display !== 'none' && uiWdgMod) {
-            uiWdgMod.renderFavoritesPanel();
+        if (document.getElementById('scp-fav-panel')?.style.display !== 'none') {
+            renderFavoritesPanel();
         }
     });
     actions.appendChild(starBtn);
@@ -1028,7 +720,7 @@ export async function _runSwipeRegen(session, msgId, wrapEl) {
         if (tokensOut > 0) recordStat(SM.tokOut, tokensOut);
         recordStat(SM.regen);
         updateMsgCount(session);
-        if (uiWdgMod) uiWdgMod.playCompletionSound();
+        playCompletionSound();
 
     } catch(err) {
         cleanupCursor();
@@ -1076,54 +768,6 @@ export function _refreshContinueBtns() {
 
 // ─── Scroll ──────────────────────────────────────────────────────────────────
 
-export function scrollToBottom() {
-    const c = document.getElementById('scp-messages');
-    if (!c) return;
-    state.userScrolledUp = false;
-    
-    // Делаем несколько попыток скролла, если окно еще не отрендерилось (например, при загрузке страницы)
-    const tryScroll = (attempts = 0) => {
-        if (c.offsetHeight > 0) {
-            c.scrollTop = c.scrollHeight;
-        } else if (attempts < 5) {
-            setTimeout(() => tryScroll(attempts + 1), 50);
-        }
-    };
-    tryScroll();
-}
-
-export function saveScrollPosition() {
-    const c = document.getElementById('scp-messages');
-    // Сохраняем позицию ТОЛЬКО если окно сейчас открыто и отрендерено
-    if (c && c.offsetHeight > 0) {
-        state.savedScrollTop = c.scrollTop;
-    }
-}
-
-export function restoreScrollPosition() {
-    const c = document.getElementById('scp-messages');
-    if (!c) return;
-    
-    const tryRestore = (attempts = 0) => {
-        if (c.offsetHeight > 0) {
-            if (state.userScrolledUp && state.savedScrollTop !== undefined) {
-                c.scrollTop = state.savedScrollTop;
-            } else {
-                c.scrollTop = c.scrollHeight;
-            }
-        } else if (attempts < 5) {
-            setTimeout(() => tryRestore(attempts + 1), 50);
-        }
-    };
-    tryRestore();
-}
-
-export function smartScrollToBottom() {
-    if (state.userScrolledUp) return;
-    const c = document.getElementById('scp-messages');
-    if (c) c.scrollTop = c.scrollHeight;
-}
-
 export function setupMessagesScrollTracking() {
     const c = document.getElementById('scp-messages');
     if (!c) return;
@@ -1133,51 +777,6 @@ export function setupMessagesScrollTracking() {
 }
 
 // ─── Message List and Handlers ──────────────────────────────────────────
-
-export function addHistoryToSwipe(msgId, newLines, charName = null) {
-    if (!msgId) return false;
-    const session = getCurrentSession();
-    const msg = session.messages.find(m => m.id === msgId);
-    if (!msg) return false;
-    if (!msg.swipes) msg.swipes = [{ content: msg.content, reasoning: msg.reasoning }];
-    const currentSwipe = msg.swipes[msg.swipeIndex || 0];
-    if (!currentSwipe.historyLines) currentSwipe.historyLines = [];
-    currentSwipe.historyLines.push(...newLines);
-    if (charName && !currentSwipe._charName) currentSwipe._charName = charName;
-    saveSessionsToMetadata();
-    
-    const msgEl = document.querySelector(`.scp-msg[data-id="${msgId}"]`);
-    if (msgEl) {
-        let body = msgEl.querySelector('.scp-msg-body');
-        if (body) {
-            let histWrap = body.querySelector('.scp-msg-hist-wrap');
-            if (!histWrap) {
-                histWrap = document.createElement('div');
-                histWrap.className = 'scp-msg-hist-wrap';
-                body.appendChild(histWrap);
-            }
-            const dummyMsg = { appliedLines: currentSwipe.historyLines };
-            const contentEl = document.createElement('div');
-            contentEl.className = 'scp-msg-content scp-lb-history-content';
-            contentEl.style.marginTop = '10px';
-            contentEl.style.padding = '8px 12px';
-            contentEl.style.background = 'var(--scp-accent-bg)';
-            contentEl.style.border = '1px solid var(--scp-accent-dim)';
-            contentEl.style.borderRadius = '6px';
-            
-            import('../features/feature-lorebook-ui.js').then(m => {
-                m.renderLBHistoryContent(dummyMsg, contentEl);
-                histWrap.innerHTML = '';
-                histWrap.appendChild(contentEl);
-            });
-
-            const swipeBar = body.querySelector('.scp-swipe-bar');
-            if (swipeBar) body.insertBefore(histWrap, swipeBar);
-            else body.appendChild(histWrap);
-        }
-    }
-    return true;
-}
 
 export function handleCopy(msg) { copyText(msg.content); }
 
@@ -1502,94 +1101,6 @@ export function removeMsgElAfter(msgId) {
     _refreshSwipeBars(getCurrentSession());
 }
 
-let _tokenCalcTid = null;
-let _isTokenCalculating = false;
-let _pendingTokenCalc = false;
-
-export function updateMsgCount(session) {
-    const msgs = Array.isArray(session?.messages) ? session.messages : [];
-    const el = document.getElementById('scp-msg-count');
-    if (el) el.textContent = `${msgs.length} msgs`;
-
-    const tel = document.getElementById('scp-token-count');
-    if (!tel) return;
-
-    clearTimeout(_tokenCalcTid);
-    _tokenCalcTid = setTimeout(() => {
-        if (_isTokenCalculating) { _pendingTokenCalc = true; return; }
-
-        const runCalc = async () => {
-            _isTokenCalculating = true;
-            try {
-                const settings = getEffectiveSettings();
-                const currentInput = document.getElementById('scp-input')?.value || '';
-                
-                if (apiMod && apiMod.assembleMessages && apiMod.estimateTokens) {
-                    try {
-                        const tempSess = session ? { ...session, messages: [...msgs] } : { id: 'empty', messages: [] };
-                        if (currentInput.trim() || state.pendingAttachments?.length) {
-                            tempSess.messages.push({ 
-                                id: 'tmp', 
-                                role: 'user', 
-                                content: currentInput, 
-                                timestamp: Date.now(),
-                                attachments: state.pendingAttachments || []
-                            });
-                        }
-                        const builtMsgs = await apiMod.assembleMessages(tempSess, settings, null);
-                        const fullText = builtMsgs.map(m => m.content).join('\n');
-                        const tokens = await apiMod.estimateTokens(fullText);
-                        const node = document.getElementById('scp-token-count');
-                        if (node) node.textContent = `~${tokens} tkns`;
-                        return;
-                    } catch (e) {
-                        console.warn('ST-Copilot: Exact token calculation failed, falling back', e);
-                    }
-                }
-
-                const ctx = SillyTavern.getContext();
-                const incHidden = !!settings.includeHiddenMessages;
-
-                let totalChars = (settings.systemPrompt || '').length;
-
-                const depth = Math.max(0, parseInt(settings.contextDepth) || 0);
-                const chat = ctx.chat || [];
-                let chatSlice = [];
-                try {
-                    const sess = getActiveSession(false);
-                    const picked = sess?.pickedChatIndices;
-                    if (picked && picked.length > 0) {
-                        chatSlice = picked.filter(i => i >= 0 && i < chat.length).map(i => chat[i]);
-                    } else if (depth > 0) {
-                        chatSlice = chat.slice(-depth);
-                    }
-                } catch(_) {
-                    if (depth > 0) chatSlice = chat.slice(-depth);
-                }
-
-                for (const m of chatSlice) {
-                    if (!incHidden && (m.is_system || m.is_hidden || m.extra?.is_hidden || m.extra?.sc_ghosted)) continue;
-                    totalChars += (m.mes || '').length;
-                }
-
-                const limit = Math.max(1, parseInt(settings.localHistoryLimit) || 50);
-                for (const m of msgs.slice(-limit)) {
-                    totalChars += (m.content || '').length;
-                }
-
-                totalChars += currentInput.length;
-                const count = Math.ceil(totalChars / 3.5);
-                const node = document.getElementById('scp-token-count');
-                if (node) node.textContent = `~${count} tkns`;
-            } finally {
-                _isTokenCalculating = false;
-                if (_pendingTokenCalc) { _pendingTokenCalc = false; runCalc(); }
-            }
-        };
-        runCalc();
-    }, 400);
-}
-
 export function updateDepthSlidersMax() {
     const ctx = SillyTavern.getContext();
     const chat = ctx.chat ||[];
@@ -1835,11 +1346,11 @@ export function openChatPicker() {
     const overlay = document.getElementById('scp-picker-overlay');
     if (!overlay) return;
     _dbgAdd('PICKER_OPEN');
-    if (uiWinMod) uiWinMod.applyCustomTheme(getSettings().customTheme || THEME_PRESETS.default);
+    applyCustomTheme(getSettings().customTheme || THEME_PRESETS.default);
     _pickerLastIdx = -1;
     renderPickerMessages();
     overlay.style.display = 'flex';
-    if (uiWinMod) uiWinMod.bringWindowToFront();
+    bringWindowToFront();
 }
 
 export function closeChatPicker() {
@@ -2105,7 +1616,7 @@ export async function onChatChanged() {
     state.lastChatLen = -1;
     
     // clean cache
-    if (uiWdgMod) uiWdgMod.closeFavoritesPanel();
+    closeFavoritesPanel();
     
     const badge = document.getElementById('scp-char-badge');
     if (badge) {
@@ -2116,16 +1627,10 @@ export async function onChatChanged() {
     
     await initChatBucket();
     
-    if (uiSetMod) {
-        uiSetMod.autoLoadBoundProfile();
-        uiSetMod.updateSessionOverrideIndicator();
-    }
-    if (featCharUiMod) {
-        featCharUiMod.refreshAltGreetingsPickers();
-    }
-    if (uiWdgMod) {
-        uiWdgMod.renderQuickPromptsBar();
-    }
+    autoLoadBoundProfile();
+    updateSessionOverrideIndicator();
+    refreshAltGreetingsPickers();
+    renderQuickPromptsBar();
     
     updateDepthSlidersMax();
     updatePickBtnState();

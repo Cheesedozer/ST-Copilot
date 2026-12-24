@@ -3,7 +3,7 @@ import { getSettings, saveSettings, getCurrentSession, toggleStarMessage, getSta
 import { escHtml, showCustomDialog, autoResize } from '../utils/util-dom.js';
 import { recordStat, SM } from '../features/feature-stats.js';
 import { _processAttachmentsBeforeSend } from '../features/feature-attachments.js';
-import { assembleMessages } from '../api.js';
+import { assembleMessages } from '../llm/prompt-builder.js';
 import { state } from '../state.js';
 
 // ─── Quick Prompts ───────────────────────────────────────────────────────────

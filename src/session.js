@@ -25,6 +25,7 @@ import {
     setSessionPinned,
     isActiveSessionPinned,
     linkEntityToSession,
+    relinkRenamedChat,
     unlinkEntityFromSession,
     listCentralSessions,
     clearAllCentralSessions,
@@ -41,6 +42,7 @@ export {
     setSessionPinned,
     isActiveSessionPinned,
     linkEntityToSession,
+    relinkRenamedChat,
     unlinkEntityFromSession,
     listCentralSessions,
     clearAllCentralSessions,
@@ -287,7 +289,7 @@ function _migrateDefaultPrompts(s) {
 
 export function saveSettings() {
     SillyTavern.getContext().saveSettingsDebounced();
-    _dbgDiffSettings();
+    _dbgDiffSettings(getSettings());
 }
 
 // ─── ST Context Helpers ─────────────────────────────────────────────────────

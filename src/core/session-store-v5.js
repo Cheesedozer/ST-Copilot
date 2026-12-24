@@ -471,6 +471,39 @@ export function isContextCurrent() {
     return chatId === _boundChatId && charId === _boundCharId;
 }
 
+const _chatBaseName = id => String(id || '').replace(/\.jsonl$/i, '');
+
+/**
+ * Sessions are linked to chats by name, so a renamed chat needs its sessions relinked.
+ * Takes the payload of the host's CHAT_RENAMED event. Returns whether anything changed.
+ */
+export async function relinkRenamedChat({ oldFileName, newFileName, avatarId = null, groupId = null } = {}) {
+    const from = _chatBaseName(oldFileName);
+    // SillyTavern reports the name as typed; the server drops characters a file name cannot hold.
+    const to = _chatBaseName(newFileName).replace(/[/?<>\\:*|"\x00-\x1f\x80-\x9f]/g, '');
+    if (!from || !to || from === to) return false;
+
+    await _ensureIndexLoaded();
+    const isGroup = groupId !== null && groupId !== undefined;
+    const records = _index.sessions.filter(rec => rec.links?.chats?.some(id => _chatBaseName(id) === from)
+        // Different characters can have chats with the same name.
+        && (isGroup || !avatarId || !rec.links.characters?.length || rec.links.characters.includes(avatarId)));
+    if (!records.length) return false;
+
+    for (const rec of records) {
+        const sess = await _loadFullSessionById(rec.id);
+        const links = normalizeLinks({ ...rec.links, chats: rec.links.chats.map(id => _chatBaseName(id) === from ? to : id) });
+        rec.links = links;
+        if (sess) {
+            sess.links = links;
+            await persistSession(sess);
+        }
+    }
+    await _persistIndex();
+    _boundChatId = null; // the chat already reloaded under its new name, before its sessions were linked
+    return true;
+}
+
 export async function syncContextBucket({ forceReset = false, getSettingsFn = null, saveSettingsFn = null } = {}) {
     const gen = ++_initGeneration;
     const ctx = SillyTavern.getContext();

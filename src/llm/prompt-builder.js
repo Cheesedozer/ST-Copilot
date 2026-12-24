@@ -6,7 +6,7 @@ import { getEffectiveSettings, getActiveSession } from '../session.js';
 import { escHtml } from '../utils/util-dom.js';
 import { _ensureWrapped } from '../utils/util-text.js';
 import { getCharInfo, getUserPersona, buildActivePresetBlock } from '../utils/util-st.js';
-import { _mergeContent } from '../features/feature-attachments.js';
+import { _mergeContent } from './content.js';
 
 import { _getAspectEvolutiaPersonaFields } from '../integrations/integ-evolutia.js';
 import { _getSummaryceptionSummary } from '../integrations/integ-summaryception.js';

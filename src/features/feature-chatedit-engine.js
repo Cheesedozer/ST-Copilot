@@ -1,8 +1,6 @@
 import { EXT_DISPLAY, CHAT_EDIT_FORMAT_BLOCK, DEFAULT_CHAT_EDIT_DIRECTIVE } from '../constants.js';
-import { getCurrentSession, addMessage } from '../session.js';
+import { getCurrentSession } from '../session.js';
 import { applySearchReplaceToField, applyBulkReplacement, _repairJSON } from '../utils/util-text.js';
-import { escHtml } from '../utils/util-dom.js';
-import { getCurrentChatId } from '../core/st-bridge.js';
 
 // Indices of the last `depth` messages; never negative when the chat is shorter than depth.
 function _lastIndices(total, depth) {
@@ -155,38 +153,11 @@ export function _refreshSTChatDOM(ctx) {
     } catch(_) {}
 }
 
-export async function logChatEditHistory(changes, statusStr, afterMsgId = null) {
-    if (!changes?.length) return;
-    try {
-        const session = getCurrentSession();
-        const icon = statusStr === 'Applied' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
-        const actionText = statusStr === 'Applied' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED');
-        
-        const newLines = changes.map(c => {
-            let target = `\`#${escHtml(c.msg_index ?? c.msg_id ?? '?')}\``;
-            if (c.msg_range && Array.isArray(c.msg_range)) target = `[${c.msg_range[0]}–${c.msg_range[1]}]`;
-            if (Array.isArray(c.msg_indices) && c.msg_indices.length) target = `[${c.msg_indices.join(', ')}]`;
-            let extras = c.affectedCount !== undefined ? ` (${c.affectedCount} affected)` : '';
-            return `${icon} **${actionText}**: \`${escHtml(c.action)}\` on message ${target}${extras}`;
-        });
-        
-        const uiChatMod = await import('../ui/ui-chat.js');
-        if (afterMsgId && uiChatMod.addHistoryToSwipe(afterMsgId, newLines)) return;
-
-        const histText = `**System Notification** — Chat message edits:\n${newLines.join('\n')}`;
-        const msg = addMessage(session, 'system', histText, { isChatEditHistory: true, isLBHistory: true, appliedLines: [...newLines] });
-        
-        const lbUiMod = await import('./feature-lorebook-ui.js');
-        if (lbUiMod.appendLBHistoryEl) {
-            lbUiMod.appendLBHistoryEl(msg);
-        }
-    } catch(_) {}
-}
-
-export async function applyChatChanges(changes, afterMsgId = null) {
+/** Applies the changes to the main chat and returns the ones that took effect. */
+export async function applyChatChanges(changes) {
     const ctx = SillyTavern.getContext();
     const msgs = ctx.chat;
-    if (!msgs) { toastr.error('[ChatEdit] No active chat.', EXT_DISPLAY); return; }
+    if (!msgs) { toastr.error('[ChatEdit] No active chat.', EXT_DISPLAY); return []; }
     const successLog = [];
 
     for (const change of changes) {
@@ -194,17 +165,9 @@ export async function applyChatChanges(changes, afterMsgId = null) {
             if (change.action === 'rename_chat') {
                 const newName = change.name.trim();
                 const ctx2 = SillyTavern.getContext();
-                const oldChatId = getCurrentChatId();
-                
                 try {
                     if (typeof ctx2.executeSlashCommandsWithOptions === 'function') {
                         await ctx2.executeSlashCommandsWithOptions(`/renamechat ${newName}`);
-                    }
-                    
-                    const newChatId = getCurrentChatId();
-                    if (newChatId && newChatId !== oldChatId) {
-                        const sess = getCurrentSession();
-                        if (sess?.stChatId === oldChatId) sess.stChatId = newChatId;
                     }
 
                     if (ctx2.chatMetadata) {
@@ -394,7 +357,7 @@ export async function applyChatChanges(changes, afterMsgId = null) {
 
     if (successLog.length > 0) {
         setTimeout(() => _refreshSTChatDOM(ctx), 100);
-        await logChatEditHistory(successLog, 'Applied', afterMsgId);
         toastr.success(`[ChatEdit] ${successLog.length} change(s) applied.`, EXT_DISPLAY);
     }
+    return successLog;
 }

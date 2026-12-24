@@ -1203,18 +1203,18 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       if (DBG_STATE.log.length > DBG_STATE.MAX) DBG_STATE.log.splice(0, DBG_STATE.log.length - DBG_STATE.MAX);
   }
 
-  function _dbgSnapshotSettings() {
+  function _dbgSnapshotSettings(settings) {
       try {
-          const s = _dbgStrip(getSettings());
+          const s = _dbgStrip(settings);
           DBG_STATE.snapshot = JSON.parse(JSON.stringify(s));
           _dbgAdd('SETTINGS_SNAPSHOT', s);
       } catch(_) {}
   }
 
-  function _dbgDiffSettings() {
+  function _dbgDiffSettings(settings) {
       if (!DBG_STATE.snapshot) return;
       try {
-          const cur = _dbgStrip(getSettings());
+          const cur = _dbgStrip(settings);
           const diff = {};
           const keys = new Set([...Object.keys(cur), ...Object.keys(DBG_STATE.snapshot)]);
           for (const k of keys) {
@@ -1261,99 +1261,6 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           };
       }
   }
-
-  function dbgDownload() {
-      const ctx = SillyTavern.getContext();
-      
-      let activeId = ctx.extensionSettings?.connectionManager?.selectedProfile;
-      if (!activeId) {
-          const domSelect = document.getElementById('connection_profiles');
-          if (domSelect && domSelect.value) {
-              activeId = domSelect.value;
-          }
-      }
-
-      let profiles = [];
-      if (ctx.ConnectionManagerRequestService && typeof ctx.ConnectionManagerRequestService.getSupportedProfiles === 'function') {
-          profiles = ctx.ConnectionManagerRequestService.getSupportedProfiles();
-      } else {
-          profiles = ctx.extensionSettings?.connectionManager?.profiles || [];
-      }
-
-      let activeProfileName = 'default';
-      let activeProfileData = null;
-      if (activeId && activeId !== 'default' && activeId !== 'gui') {
-          const found = profiles.find(p => p.id === activeId);
-          activeProfileName = found ? found.name : activeId;
-          if (found) {
-              activeProfileData = JSON.parse(JSON.stringify(found));
-              if (activeProfileData['secret-id']) activeProfileData['secret-id'] = '***REDACTED***';
-          }
-      }
-
-      let sessionMsgs = 0;
-      try { sessionMsgs = getCurrentSession()?.messages?.length || 0; } catch(_) {}
-
-      const disabledExts = ctx.extensionSettings?.disabledExtensions || [];
-      const allExts = Object.keys(ctx.extensionSettings || {}).filter(k => k !== 'disabledExtensions' && typeof ctx.extensionSettings[k] === 'object');
-      const enabledExtensions = allExts.filter(ext => !disabledExts.includes(ext));
-
-      const stEnv = {
-          stVersion: document.querySelector('.drawer-version')?.textContent?.trim() || 'unknown',
-          userAgent: navigator.userAgent,
-          mainApi: ctx.mainApi || 'unknown',
-          stMaxContext: ctx.chatCompletionSettings?.openai_max_context || ctx.textCompletionSettings?.max_context || 'unknown',
-          stStreamingEnabled: ctx.textCompletionSettings?.streaming || ctx.chatCompletionSettings?.stream_openai || false,
-          enabledExtensions: enabledExtensions,
-          characterId: ctx.characterId,
-          chatId: ctx.chatId,
-          stChatLength: ctx.chat?.length || 0,
-          copilotSessionMsgs: sessionMsgs,
-          hasActiveSessionOverrides: hasSessionOverrides(),
-          activeConnectionProfile: activeProfileName,
-          activeConnectionProfileData: activeProfileData,
-          connectionProfiles: profiles.map(p => ({
-              id: p.id,
-              name: p.name,
-              type: p.type || p.api || 'unknown',
-          }))
-      };
-
-      const lines = [
-          '=== ST-Copilot Debug Log ===',
-          `Version: ${exports.extVersion} | Session Start: ${DBG_STATE.sessionStart} | Downloaded: ${new Date().toISOString()}`,
-          `Entries: ${DBG_STATE.log.length} / ${DBG_STATE.MAX} max`,
-          '='.repeat(70),
-          '=== SillyTavern Global Environment ===',
-          JSON.stringify(stEnv, null, 2),
-          '='.repeat(70), ''
-      ];
-      for (const e of DBG_STATE.log) {
-          const d = new Date(e.ts);
-          const t = `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}:${String(d.getSeconds()).padStart(2,'0')}.${String(d.getMilliseconds()).padStart(3,'0')}`;
-          lines.push(`[${t}] ── ${e.type}`);
-          lines.push(typeof e.payload === 'string' ? e.payload : JSON.stringify(e.payload, null, 2));
-          lines.push('');
-      }
-      const blob = new Blob([lines.join('\n')], { type: 'text/plain' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `st-copilot-debug-${Date.now()}.txt`;
-      a.click();
-      URL.revokeObjectURL(url);
-      toastr.success('Debug log downloaded.', EXT_DISPLAY);
-  }
-
-  var utilDebug = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    _dbgAdd: _dbgAdd,
-    _dbgDiffSettings: _dbgDiffSettings,
-    _dbgSetupGlobalErrorHandlers: _dbgSetupGlobalErrorHandlers,
-    _dbgSnapshotSettings: _dbgSnapshotSettings,
-    _dbgStrip: _dbgStrip,
-    dbgDownload: dbgDownload
-  });
 
   function _repairJSON(raw) {
       let s = raw;
@@ -2080,6 +1987,39 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
   function isContextCurrent() {
       const { chatId, charId } = resolveCurrentContextIds();
       return chatId === _boundChatId && charId === _boundCharId;
+  }
+
+  const _chatBaseName = id => String(id || '').replace(/\.jsonl$/i, '');
+
+  /**
+   * Sessions are linked to chats by name, so a renamed chat needs its sessions relinked.
+   * Takes the payload of the host's CHAT_RENAMED event. Returns whether anything changed.
+   */
+  async function relinkRenamedChat({ oldFileName, newFileName, avatarId = null, groupId = null } = {}) {
+      const from = _chatBaseName(oldFileName);
+      // SillyTavern reports the name as typed; the server drops characters a file name cannot hold.
+      const to = _chatBaseName(newFileName).replace(/[/?<>\\:*|"\x00-\x1f\x80-\x9f]/g, '');
+      if (!from || !to || from === to) return false;
+
+      await _ensureIndexLoaded();
+      const isGroup = groupId !== null && groupId !== undefined;
+      const records = _index.sessions.filter(rec => rec.links?.chats?.some(id => _chatBaseName(id) === from)
+          // Different characters can have chats with the same name.
+          && (isGroup || !avatarId || !rec.links.characters?.length || rec.links.characters.includes(avatarId)));
+      if (!records.length) return false;
+
+      for (const rec of records) {
+          const sess = await _loadFullSessionById(rec.id);
+          const links = normalizeLinks({ ...rec.links, chats: rec.links.chats.map(id => _chatBaseName(id) === from ? to : id) });
+          rec.links = links;
+          if (sess) {
+              sess.links = links;
+              await persistSession(sess);
+          }
+      }
+      await _persistIndex();
+      _boundChatId = null; // the chat already reloaded under its new name, before its sessions were linked
+      return true;
   }
 
   async function syncContextBucket({ forceReset = false, getSettingsFn = null, saveSettingsFn = null } = {}) {
@@ -2909,7 +2849,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
   function saveSettings() {
       SillyTavern.getContext().saveSettingsDebounced();
-      _dbgDiffSettings();
+      _dbgDiffSettings(getSettings());
   }
 
   // ─── ST Context Helpers ─────────────────────────────────────────────────────
@@ -3430,6 +3370,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
     linkEntityToSession: linkEntityToSession,
     listCentralSessions: listCentralSessions,
     loadAndActivateSession: loadAndActivateSession,
+    relinkRenamedChat: relinkRenamedChat,
     renameSessionById: renameSessionById,
     resetSessionStoreForTests: resetSessionStoreForTests,
     saveSessionsToMetadata: saveSessionsToMetadata,
@@ -3474,14 +3415,6 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
   function getRequestHeaders() {
       const ctx = getSTContext();
       return typeof ctx.getRequestHeaders === 'function' ? ctx.getRequestHeaders() : {};
-  }
-
-  function getCurrentChatId() {
-      const ctx = getSTContext();
-      if (typeof ctx.getCurrentChatId === 'function') {
-          try { return ctx.getCurrentChatId() || null; } catch (_) {}
-      }
-      return ctx.chatId || null;
   }
 
   /**
@@ -6196,6 +6129,942 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
     withBookLock: withBookLock
   });
 
+  function scrollToBottom() {
+      const c = document.getElementById('scp-messages');
+      if (!c) return;
+      state.userScrolledUp = false;
+      
+      // Делаем несколько попыток скролла, если окно еще не отрендерилось (например, при загрузке страницы)
+      const tryScroll = (attempts = 0) => {
+          if (c.offsetHeight > 0) {
+              c.scrollTop = c.scrollHeight;
+          } else if (attempts < 5) {
+              setTimeout(() => tryScroll(attempts + 1), 50);
+          }
+      };
+      tryScroll();
+  }
+
+  function saveScrollPosition() {
+      const c = document.getElementById('scp-messages');
+      // Сохраняем позицию ТОЛЬКО если окно сейчас открыто и отрендерено
+      if (c && c.offsetHeight > 0) {
+          state.savedScrollTop = c.scrollTop;
+      }
+  }
+
+  function restoreScrollPosition() {
+      const c = document.getElementById('scp-messages');
+      if (!c) return;
+      
+      const tryRestore = (attempts = 0) => {
+          if (c.offsetHeight > 0) {
+              if (state.userScrolledUp && state.savedScrollTop !== undefined) {
+                  c.scrollTop = state.savedScrollTop;
+              } else {
+                  c.scrollTop = c.scrollHeight;
+              }
+          } else if (attempts < 5) {
+              setTimeout(() => tryRestore(attempts + 1), 50);
+          }
+      };
+      tryRestore();
+  }
+
+  function smartScrollToBottom() {
+      if (state.userScrolledUp) return;
+      const c = document.getElementById('scp-messages');
+      if (c) c.scrollTop = c.scrollHeight;
+  }
+
+  const SCP_TOP_Z_INDEX = 2147483000;
+  const WIN_POS_STORAGE_KEY = 'scp-win-pos';
+
+  function bringWindowToFront() {
+      const targets = Array.from(document.body.children).filter(el =>
+          el.id?.startsWith('scp-') || el.classList?.contains('scp-dialog-overlay')
+      );
+      
+      const getLayer = (el) => {
+          if (el.classList?.contains('scp-dialog-overlay')) return 50;
+          if (el.id?.endsWith('-modal')) return 40;
+          if (el.id?.endsWith('-overlay')) return 30;
+          if (el.id === 'scp-dock-icon') return 20;
+          return 10;
+      };
+
+      for (const el of targets) {
+          el.style.zIndex = String(SCP_TOP_Z_INDEX + getLayer(el));
+      }
+  }
+
+  function makeDraggable(handle, target) {
+      let active = false, ox = 0, oy = 0, sl = 0, st = 0;
+      let _rafId = null;
+      let _anchorX = 0, _anchorY = 0;
+
+      let tx = 0, ty = 0;
+      let cx = 0, cy = 0;
+      let vx = 0, vy = 0;
+
+      let rotX = 0, rotY = 0, rotZ = 0, skewX = 0, skewY = 0;
+      let vRotX = 0, vRotY = 0, vRotZ = 0, vSkewX = 0, vSkewY = 0;
+
+      let isWobbly = true;
+
+      const tick = () => {
+          if (!active && 
+              Math.abs(vx) < 0.1 && Math.abs(vy) < 0.1 &&
+              Math.abs(vRotX) < 0.1 && Math.abs(vRotY) < 0.1 && Math.abs(vRotZ) < 0.1 &&
+              Math.abs(rotX) < 0.1 && Math.abs(rotY) < 0.1 && Math.abs(rotZ) < 0.1 &&
+              Math.abs(tx - cx) < 0.5 && Math.abs(ty - cy) < 0.5) {
+              
+              target.style.transform = '';
+              target.style.transformOrigin = '';
+              target.style.left = `${Math.max(0, tx)}px`;
+              target.style.top = `${Math.max(0, ty)}px`;
+              _rafId = null;
+              
+              vx = vy = 0;
+              rotX = rotY = rotZ = skewX = skewY = 0;
+              vRotX = vRotY = vRotZ = vSkewX = vSkewY = 0;
+              
+              saveWindowState(target);
+              return;
+          }
+
+          if (isWobbly) {
+              const tension = 0.28;   
+              const friction = 0.62;  
+              const aTension = 0.18;  
+              const aFriction = 0.72; 
+
+              const dx = tx - cx;
+              const dy = ty - cy;
+              
+              vx = (vx + dx * tension) * friction;
+              vy = (vy + dy * tension) * friction;
+              cx += vx;
+              cy += vy;
+
+              const targetRotY = dx * 0.12 + vx * 0.02; 
+              const targetRotX = -(dy * 0.12 + vy * 0.02);
+              const targetRotZ = (-dx * _anchorY + dy * _anchorX) * 0.05;
+              const targetSkewX = -vx * 0.03;
+              const targetSkewY = -vy * 0.03;
+
+              vRotX = (vRotX + (targetRotX - rotX) * aTension) * aFriction;
+              vRotY = (vRotY + (targetRotY - rotY) * aTension) * aFriction;
+              vRotZ = (vRotZ + (targetRotZ - rotZ) * aTension) * aFriction;
+              vSkewX = (vSkewX + (targetSkewX - skewX) * aTension) * aFriction;
+              vSkewY = (vSkewY + (targetSkewY - skewY) * aTension) * aFriction;
+
+              rotX += vRotX;
+              rotY += vRotY;
+              rotZ += vRotZ;
+              skewX += vSkewX;
+              skewY += vSkewY;
+
+              const clamp = (val, max) => Math.max(-max, Math.min(max, val));
+              const cRotX = clamp(rotX, 15);
+              const cRotY = clamp(rotY, 15);
+              const cRotZ = clamp(rotZ, 8);
+              const cSkewX = clamp(skewX, 5);
+              const cSkewY = clamp(skewY, 5);
+
+              const speed = Math.sqrt(vx*vx + vy*vy);
+              const scaleStr = Math.max(0.98, 1 - speed * 0.0004);
+
+              target.style.left = `${cx}px`;
+              target.style.top = `${cy}px`;
+              
+              target.style.transformOrigin = `${(_anchorX * 50 + 50)}% ${(_anchorY * 50 + 50)}%`;
+              target.style.transform = `perspective(1200px) scale(${scaleStr}) rotateX(${cRotX}deg) rotateY(${cRotY}deg) rotateZ(${cRotZ}deg) skew(${cSkewX}deg, ${cSkewY}deg)`;
+          } else {
+              cx = tx; cy = ty;
+              vx = vy = 0;
+              rotX = rotY = rotZ = skewX = skewY = 0;
+              vRotX = vRotY = vRotZ = vSkewX = vSkewY = 0;
+
+              target.style.transform = '';
+              target.style.left = `${Math.max(0, cx)}px`;
+              target.style.top = `${Math.max(0, cy)}px`;
+          }
+
+          _rafId = requestAnimationFrame(tick);
+      };
+
+      handle.addEventListener('pointerdown', e => {
+          if (target.classList.contains('scp-window--docked')) return;
+          if (e.target.closest('.scp-hbtn,.scp-tbtn,select,input,button,.scp-opacity-wrap,.scp-rh,.scp-sess-dropdown,.scp-sess-wrap')) return;
+          
+          isWobbly = getSettings().wobbleWindow !== false && !getSettings().performanceMode;
+
+          if (_rafId && isWobbly) {
+              sl = cx; 
+              st = cy;
+              const w = target.offsetWidth;
+              const h = target.offsetHeight;
+              _anchorX = (e.clientX - (sl + w/2)) / (w/2);
+              _anchorY = (e.clientY - (st + h/2)) / (h/2);
+          } else {
+              const r = target.getBoundingClientRect();
+              sl = r.left; 
+              st = r.top;
+              _anchorX = (e.clientX - (r.left + r.width/2)) / (r.width/2);
+              _anchorY = (e.clientY - (r.top + r.height/2)) / (r.height/2);
+              
+              cx = sl; cy = st;
+              vx = vy = 0;
+              rotX = rotY = rotZ = skewX = skewY = 0;
+              vRotX = vRotY = vRotZ = vSkewX = vSkewY = 0;
+          }
+
+          ox = e.clientX; oy = e.clientY; 
+          tx = sl; ty = st;
+
+          active = true;
+          handle.setPointerCapture(e.pointerId);
+          target.classList.add('scp-dragging');
+          e.preventDefault();
+          
+          if (!_rafId) _rafId = requestAnimationFrame(tick);
+      });
+
+      handle.addEventListener('pointermove', e => {
+          if (!active) return;
+          tx = Math.max(0, sl + (e.clientX - ox));
+          ty = Math.max(0, st + (e.clientY - oy));
+      });
+
+      const onEnd = () => {
+          if (!active) return;
+          active = false;
+          target.classList.remove('scp-dragging');
+          if (!isWobbly) saveWindowState(target);
+      };
+
+      handle.addEventListener('pointerup', onEnd);
+      handle.addEventListener('pointercancel', onEnd);
+      handle.style.touchAction = 'none';
+  }
+
+  function makeResizable(target) {
+      const MIN_W = 320, MIN_H = 300;
+      target.querySelectorAll('.scp-rh').forEach(h => {
+          const dir = [...h.classList].find(c => /^scp-rh-\w/.test(c))?.replace('scp-rh-', '') || '';
+          let active = false, sw, sh, sl, st, sx, sy, _rafId = null, _s = {};
+
+          const flush = () => {
+              if (target.classList.contains('scp-window--docked')) {
+                  if (_s.w !== undefined) {
+                      const clamped = Math.max(340, Math.min(720, Math.round(_s.w)));
+                      target.style.width = `${clamped}px`;
+                      document.documentElement.style.setProperty('--scp-dock-w', `${clamped}px`);
+                      syncDockedLayout();
+                  }
+                  _rafId = null;
+                  return;
+              }
+              if (_s.w !== undefined) target.style.width = `${_s.w}px`;
+              if (_s.h !== undefined) target.style.height = `${_s.h}px`;
+              if (_s.l !== undefined) { target.style.left = `${_s.l}px`; target.style.right = 'auto'; }
+              if (_s.t !== undefined) target.style.top = `${_s.t}px`;
+              _rafId = null;
+          };
+
+          h.addEventListener('pointerdown', e => {
+              if (target.classList.contains('scp-window--docked') && dir !== 'w') return;
+              e.preventDefault(); e.stopPropagation();
+              active = true; _s = {};
+              const r = target.getBoundingClientRect();
+              sx = e.clientX; sy = e.clientY; sw = r.width; sh = r.height; sl = r.left; st = r.top;
+              h.setPointerCapture(e.pointerId);
+              target.classList.add('scp-resizing');
+          });
+
+          h.addEventListener('pointermove', e => {
+              if (!active) return;
+              const dx = e.clientX - sx, dy = e.clientY - sy;
+              _s = {};
+              if (target.classList.contains('scp-window--docked')) {
+                  _s.w = Math.max(340, Math.min(720, sw - dx));
+              } else {
+                  if (dir.includes('e')) _s.w = Math.max(MIN_W, sw + dx);
+                  if (dir.includes('s')) _s.h = Math.max(MIN_H, sh + dy);
+                  if (dir.includes('w')) { const nw = Math.max(MIN_W, sw - dx); _s.w = nw; _s.l = sl + (sw - nw); }
+                  if (dir.includes('n')) { const nh = Math.max(MIN_H, sh - dy); _s.h = nh; _s.t = st + (sh - nh); }
+              }
+              if (!_rafId) _rafId = requestAnimationFrame(flush);
+          });
+
+          h.addEventListener('pointerup', e => {
+              if (!active) return;
+              active = false;
+              if (_rafId) { cancelAnimationFrame(_rafId); _rafId = null; flush(); }
+              target.classList.remove('scp-resizing');
+              if (target.classList.contains('scp-window--docked')) {
+                  const w = Math.max(340, Math.min(720, Math.round(target.getBoundingClientRect().width)));
+                  getSettings().dockedWidth = w;
+                  saveSettings();
+                  syncDockedLayout();
+              } else {
+                  saveWindowState(target);
+              }
+          });
+
+          h.addEventListener('pointercancel', () => {
+              active = false;
+              if (_rafId) { cancelAnimationFrame(_rafId); _rafId = null; }
+              target.classList.remove('scp-resizing');
+          });
+
+          h.style.touchAction = 'none';
+      });
+  }
+
+  function makeIconDraggable(iconTarget) {
+      let dragging = false;
+      let active = false;
+      let offsetX = 0, offsetY = 0;
+      let startX = 0, startY = 0;
+      let _rafId = null;
+
+      let tx = 0, ty = 0;
+      let cx = 0, cy = 0;
+      let vx = 0, vy = 0;
+
+      let stretch = 0;
+      let vStretch = 0;
+      let angle = 0;
+
+      const tick = () => {
+          const isWobbly = getSettings().wobbleWindow !== false && !getSettings().performanceMode;
+
+          if (!active && !dragging &&
+              Math.abs(vx) < 0.05 && Math.abs(vy) < 0.05 &&
+              Math.abs(tx - cx) < 0.5 && Math.abs(ty - cy) < 0.5 &&
+              Math.abs(stretch) < 0.005 && Math.abs(vStretch) < 0.005) {
+              
+              iconTarget.style.transform = '';
+              iconTarget.style.left = `${tx}px`;
+              iconTarget.style.top = `${ty}px`;
+              _rafId = null;
+              vx = vy = stretch = vStretch = 0;
+              
+              localStorage.setItem(ICON_STORAGE_KEY, JSON.stringify({
+                  left: iconTarget.style.left,
+                  top: iconTarget.style.top,
+              }));
+              return;
+          }
+
+          if (isWobbly) {
+              const tension = 0.28;   
+              const friction = 0.62;  
+
+              const dx = tx - cx;
+              const dy = ty - cy;
+
+              vx = (vx + dx * tension) * friction;
+              vy = (vy + dy * tension) * friction;
+              cx += vx;
+              cy += vy;
+
+              const speed = Math.sqrt(vx * vx + vy * vy);
+              const targetStretch = Math.min(0.35, speed * 0.015);
+              
+              const sTension = 0.22;
+              const sFriction = 0.68;
+              const dStretch = targetStretch - stretch;
+              vStretch = (vStretch + dStretch * sTension) * sFriction;
+              stretch += vStretch;
+
+              if (speed > 0.5) {
+                  angle = Math.atan2(vy, vx) * (180 / Math.PI);
+              }
+
+              iconTarget.style.left = `${cx}px`;
+              iconTarget.style.top = `${cy}px`;
+              iconTarget.style.transform = `rotate(${angle}deg) scale(${1 + stretch}, ${1 - stretch}) rotate(${-angle}deg)`;
+          } else {
+              cx = tx; cy = ty;
+              vx = vy = stretch = vStretch = 0;
+              iconTarget.style.transform = '';
+              iconTarget.style.left = `${tx}px`;
+              iconTarget.style.top = `${ty}px`;
+          }
+
+          _rafId = requestAnimationFrame(tick);
+      };
+
+      iconTarget.addEventListener('pointerdown', e => {
+          if (e.pointerType === 'mouse' && e.button !== 0) return;
+          
+          dragging = false;
+          active = true;
+          
+          const r = iconTarget.getBoundingClientRect();
+          offsetX = e.clientX - r.left;
+          offsetY = e.clientY - r.top;
+          
+          startX = r.left;
+          startY = r.top;
+          
+          cx = r.left;
+          cy = r.top;
+          tx = cx;
+          ty = cy;
+          vx = vy = stretch = vStretch = 0;
+
+          iconTarget.setPointerCapture(e.pointerId);
+          e.preventDefault();
+      });
+
+      iconTarget.addEventListener('pointermove', e => {
+          if (!iconTarget.hasPointerCapture(e.pointerId)) return;
+          
+          const rawX = e.clientX - offsetX;
+          const rawY = e.clientY - offsetY;
+          
+          const viewportWidth = window.innerWidth;
+          const viewportHeight = window.innerHeight;
+          
+          tx = Math.max(0, Math.min(viewportWidth - 46, rawX));
+          ty = Math.max(0, Math.min(viewportHeight - 46, rawY));
+          
+          const moveDist = Math.sqrt((tx - startX) * (tx - startX) + (ty - startY) * (ty - startY));
+          if (!dragging && moveDist > 6) {
+              dragging = true;
+              iconTarget.classList.add('scp-icon-dragging');
+          }
+
+          if (!_rafId) _rafId = requestAnimationFrame(tick);
+      });
+
+      iconTarget.addEventListener('pointerup', e => {
+          if (iconTarget.hasPointerCapture(e.pointerId)) {
+              iconTarget.releasePointerCapture(e.pointerId);
+          }
+          active = false;
+          iconTarget.classList.remove('scp-icon-dragging');
+          
+          if (dragging) {
+              dragging = false;
+          } else {
+              toggleVisibility();
+          }
+      });
+
+      iconTarget.addEventListener('pointercancel', e => {
+          if (iconTarget.hasPointerCapture(e.pointerId)) {
+              iconTarget.releasePointerCapture(e.pointerId);
+          }
+          dragging = false;
+          active = false;
+          iconTarget.classList.remove('scp-icon-dragging');
+      });
+
+      iconTarget.style.touchAction = 'none';
+  }
+
+  function saveWindowState(windowEl) {
+      if (!windowEl) return;
+      const r = windowEl.getBoundingClientRect();
+      try { 
+          localStorage.setItem(WIN_POS_STORAGE_KEY, JSON.stringify({ 
+              x: r.left, y: r.top, w: r.width, h: r.height 
+          })); 
+      } catch(_) {}
+  }
+
+  function applyCustomTheme(theme) {
+      if (!theme) return;
+      
+      // Lazy get elements just to be safe
+      const windowEl = document.getElementById(WIN_ID);
+      const iconEl = document.getElementById('scp-dock-icon');
+      const targets = [
+          windowEl, 
+          iconEl, 
+          document.getElementById('scp-lb-overlay'), 
+          document.getElementById('scp-char-overlay'),
+          document.getElementById('scp-diff-modal'), 
+          document.getElementById('scp-settings-overlay'), 
+          document.getElementById('scp-picker-overlay')
+      ].filter(Boolean);
+      const s = getSettings();
+      
+      for (const [key, cssVar] of Object.entries(THEME_CSS_MAP)) {
+          if (key === 'font' || key === 'fontSize') continue;
+          if (theme[key] !== undefined && theme[key] !== '') {
+              let val = theme[key];
+              
+              if (s.performanceMode) {
+                  if (key === 'blur') val = 'none';
+                  if (key === 'shadow') val = '0 8px 24px rgba(0,0,0,0.85)';
+                  if (key === 'bg' && val.includes('rgba')) {
+                      val = val.replace(/,\s*0\.[0-8]\d*\)/, ', 0.96)');
+                  }
+              }
+
+              targets.forEach(t => t.style.setProperty(cssVar, val));
+          }
+      }
+      const fontVal = (theme.font || '').trim();
+      targets.forEach(t => fontVal
+          ? t.style.setProperty('--scp-font', fontVal)
+          : t.style.removeProperty('--scp-font'));
+          
+      let fontSizeVal = (theme.fontSize || '').trim();
+      if (/^\d+$/.test(fontSizeVal)) fontSizeVal += 'px';
+      
+      targets.forEach(t => {
+          if (fontSizeVal) {
+              t.style.setProperty('--scp-font-size', fontSizeVal);
+              t.style.fontSize = fontSizeVal;
+          } else {
+              t.style.removeProperty('--scp-font-size');
+              t.style.fontSize = '';
+          }
+      });
+  }
+
+  function applyWindowBackground() {
+      const windowEl = document.getElementById(WIN_ID);
+      if (!windowEl) return;
+      const s = getSettings();
+      const bgId = s.windowBg || 'none';
+      const dim = (s.windowBgDim ?? 50) / 100;
+
+      windowEl.style.removeProperty('--scp-bg-image');
+      windowEl.classList.remove('scp-has-bg');
+      
+      let mediaEl = document.getElementById('scp-bg-media');
+
+      if (bgId === 'none' || !s.customBackgrounds || !s.customBackgrounds[bgId]) {
+          if (mediaEl) mediaEl.remove();
+          return;
+      }
+
+      const bg = s.customBackgrounds[bgId];
+      const fit = bg.fit || 'cover';
+
+      const isVideo = bg.isVideo;
+      if (mediaEl) {
+          const isVideoTag = mediaEl.tagName.toLowerCase() === 'video';
+          if (isVideo !== isVideoTag) {
+              mediaEl.remove();
+              mediaEl = null;
+          }
+      }
+
+      if (!mediaEl) {
+          mediaEl = document.createElement(isVideo ? 'video' : 'img');
+          mediaEl.id = 'scp-bg-media';
+          if (isVideo) {
+              mediaEl.autoplay = true; 
+              mediaEl.loop = true; 
+              mediaEl.muted = true; 
+              mediaEl.playsInline = true;
+          }
+          windowEl.insertBefore(mediaEl, windowEl.firstChild);
+      }
+
+      mediaEl.className = `scp-bg-media bg-${fit}`;
+      const srcUrl = bg.fileUrl || bg.dataUrl || '';
+      if (srcUrl && mediaEl.src !== srcUrl) mediaEl.src = srcUrl;
+      
+      windowEl.style.setProperty('--scp-bg-dim', dim);
+      windowEl.classList.add('scp-has-bg');
+  }
+
+  function restoreWindowState(windowEl, iconEl) {
+      const s = getSettings(); if (!windowEl) return;
+      const isMobile = window.innerWidth <= 900 || ('ontouchstart' in window && window.innerWidth <= 1366);
+
+      let w = 440;
+      let h = 600;
+      let posRestored = false;
+
+      try {
+          const saved = localStorage.getItem(WIN_POS_STORAGE_KEY);
+          if (saved) {
+              const { x, y, w: savedW, h: savedH } = JSON.parse(saved);
+              if (savedW) w = savedW;
+              if (savedH) h = savedH;
+
+              if (x != null && y != null) {
+                  const maxLeft = Math.max(0, window.innerWidth - (isMobile ? window.innerWidth * 0.94 : w));
+                  windowEl.style.left = `${Math.max(0, Math.min(x, maxLeft))}px`;
+                  windowEl.style.top = `${Math.max(0, Math.min(y, window.innerHeight - 100))}px`;
+                  windowEl.style.right = 'auto';
+                  posRestored = true;
+              }
+          }
+      } catch(_) {}
+
+      if (!posRestored) {
+          if (s.windowW) w = s.windowW;
+          if (s.windowH) h = s.windowH;
+
+          if (s.windowX !== null && s.windowX !== undefined) {
+              const maxLeft = Math.max(0, window.innerWidth - (isMobile ? window.innerWidth * 0.94 : w));
+              windowEl.style.left = `${Math.max(0, Math.min(s.windowX, maxLeft))}px`;
+              windowEl.style.top = `${Math.max(0, Math.min(s.windowY ?? 80, window.innerHeight - 100))}px`;
+              windowEl.style.right = 'auto';
+              try { localStorage.setItem(WIN_POS_STORAGE_KEY, JSON.stringify({ x: s.windowX, y: s.windowY, w, h })); } catch(_) {}
+          } else if (isMobile) {
+              windowEl.style.left = '3vw';
+              windowEl.style.top = '8vh';
+              windowEl.style.right = 'auto';
+          }
+      }
+      
+      if (iconEl) {
+          const savedIconPos = localStorage.getItem(ICON_STORAGE_KEY);
+          let posValid = false;
+          const vw = window.innerWidth;
+          const vh = window.innerHeight;
+          const iconSize = 46;
+
+          if (savedIconPos) {
+              try {
+                  const pos = JSON.parse(savedIconPos);
+                  const left = parseFloat(pos.left);
+                  const top = parseFloat(pos.top);
+                  if (!isNaN(left) && !isNaN(top) && left >= 0 && top >= 0 && left + iconSize <= vw && top + iconSize <= vh) {
+                      iconEl.style.left = `${left}px`;
+                      iconEl.style.top = `${top}px`;
+                      iconEl.style.bottom = 'auto';
+                      iconEl.style.right = 'auto';
+                      posValid = true;
+                  }
+              } catch {
+                  localStorage.removeItem(ICON_STORAGE_KEY);
+              }
+          }
+          
+          if (!posValid) {
+              const defaultRight = isMobile ? 16 : 20;
+              const defaultBottom = isMobile ? 120 : 80;
+              iconEl.style.left = `${Math.max(0, vw - iconSize - defaultRight)}px`;
+              iconEl.style.top = `${Math.max(0, vh - iconSize - defaultBottom)}px`;
+              iconEl.style.bottom = 'auto';
+              iconEl.style.right = 'auto';
+          }
+      }
+      
+      if (isMobile) {
+          windowEl.style.width = `${Math.min(w, Math.floor(window.innerWidth * 0.94), 560)}px`;
+          windowEl.style.height = `${Math.min(h, Math.floor(window.innerHeight * 0.82), 700)}px`;
+      } else {
+          windowEl.style.width = `${w}px`;
+          windowEl.style.height = `${h}px`;
+      }
+      windowEl.style.opacity = ((s.opacity || 95) / 100).toString();
+      applyCustomTheme(s.customTheme || THEME_PRESETS.default);
+      applyWindowBackground();
+      applyWindowMode(s.windowMode || 'floating', { persist: false });
+  }
+
+  function syncDockedLayout() {
+      const windowEl = document.getElementById(WIN_ID);
+      const root = document.documentElement;
+      if (!windowEl || !root) return;
+      const isDocked = windowEl.classList.contains('scp-window--docked');
+      const isVisible = windowEl.style.display !== 'none';
+      const isMovingUI = document.body?.classList?.contains('movingUI');
+      const wideEnough = window.innerWidth >= 1200;
+
+      if (isDocked && isVisible) {
+          const w = Math.max(340, Math.min(720, parseInt(getSettings().dockedWidth || 420, 10) || 420));
+          root.style.setProperty('--scp-dock-w', `${w}px`);
+          if (wideEnough && !isMovingUI) {
+              root.style.setProperty('--scp-dock-offset', `${w}px`);
+              root.classList.add('scp-docked-push');
+          } else {
+              root.classList.remove('scp-docked-push');
+              root.style.removeProperty('--scp-dock-offset');
+          }
+      } else {
+          root.classList.remove('scp-docked-push');
+          root.style.removeProperty('--scp-dock-offset');
+      }
+  }
+
+  function applyWindowMode(mode = 'floating', { persist = true } = {}) {
+      const windowEl = document.getElementById(WIN_ID);
+      const s = getSettings();
+      const normMode = mode === 'docked' ? 'docked' : 'floating';
+      if (persist) {
+          s.windowMode = normMode;
+          saveSettings();
+      }
+
+      const dockBtn = document.getElementById('scp-dock-mode-btn');
+      if (dockBtn) {
+          dockBtn.innerHTML = normMode === 'docked' ? I.floatWin : I.dockRight;
+          dockBtn.title = normMode === 'docked' ? 'Switch to Floating Window mode' : 'Dock to Right Sidebar';
+          dockBtn.classList.toggle('active', normMode === 'docked');
+      }
+
+      if (!windowEl) return;
+
+      if (normMode === 'docked') {
+          const w = Math.max(340, Math.min(720, parseInt(s.dockedWidth || 420, 10) || 420));
+          windowEl.classList.add('scp-window--docked');
+          windowEl.style.left = 'auto';
+          windowEl.style.right = '0';
+          windowEl.style.top = 'var(--topBarBlockSize, 0px)';
+          windowEl.style.height = 'calc(100dvh - var(--topBarBlockSize, 0px))';
+          windowEl.style.width = `${Math.min(w, window.innerWidth)}px`;
+          windowEl.style.transform = '';
+      } else {
+          windowEl.classList.remove('scp-window--docked');
+          // Restore floating dimensions from localStorage or defaults
+          let w = s.windowW || 440, h = s.windowH || 600, x = null, y = null;
+          try {
+              const saved = localStorage.getItem(WIN_POS_STORAGE_KEY);
+              if (saved) {
+                  const p = JSON.parse(saved);
+                  if (p.w) w = p.w;
+                  if (p.h) h = p.h;
+                  if (p.x != null) x = p.x;
+                  if (p.y != null) y = p.y;
+              }
+          } catch (_) {}
+          windowEl.style.width = `${Math.min(w, Math.max(320, window.innerWidth - 20))}px`;
+          windowEl.style.height = `${Math.min(h, Math.max(300, window.innerHeight - 20))}px`;
+          if (x != null && y != null) {
+              windowEl.style.left = `${Math.max(0, Math.min(x, Math.max(0, window.innerWidth - w)))}px`;
+              windowEl.style.top = `${Math.max(0, Math.min(y, Math.max(0, window.innerHeight - 100)))}px`;
+              windowEl.style.right = 'auto';
+          } else {
+              windowEl.style.left = `${Math.max(12, window.innerWidth - w - 24)}px`;
+              windowEl.style.top = '64px';
+              windowEl.style.right = 'auto';
+          }
+      }
+      syncDockedLayout();
+  }
+
+  function toggleWindowMode() {
+      const next = (getSettings().windowMode || 'floating') === 'docked' ? 'floating' : 'docked';
+      applyWindowMode(next, { persist: true });
+      return next;
+  }
+
+  function updateIconVisibility(iconEl) {
+      if (!iconEl) return;
+      const s = getSettings();
+      
+      if (!s.enabled) {
+          iconEl.style.setProperty('display', 'none', 'important');
+          return;
+      }
+      
+      if (s.minimized || s.floatingIconPersistent) {
+          iconEl.style.setProperty('display', 'flex', 'important');
+      } else {
+          iconEl.style.setProperty('display', 'none', 'important');
+      }
+  }
+
+  function setGhostMode(enabled) {
+      const windowEl = document.getElementById(WIN_ID);
+      state.ghostModeActive = enabled;
+      if (!windowEl) return;
+      const s = getSettings();
+      const ghostBtn = document.getElementById('scp-ghost-btn');
+
+      if (enabled) {
+          const opacity = Math.max(15, Math.min(50, s.ghostModeOpacity ?? 15)) / 100;
+          windowEl.classList.add('scp-ghost-mode');
+          windowEl.style.opacity = opacity.toString();
+          ghostBtn?.classList.add('active');
+      } else {
+          windowEl.classList.remove('scp-ghost-mode');
+          windowEl.style.opacity = ((s.opacity ?? 95) / 100).toString();
+          ghostBtn?.classList.remove('active');
+      }
+  }
+
+  function toggleGhostMode() {
+      const windowEl = document.getElementById(WIN_ID);
+      if (!windowEl || windowEl.style.display === 'none') return;
+      setGhostMode(!state.ghostModeActive);
+  }
+
+  let _hotkeyHandler = null;
+  function setupHotkey() {
+      if (_hotkeyHandler) document.removeEventListener('keydown', _hotkeyHandler);
+      _hotkeyHandler = null;
+      const s = getSettings();
+      if (!s.enabled || !s.hotkeyEnabled || !s.hotkey) return;
+      const parts = s.hotkey.toLowerCase().split('+').map(p => p.trim());
+      const key = parts[parts.length - 1];
+      const needAlt = parts.includes('alt'), needCtrl = parts.includes('ctrl') || parts.includes('control');
+      const needShift = parts.includes('shift'), needMeta = parts.includes('meta') || parts.includes('cmd');
+      _hotkeyHandler = e => {
+          if (e.key.toLowerCase() !== key) return;
+          if (needAlt !== e.altKey || needCtrl !== e.ctrlKey || needShift !== e.shiftKey || needMeta !== e.metaKey) return;
+          const active = document.activeElement;
+          if (active && active !== document.getElementById('scp-input') && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT')) return;
+          e.preventDefault(); toggleVisibility();
+      };
+      document.addEventListener('keydown', _hotkeyHandler);
+  }
+
+  let _ghostHotkeyHandler = null;
+  function setupGhostHotkey() {
+      if (_ghostHotkeyHandler) document.removeEventListener('keydown', _ghostHotkeyHandler);
+      _ghostHotkeyHandler = null;
+      const s = getSettings();
+      if (!s.ghostModeHotkeyEnabled || !s.ghostModeHotkey) return;
+      const parts = s.ghostModeHotkey.toLowerCase().split('+').map(p => p.trim());
+      const key = parts[parts.length - 1];
+      const needAlt = parts.includes('alt');
+      const needCtrl = parts.includes('ctrl') || parts.includes('control');
+      const needShift = parts.includes('shift');
+      const needMeta = parts.includes('meta') || parts.includes('cmd');
+      _ghostHotkeyHandler = e => {
+          if (e.key.toLowerCase() !== key) return;
+          if (needAlt !== e.altKey || needCtrl !== e.ctrlKey || needShift !== e.shiftKey || needMeta !== e.metaKey) return;
+          e.preventDefault();
+          toggleGhostMode();
+      };
+      document.addEventListener('keydown', _ghostHotkeyHandler);
+  }
+
+  function minimize() { 
+      saveScrollPosition();
+      const windowEl = document.getElementById(WIN_ID);
+      const iconEl = document.getElementById('scp-dock-icon');
+      setGhostMode(false); 
+      const s = getSettings(); 
+      s.minimized = true; 
+      if(windowEl) windowEl.style.display = 'none'; 
+      state.copilotActive = false;
+      saveSettings(); 
+      updateIconVisibility(iconEl);
+      syncDockedLayout();
+  }
+
+
+
+  function hideWindow() { 
+      saveScrollPosition();
+      const windowEl = document.getElementById(WIN_ID);
+      const iconEl = document.getElementById('scp-dock-icon');
+      setGhostMode(false); 
+      const s = getSettings(); 
+      s.windowVisible = false; 
+      s.minimized = false; 
+      if(windowEl) windowEl.style.display = 'none'; 
+      state.copilotActive = false;
+      saveSettings(); 
+      updateIconVisibility(iconEl);
+      syncDockedLayout();
+  }
+
+  function showWindow() {
+      const windowEl = document.getElementById(WIN_ID);
+      const iconEl = document.getElementById('scp-dock-icon');
+      const s = getSettings(); 
+      if (!s.enabled) { toastr.warning('ST-Copilot is disabled.', EXT_DISPLAY); return; }
+      s.windowVisible = true; 
+      s.minimized = false;
+      if(windowEl) windowEl.style.display = 'flex';
+      state.copilotActive = true;
+      saveSettings(); 
+      updateIconVisibility(iconEl);
+      syncDockedLayout();
+      restoreScrollPosition();
+      bringWindowToFront();
+  }
+
+  function toggleVisibility() {
+      const s = getSettings();
+      if (!s.windowVisible || s.minimized) { showWindow(); return; }
+      if (s.floatingIconPersistent) { hideWindow(); } else { minimize(); }
+  }
+
+  async function _uploadBgToST(file) {
+      const formData = new FormData();
+      formData.append('avatar', file);
+      const ctx = SillyTavern.getContext();
+      const headers = ctx.getRequestHeaders();
+      delete headers['Content-Type'];
+      const res = await fetch('/api/backgrounds/upload', {
+          method: 'POST',
+          headers,
+          body: formData
+      });
+      if (res.ok) {
+          const text = await res.text();
+          let filename = text;
+          try { const j = JSON.parse(text); if (j.path) filename = j.path; } catch(e){}
+          if (!filename.startsWith('/')) filename = `/backgrounds/${filename}`;
+          return filename;
+      }
+      throw new Error('Background upload failed');
+  }
+
+  function _setupBgUpload(btnId, inputId, onUploadSuccess) {
+      const btn = document.getElementById(btnId);
+      if (!btn || btn.dataset.scpBound) return;
+      btn.dataset.scpBound = '1';
+      btn.addEventListener('click', () => {
+          const inp = document.createElement('input');
+          inp.type = 'file';
+          inp.accept = 'image/*,video/mp4,video/webm';
+          inp.onchange = async () => {
+              const file = inp.files[0];
+              if (!file) return;
+              if (file.size > 25 * 1024 * 1024) { toastr.warning('File is too large (>25MB). Use URL instead.', 'ST-Copilot'); return; }
+              const url = await _uploadBgToST(file).catch(() => null);
+              if (url) {
+                  getSettings().windowBgUrl = url;
+                  saveSettings();
+                  const urlInput = document.getElementById(inputId);
+                  if (urlInput) urlInput.value = url;
+                  applyWindowBackground();
+                  if (onUploadSuccess) onUploadSuccess();
+              } else {
+                  toastr.error('Failed to upload background.', 'ST-Copilot');
+              }
+          };
+          inp.click();
+      });
+  }
+
+  var uiWindow = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    _setupBgUpload: _setupBgUpload,
+    _uploadBgToST: _uploadBgToST,
+    applyCustomTheme: applyCustomTheme,
+    applyWindowBackground: applyWindowBackground,
+    applyWindowMode: applyWindowMode,
+    bringWindowToFront: bringWindowToFront,
+    hideWindow: hideWindow,
+    makeDraggable: makeDraggable,
+    makeIconDraggable: makeIconDraggable,
+    makeResizable: makeResizable,
+    minimize: minimize,
+    restoreWindowState: restoreWindowState,
+    saveWindowState: saveWindowState,
+    setGhostMode: setGhostMode,
+    setupGhostHotkey: setupGhostHotkey,
+    setupHotkey: setupHotkey,
+    showWindow: showWindow,
+    syncDockedLayout: syncDockedLayout,
+    toggleGhostMode: toggleGhostMode,
+    toggleVisibility: toggleVisibility,
+    toggleWindowMode: toggleWindowMode,
+    updateIconVisibility: updateIconVisibility
+  });
+
   function getTagsForCharacter(char) {
       if (!char) return [];
       const ctx = SillyTavern.getContext();
@@ -7816,1174 +8685,6 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
       return newAvatar || true;
   }
 
-  // Multi-Entity Session Workspace & Two-Tier Context Engine (v3.0).
-  // Manages the Working Set of Characters, Lorebooks, Lorebook Entries, and Personas
-  // attached to a Copilot session, supporting:
-  //   - Tier 1 ('full'): Full fields/entries injected directly into context
-  //   - Tier 2 ('index'): Compact ~40-token manifest line + on-demand tool retrieval
-  //   - 'muted': Retained in workspace pills without token cost
-  // Also provides @mention candidate discovery and per-category Token Budget Breakdown.
-
-
-  function ensureSessionWorkspace(session) {
-      if (!session) return { items: [] };
-      if (!session.workspace || typeof session.workspace !== 'object') {
-          session.workspace = { items: [] };
-      }
-      if (!Array.isArray(session.workspace.items)) {
-          session.workspace.items = [];
-      }
-      return session.workspace;
-  }
-
-  function workspaceItemKey(type, id) {
-      return `${type}:${String(id || '').trim()}`;
-  }
-
-  function getCharacterBoundLorebooks(char) {
-      const bindings = char ? getCharacterLorebookBindings(char) : null;
-      return { primary: bindings?.primary || null, extra: bindings?.extraBooks || [] };
-  }
-
-  /**
-   * Attach or update an entity in the session's workspace and link it in the central v5 index.
-   */
-  function attachWorkspaceItem(session, { type, id, mode = 'index', label = '', meta = {}, autoLinked = false } = {}) {
-      if (!session || !type || !id) return null;
-      const cleanId = String(id).trim();
-      if (!cleanId) return null;
-
-      const ws = ensureSessionWorkspace(session);
-      const key = workspaceItemKey(type, cleanId);
-      const validMode = ['full', 'index', 'muted'].includes(mode) ? mode : 'index';
-      let existing = ws.items.find(it => workspaceItemKey(it.type, it.id) === key);
-
-      if (existing) {
-          existing.mode = validMode;
-          if (!autoLinked) existing.autoLinked = false;
-          if (label) existing.label = label;
-          if (meta && Object.keys(meta).length) existing.meta = { ...(existing.meta || {}), ...meta };
-      } else {
-          existing = {
-              type,
-              id: cleanId,
-              mode: validMode,
-              label: label || cleanId,
-              autoLinked: !!autoLinked,
-              meta: meta || {},
-          };
-          ws.items.push(existing);
-      }
-
-      if (!autoLinked) {
-          session._explicit = true;
-          if (type === 'character') linkEntityToSession(session, 'character', cleanId);
-          else if (type === 'lorebook') linkEntityToSession(session, 'lorebook', cleanId);
-          else if (type === 'lorebook_entry' && meta?.bookName) linkEntityToSession(session, 'lorebook', meta.bookName);
-          else if (type === 'persona') linkEntityToSession(session, 'persona', cleanId);
-          saveSessionsToMetadata();
-      }
-      return existing;
-  }
-
-  function attachToWorkspace(item) {
-      const session = getActiveSession(true);
-      return attachWorkspaceItem(session, item);
-  }
-
-  function setWorkspaceItemMode(session, type, id, mode) {
-      if (!session || !type || !id) return false;
-      const validMode = ['full', 'index', 'muted'].includes(mode) ? mode : 'index';
-      const ws = ensureSessionWorkspace(session);
-      const key = workspaceItemKey(type, id);
-      const found = ws.items.find(it => workspaceItemKey(it.type, it.id) === key);
-      if (found) {
-          found.mode = validMode;
-          found.autoLinked = false;
-          session._explicit = true;
-          saveSessionsToMetadata();
-          return true;
-      }
-      // Allows overriding an auto-active character or lorebook into index/muted/full mode.
-      attachWorkspaceItem(session, { type, id, mode: validMode, autoLinked: false });
-      return true;
-  }
-
-  function removeWorkspaceItem(session, type, id) {
-      if (!session || !type || !id) return false;
-      const ws = ensureSessionWorkspace(session);
-      const key = workspaceItemKey(type, id);
-      const before = ws.items.length;
-      ws.items = ws.items.filter(it => workspaceItemKey(it.type, it.id) !== key);
-      if (ws.items.length !== before) {
-          if (type === 'character') unlinkEntityFromSession(session, 'character', id);
-          else if (type === 'lorebook') unlinkEntityFromSession(session, 'lorebook', id);
-          else if (type === 'persona') unlinkEntityFromSession(session, 'persona', id);
-          saveSessionsToMetadata();
-          return true;
-      }
-      return false;
-  }
-
-  const detachWorkspaceItem = removeWorkspaceItem;
-
-  /**
-   * Compute the merged Working Set for the current session:
-   * - Active chat character(s) default to 'full' (unless excluded or overridden in session.workspace)
-   * - Active chat lorebooks default to 'auto' (handled by keyword scan + listed as active) unless overridden
-   * - Explicitly attached characters/lorebooks/entries/personas default to 'index' (two-tier context!)
-   */
-  function getEffectiveWorkspaceItems(session = null, settings = null) {
-      const s = settings || getSettings();
-      const sess = session || getActiveSession(false);
-      const ws = sess ? ensureSessionWorkspace(sess) : { items: [] };
-      const explicitMap = new Map(ws.items.map(it => [workspaceItemKey(it.type, it.id), it]));
-
-      const allChars = getAllCharacters();
-      const activeEntities = getActiveCharacterEntities();
-      const activeBooks = getActiveLorebookNames();
-      const out = [];
-      const seen = new Set();
-
-      // 1. Active chat characters
-      for (const ent of activeEntities) {
-          const key = workspaceItemKey('character', ent.id);
-          seen.add(key);
-          const explicit = explicitMap.get(key);
-          const defaultMode = isCharacterExcluded(s, ent.id) ? 'muted' : 'full';
-          out.push({
-              type: 'character',
-              id: ent.id,
-              label: ent.name || ent.id,
-              char: ent.char,
-              mode: explicit ? explicit.mode : defaultMode,
-              isActiveChatEntity: true,
-              isExplicit: !!explicit && !explicit.autoLinked,
-              meta: explicit?.meta || {},
-          });
-      }
-
-      // 2. Active chat lorebooks
-      for (const bookName of activeBooks) {
-          const key = workspaceItemKey('lorebook', bookName);
-          seen.add(key);
-          const explicit = explicitMap.get(key);
-          const excluded = (s.lorebookExcludedBooks || []).includes(bookName);
-          // Active books use keyword-driven injection by default ('index' = keyword-triggered + summarized; 'full' = force all enabled entries)
-          out.push({
-              type: 'lorebook',
-              id: bookName,
-              label: getDisplayName(bookName),
-              mode: explicit ? explicit.mode : (excluded ? 'muted' : 'index'),
-              isActiveChatEntity: true,
-              isExplicit: !!explicit && !explicit.autoLinked,
-              meta: explicit?.meta || {},
-          });
-      }
-
-      // 3. Explicit workspace attachments (non-active canon characters, extra lorebooks, specific entries, extra personas)
-      for (const it of ws.items) {
-          const key = workspaceItemKey(it.type, it.id);
-          if (seen.has(key)) continue;
-          seen.add(key);
-
-          if (it.type === 'character') {
-              const charObj = allChars.find(c => c && (c.avatar === it.id || c.name === it.id));
-              if (!charObj) continue;
-              out.push({
-                  type: 'character',
-                  id: charObj.avatar,
-                  label: charObj.name || charObj.avatar,
-                  char: charObj,
-                  mode: it.mode || 'index',
-                  isActiveChatEntity: false,
-                  isExplicit: true,
-                  meta: it.meta || {},
-              });
-          } else if (it.type === 'lorebook') {
-              out.push({
-                  type: 'lorebook',
-                  id: it.id,
-                  label: it.label || getDisplayName(it.id),
-                  mode: it.mode || 'index',
-                  isActiveChatEntity: false,
-                  isExplicit: true,
-                  meta: it.meta || {},
-              });
-          } else if (it.type === 'lorebook_entry') {
-              out.push({
-                  type: 'lorebook_entry',
-                  id: it.id,
-                  label: it.label || it.id,
-                  mode: it.mode || 'full',
-                  isActiveChatEntity: false,
-                  isExplicit: true,
-                  meta: it.meta || {},
-              });
-          } else if (it.type === 'persona') {
-              out.push({
-                  type: 'persona',
-                  id: it.id,
-                  label: it.label || it.id,
-                  mode: it.mode || 'index',
-                  isActiveChatEntity: it.id === getActivePersonaId(),
-                  isExplicit: true,
-                  meta: it.meta || {},
-              });
-          }
-      }
-
-      return out;
-  }
-
-  /**
-   * Returns all characters currently in scope for the session (non-muted workspace characters).
-   */
-  function getWorkspaceCharacterEntities(session = null, settings = null, { includeMuted = false } = {}) {
-      const items = getEffectiveWorkspaceItems(session, settings);
-      return items
-          .filter(it => it.type === 'character' && it.char && (includeMuted || it.mode !== 'muted'))
-          .map(it => ({
-              id: it.char.avatar,
-              name: it.char.name,
-              avatar: it.char.avatar,
-              char: it.char,
-              mode: it.mode,
-              isActiveChatEntity: it.isActiveChatEntity,
-              isPersona: false,
-          }));
-  }
-
-  /**
-   * Returns all lorebook names currently in scope for the session (active + workspace-attached).
-   */
-  function getWorkspaceLorebookNames(session = null, settings = null, { includeMuted = false } = {}) {
-      const items = getEffectiveWorkspaceItems(session, settings);
-      return items
-          .filter(it => it.type === 'lorebook' && (includeMuted || it.mode !== 'muted'))
-          .map(it => it.id);
-  }
-
-  /**
-   * Build Tier-1 ('full') character XML blocks + Tier-2 ('index') compact manifest across
-   * all workspace entities (characters, lorebooks, pinned lorebook entries, extra personas).
-   */
-  async function buildWorkspaceContextBlocks(session, settings) {
-      const items = getEffectiveWorkspaceItems(session, settings);
-      const fullCharBlocks = [];
-      const indexLines = [];
-      const pinnedEntryBlocks = [];
-      const extraPersonaBlocks = [];
-
-      for (const it of items) {
-          if (it.mode === 'muted') continue;
-
-          if (it.type === 'character' && it.char) {
-              if (it.mode === 'full') {
-                  const block = buildSingleCharacterBlockForEntity(settings, { id: it.char.avatar, char: it.char });
-                  if (block) fullCharBlocks.push(block);
-              } else if (it.mode === 'index') {
-                  const d = it.char.data || {};
-                  const tags = getTagsForCharacter(it.char);
-                  const descLen = String(d.description || it.char.description || '').length;
-                  const persLen = String(d.personality || it.char.personality || '').length;
-                  const scenLen = String(d.scenario || it.char.scenario || '').length;
-                  const agCount = Array.isArray(d.alternate_greetings) ? d.alternate_greetings.length : 0;
-                  const { primary, extra } = getCharacterBoundLorebooks(it.char);
-                  const booksNote = [primary ? `primary="${primary}"` : '', extra.length ? `extra=[${extra.join(', ')}]` : ''].filter(Boolean).join(', ');
-                  indexLines.push(
-                      `- [Character: "${it.char.name}"] avatar="${it.char.avatar}"`
-                      + (tags.length ? ` | tags: ${tags.slice(0, 8).join(', ')}` : '')
-                      + ` | sizes: desc=${descLen}ch, pers=${persLen}ch, scen=${scenLen}ch, alt_greetings=${agCount}`
-                      + (booksNote ? ` | lorebooks: ${booksNote}` : '')
-                      + ` → Call \`get_card_fields\` with character="${it.char.name}" to read exact text before editing.`
-                  );
-              }
-          } else if (it.type === 'lorebook') {
-              const data = await fetchWorldInfoBook(it.id).catch(() => null);
-              const entries = data ? wiEntriesToArray(data) : [];
-              if (it.mode === 'full' && !it.isActiveChatEntity) {
-                  // Force-inject all enabled non-outlet entries of an explicitly 'full'-pinned inactive book
-                  const enabledEntries = entries.filter(e => !e.disable && !isEntryOutlet(e));
-                  if (enabledEntries.length) {
-                      const body = enabledEntries.map(e => {
-                          const kw = Array.isArray(e.key) && e.key.length ? ` triggers="${escHtml(e.key.join(', '))}"` : '';
-                          return `  <entry uid="${e.uid}" name="${escHtml(e.comment || `Entry #${e.uid}`)}"${kw}>\n${e.content || ''}\n  </entry>`;
-                      }).join('\n');
-                      pinnedEntryBlocks.push(`<workspace_lorebook name="${escHtml(it.id)}" mode="full">\n${body}\n</workspace_lorebook>`);
-                  }
-              } else if (it.mode === 'index' && !it.isActiveChatEntity) {
-                  let enabledCount = 0, constantCount = 0, outletCount = 0;
-                  for (const e of entries) {
-                      if (!e.disable) enabledCount++;
-                      if (e.constant && !e.disable) constantCount++;
-                      if (isEntryOutlet(e)) outletCount++;
-                  }
-                  indexLines.push(
-                      `- [Lorebook: "${it.id}"] ${entries.length} entries (${enabledCount} enabled, ${constantCount} constant, ${outletCount} outlets)`
-                      + ` → Call \`list_lorebook_entries\` or \`search_lorebook_entries\` with book_name="${it.id}" to inspect entries.`
-                  );
-              }
-          } else if (it.type === 'lorebook_entry') {
-              const bookName = it.meta?.bookName || String(it.id).split('::')[0];
-              const uid = it.meta?.uid ?? String(it.id).split('::')[1];
-              if (bookName && uid !== undefined) {
-                  const data = await fetchWorldInfoBook(bookName).catch(() => null);
-                  const entries = data ? wiEntriesToArray(data) : [];
-                  const entry = entries.find(e => String(e.uid) === String(uid));
-                  if (entry) {
-                      const kw = Array.isArray(entry.key) ? entry.key.join(', ') : '';
-                      pinnedEntryBlocks.push(
-                          `<referenced_lorebook_entry book="${escHtml(bookName)}" uid="${entry.uid}" name="${escHtml(entry.comment || '')}" triggers="${escHtml(kw)}">\n${entry.content || ''}\n</referenced_lorebook_entry>`
-                      );
-                  }
-              }
-          } else if (it.type === 'persona' && !it.isActiveChatEntity) {
-              const p = getPersona(it.id);
-              if (p && !p.error) {
-                  if (it.mode === 'full') {
-                      extraPersonaBlocks.push(`<workspace_persona name="${escHtml(p.name)}" avatar="${escHtml(p.avatarId)}">\n${p.description || ''}\n</workspace_persona>`);
-                  } else {
-                      indexLines.push(
-                          `- [Persona: "${p.name}"] avatar="${p.avatarId}" (${String(p.description || '').length} chars)`
-                          + ` → Call \`get_persona\` with persona="${p.avatarId}" to read full description.`
-                      );
-                  }
-              }
-          }
-      }
-
-      const charactersXml = fullCharBlocks.length
-          ? `<characters>\n${fullCharBlocks.join('\n\n')}\n</characters>`
-          : '';
-
-      const workspaceIndexXml = indexLines.length
-          ? `\n\n<workspace_index>\nThe following additional canon entities are attached to this session in lightweight index mode to save tokens. Use your read/search tools to inspect their full text on demand, and you may target any of them in your proposed changes:\n${indexLines.join('\n')}\n</workspace_index>`
-          : '';
-
-      const extraLoreXml = pinnedEntryBlocks.length
-          ? `\n\n${pinnedEntryBlocks.join('\n\n')}`
-          : '';
-
-      const extraPersonaXml = extraPersonaBlocks.length
-          ? `\n\n${extraPersonaBlocks.join('\n\n')}`
-          : '';
-
-      return {
-          charactersXml,
-          workspaceIndexXml,
-          extraLoreXml,
-          extraPersonaXml,
-      };
-  }
-
-  // ─── @Mention Discovery & Inline Parsing ─────────────────────────────────────
-
-  async function getAtMentionCandidates(query = '') {
-      const lq = String(query || '').trim().toLowerCase();
-      const candidates = [];
-
-      // 1. Characters
-      for (const c of getAllCharacters()) {
-          if (!c || !c.avatar) continue;
-          const tags = getTagsForCharacter(c);
-          const hay = `${c.name || ''} ${c.avatar} ${tags.join(' ')}`.toLowerCase();
-          if (!lq || hay.includes(lq)) {
-              candidates.push({
-                  type: 'character',
-                  id: c.avatar,
-                  label: c.name || c.avatar,
-                  subtitle: tags.slice(0, 4).join(', ') || c.avatar,
-                  icon: '🎭',
-              });
-          }
-      }
-
-      // 2. Lorebooks (all installed + active)
-      const allBookNames = new Set([...getWorldNames(), ...getActiveLorebookNames()]);
-      for (const bookName of allBookNames) {
-          if (!bookName || bookName === EMBEDDED_BOOK_KEY) continue;
-          const disp = getDisplayName(bookName);
-          if (!lq || disp.toLowerCase().includes(lq) || bookName.toLowerCase().includes(lq)) {
-              candidates.push({
-                  type: 'lorebook',
-                  id: bookName,
-                  label: disp,
-                  subtitle: 'Lorebook',
-                  icon: '📚',
-              });
-          }
-      }
-
-      // 3. Specific Lorebook Entries (when user types a slash like "Eldoria/Guard" or >=2 chars matching loaded/active books)
-      if (lq.length >= 2) {
-          const slashIdx = lq.indexOf('/');
-          const bookFilter = slashIdx > 0 ? lq.slice(0, slashIdx).trim() : '';
-          const entryFilter = slashIdx > 0 ? lq.slice(slashIdx + 1).trim() : lq;
-          const booksToScan = [...allBookNames]
-              .filter(b => b && b !== EMBEDDED_BOOK_KEY && (!bookFilter || b.toLowerCase().includes(bookFilter)))
-              .slice(0, 6);
-
-          for (const bName of booksToScan) {
-              const data = await fetchWorldInfoBook(bName).catch(() => null);
-              if (!data) continue;
-              for (const e of wiEntriesToArray(data)) {
-                  const eName = e.comment || `Entry #${e.uid}`;
-                  const keys = Array.isArray(e.key) ? e.key.join(', ') : '';
-                  if (!entryFilter || eName.toLowerCase().includes(entryFilter) || keys.toLowerCase().includes(entryFilter)) {
-                      candidates.push({
-                          type: 'lorebook_entry',
-                          id: `${bName}::${e.uid}`,
-                          label: `${bName} / ${eName}`,
-                          subtitle: keys ? `Keys: ${keys.slice(0, 40)}` : `UID #${e.uid}`,
-                          icon: '📄',
-                          meta: { bookName: bName, uid: e.uid, entryName: eName },
-                      });
-                      if (candidates.length >= 45) break;
-                  }
-              }
-              if (candidates.length >= 45) break;
-          }
-      }
-
-      // 4. Personas
-      try {
-          const pRes = listPersonas();
-          for (const p of (pRes?.personas || [])) {
-              if (!lq || String(p.name || '').toLowerCase().includes(lq) || String(p.avatarId || '').toLowerCase().includes(lq)) {
-                  candidates.push({
-                      type: 'persona',
-                      id: p.avatarId,
-                      label: p.name || p.avatarId,
-                      subtitle: p.isActive ? 'Active Persona' : 'Persona',
-                      icon: '👤',
-                  });
-              }
-          }
-      } catch (_) {}
-
-      return candidates.slice(0, 40);
-  }
-
-  // ─── Interactive Token Budget Breakdown ──────────────────────────────────────
-
-  async function calculateTokenBreakdown(session, settings, estimateTokensFn, { rpChatText = '', memoryText = '', systemBaseText = '', historyText = '', draftText = '' } = {}) {
-      const est = typeof estimateTokensFn === 'function' ? estimateTokensFn : (async t => Math.ceil(String(t || '').length / 3.5));
-      const items = getEffectiveWorkspaceItems(session, settings);
-
-      const entityBreakdowns = [];
-      let charTokens = 0;
-      let lbTokens = 0;
-
-      for (const it of items) {
-          let tk = 0;
-          if (it.mode === 'muted') {
-              tk = 0;
-          } else if (it.type === 'character' && it.char) {
-              if (it.mode === 'full') {
-                  const blk = buildSingleCharacterBlockForEntity(settings, { id: it.char.avatar, char: it.char });
-                  tk = await est(blk);
-              } else {
-                  tk = 42; // compact index manifest line
-              }
-              charTokens += tk;
-          } else if (it.type === 'lorebook') {
-              if (it.mode === 'full') {
-                  const data = await fetchWorldInfoBook(it.id).catch(() => null);
-                  const entries = data ? wiEntriesToArray(data).filter(e => !e.disable && !isEntryOutlet(e)) : [];
-                  const txt = entries.map(e => `${e.comment || ''}\n${e.content || ''}`).join('\n');
-                  tk = await est(txt);
-              } else {
-                  tk = 36;
-              }
-              lbTokens += tk;
-          } else if (it.type === 'lorebook_entry') {
-              const bookName = it.meta?.bookName || String(it.id).split('::')[0];
-              const uid = it.meta?.uid ?? String(it.id).split('::')[1];
-              const data = bookName ? await fetchWorldInfoBook(bookName).catch(() => null) : null;
-              const entry = data ? wiEntriesToArray(data).find(e => String(e.uid) === String(uid)) : null;
-              tk = entry ? await est(entry.content || '') : 0;
-              lbTokens += tk;
-          } else if (it.type === 'persona') {
-              const p = getPersona(it.id);
-              tk = it.mode === 'full' ? await est(p?.description || '') : 28;
-              charTokens += tk;
-          }
-
-          entityBreakdowns.push({
-              type: it.type,
-              id: it.id,
-              label: it.label,
-              mode: it.mode,
-              isActiveChatEntity: it.isActiveChatEntity,
-              meta: it.meta || {},
-              tokens: tk,
-          });
-      }
-
-      const [sysTk, rpTk, memTk, histTk, draftTk] = await Promise.all([
-          est(systemBaseText),
-          est(rpChatText),
-          est(memoryText),
-          est(historyText),
-          draftText ? est(draftText) : Promise.resolve(0),
-      ]);
-
-      const total = sysTk + charTokens + lbTokens + rpTk + memTk + histTk + draftTk;
-
-      return {
-          categories: {
-              system: sysTk,
-              characters: charTokens,
-              lorebooks: lbTokens,
-              rpChat: rpTk,
-              memories: memTk,
-              history: histTk,
-              draft: draftTk,
-          },
-          total,
-          entities: entityBreakdowns,
-      };
-  }
-
-  function computeLCS(a, b) {
-      const m = a.length, n = b.length;
-      if (m === 0 || n === 0) return [];
-      const dp = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
-      for (let i = 1; i <= m; i++)
-          for (let j = 1; j <= n; j++)
-              dp[i][j] = a[i-1] === b[j-1] ? dp[i-1][j-1] + 1 : Math.max(dp[i-1][j], dp[i][j-1]);
-      const result =[];
-      let i = m, j = n;
-      while (i > 0 && j > 0) {
-          if (a[i-1] === b[j-1]) { result.unshift([i-1, j-1]); i--; j--; }
-          else if (dp[i-1][j] > dp[i][j-1]) i--;
-          else j--;
-      }
-      return result;
-  }
-
-  function computeLineDiff(original, modified) {
-      const a = original ? original.replace(/\r\n/g, '\n').split('\n') : [];
-      const b = modified ? modified.replace(/\r\n/g, '\n').split('\n') : [];
-      const lcs = computeLCS(a, b);
-      const result =[];
-      let ai = 0, bi = 0, li = 0;
-      while (ai < a.length || bi < b.length) {
-          if (li < lcs.length) {
-              while (ai < lcs[li][0]) result.push({ type: 'removed', text: a[ai++] });
-              while (bi < lcs[li][1]) result.push({ type: 'added', text: b[bi++] });
-              result.push({ type: 'unchanged', text: a[ai++] });
-              bi++; li++;
-          } else {
-              while (ai < a.length) result.push({ type: 'removed', text: a[ai++] });
-              while (bi < b.length) result.push({ type: 'added', text: b[bi++] });
-          }
-      }
-      return result;
-  }
-
-  function highlightInlineDiff(oldLine, newLine) {
-      const tokenize = s => s.match(/[\w]+|[^\w\s]+|\s+/g) || [];
-      const a = tokenize(oldLine);
-      const b = tokenize(newLine);
-      const lcs = computeLCS(a, b);
-      let ai = 0, bi = 0, li = 0;
-      let oldHtml = '', newHtml = '';
-      
-      const wrapSegment = (text, type) => {
-          if (!text) return '';
-          return `<span class="scp-diff-word-${type}">${escHtml(text)}</span>`;
-      };
-
-      while (ai < a.length || bi < b.length) {
-          if (li < lcs.length) {
-              let r = '', ad = '';
-              while (ai < lcs[li][0]) r += a[ai++];
-              while (bi < lcs[li][1]) ad += b[bi++];
-              
-              oldHtml += wrapSegment(r, 'rem');
-              newHtml += wrapSegment(ad, 'add');
-              
-              const match = escHtml(a[ai]);
-              oldHtml += match; newHtml += match;
-              ai++; bi++; li++;
-          } else {
-              let r = '', ad = '';
-              while (ai < a.length) r += a[ai++];
-              while (bi < b.length) ad += b[bi++];
-              
-              oldHtml += wrapSegment(r, 'rem');
-              newHtml += wrapSegment(ad, 'add');
-          }
-      }
-      return { oldHtml, newHtml };
-  }
-
-  function processDiffLinesForInline(diffLines) {
-      const result =[];
-      let i = 0;
-      while (i < diffLines.length) {
-          if (diffLines[i].type === 'removed') {
-              let remStart = i;
-              while (i < diffLines.length && diffLines[i].type === 'removed') i++;
-              let remEnd = i;
-              
-              let addStart = i;
-              while (i < diffLines.length && diffLines[i].type === 'added') i++;
-              let addEnd = i;
-              
-              const remLines = diffLines.slice(remStart, remEnd);
-              const addLines = diffLines.slice(addStart, addEnd);
-              
-              let maxLen = Math.max(remLines.length, addLines.length);
-              for (let j = 0; j < maxLen; j++) {
-                  if (j < remLines.length && j < addLines.length) {
-                      const { oldHtml, newHtml } = highlightInlineDiff(remLines[j].text, addLines[j].text);
-                      result.push({ type: 'removed', html: oldHtml });
-                      result.push({ type: 'added', html: newHtml });
-                  } else if (j < remLines.length) {
-                      result.push({ type: 'removed', html: escHtml(remLines[j].text) });
-                  } else {
-                      result.push({ type: 'added', html: escHtml(addLines[j].text) });
-                  }
-              }
-          } else if (diffLines[i].type === 'added') {
-              result.push({ type: 'added', html: escHtml(diffLines[i].text) });
-              i++;
-          } else {
-              result.push({ type: 'unchanged', html: escHtml(diffLines[i].text) });
-              i++;
-          }
-      }
-      return result;
-  }
-
-  function renderDiffUnified(diffLines) {
-      if (!diffLines.length) return '<div style="padding:20px;color:var(--scp-text-muted);text-align:center">No changes to display</div>';
-      const processed = processDiffLinesForInline(diffLines);
-      return `<div class="scp-diff-unified">${processed.map(l => {
-        const cls = l.type === 'added' ? 'scp-diff-add' : l.type === 'removed' ? 'scp-diff-rem' : 'scp-diff-ctx';
-        const pfx = l.type === 'added' ? '+' : l.type === 'removed' ? '-' : ' ';
-        return `<div class="${cls}"><span class="scp-diff-pfx">${pfx}</span>${l.html}</div>`;
-    }).join('')}</div>`;
-  }
-
-  function renderDiffSplit(original, modified) {
-      const a = original ? original.replace(/\r\n/g, '\n').split('\n') : [];
-      const b = modified ? modified.replace(/\r\n/g, '\n').split('\n') : [];
-      const lcs = computeLCS(a, b);
-      const rows =[];
-      let ai = 0, bi = 0, li = 0;
-      
-      const processMismatch = (startA, endA, startB, endB) => {
-          const remLines = [], addLines =[];
-          let currAi = startA, currBi = startB;
-          while (currAi < endA) remLines.push(a[currAi++]);
-          while (currBi < endB) addLines.push(b[currBi++]);
-          
-          const maxLen = Math.max(remLines.length, addLines.length);
-          for (let j = 0; j < maxLen; j++) {
-              let htmlA = '', htmlB = '', clsA = '', clsB = '';
-              if (j < remLines.length && j < addLines.length) {
-                  const { oldHtml, newHtml } = highlightInlineDiff(remLines[j], addLines[j]);
-                  htmlA = oldHtml; htmlB = newHtml;
-                  clsA = 'scp-diff-rem'; clsB = 'scp-diff-add';
-              } else if (j < remLines.length) {
-                  htmlA = escHtml(remLines[j]); clsA = 'scp-diff-rem';
-              } else if (j < addLines.length) {
-                  htmlB = escHtml(addLines[j]); clsB = 'scp-diff-add';
-              }
-              rows.push(`<tr><td class="${clsA}">${htmlA}</td><td class="${clsB}">${htmlB}</td></tr>`);
-          }
-      };
-
-      while (ai < a.length || bi < b.length) {
-          if (li < lcs.length) {
-              processMismatch(ai, lcs[li][0], bi, lcs[li][1]);
-              ai = lcs[li][0]; bi = lcs[li][1];
-              rows.push(`<tr class="scp-diff-ctx"><td>${escHtml(a[ai++])}</td><td>${escHtml(b[bi++])}</td></tr>`);
-              li++;
-          } else {
-              processMismatch(ai, a.length, bi, b.length);
-              ai = a.length; bi = b.length;
-          }
-      }
-      return `<table class="scp-diff-split-table"><thead><tr><th>Original</th><th>Modified</th></tr></thead><tbody>${rows.join('')}</tbody></table>`;
-  }
-
-  function openTextDiffModal(title, originalText, newText) {
-      _dbgAdd('LB_DIFF_MODAL_TOGGLE', { title });
-
-      const modal = document.getElementById('scp-diff-modal');
-      if (!modal) return;
-      
-      const diffLines = computeLineDiff(originalText, newText);
-      const titleEl = modal.querySelector('.scp-diff-modal-title');
-      if (titleEl) titleEl.textContent = title;
-
-      const body = document.getElementById('scp-diff-body');
-      if (body) body.innerHTML = renderDiffSplit(originalText, newText);
-
-      modal.querySelectorAll('[data-diff-tab]').forEach(tab => {
-          tab.classList.toggle('active', tab.dataset.diffTab === 'split');
-          tab.onclick = () => {
-              modal.querySelectorAll('[data-diff-tab]').forEach(t => t.classList.remove('active'));
-              tab.classList.add('active');
-              if (body) {
-                  body.innerHTML = tab.dataset.diffTab === 'split' 
-                      ? renderDiffSplit(originalText, newText) 
-                      : renderDiffUnified(diffLines);
-              }
-          };
-      });
-      modal.style.display = 'flex';
-      Promise.resolve().then(function () { return uiWindow; }).then(m => m.bringWindowToFront());
-  }
-
-  // Shared grouped Proposal Card UI component.
-  // Used by Lorebook, Character Card, and Persona proposals so large batches (30+ items)
-  // stay fast, filterable, reviewable with diffs, and 1-click undoable.
-
-
-  /**
-   * Render a grouped, filterable, checkbox-selectable Proposal Card with lazy edit drawers,
-   * Diff Modal hooks, partial-failure retention, and 1-click Undo.
-   *
-   * @param {object} opts
-   * @param {string} opts.cardClass       Extra CSS class (e.g. 'scp-lb-proposal-card')
-   * @param {string} opts.msgId           Parent message ID for data-for attribute
-   * @param {string} opts.iconHtml        Header icon HTML
-   * @param {string} opts.title           Card title (e.g. 'Lorebook Changes')
-   * @param {HTMLElement|null} [opts.headerExtraEl] Optional element rendered in header (e.g. book picker)
-   * @param {string|null} [opts.warningText] Optional warning banner text
-   * @param {Array<object>} opts.items    Items to render. Each item:
-   *   {
-   *     id: string,
-   *     action: string,          // e.g. 'add' | 'edit' | 'delete' | 'set' | 'patch' | 'rename' | 'create'
-   *     actionLabel?: string,    // badge text (defaults to action.toUpperCase())
-   *     title: string,           // primary item title
-   *     subtitle?: string,       // optional meta (e.g. UID, keys, target field)
-   *     preview?: string,        // short summary/preview text
-   *     selected?: boolean,      // default true
-   *     hasDiff?: boolean,       // show Diff button
-   *     data?: any,              // domain payload
-   *   }
-   * @param {(item: object) => void} [opts.onDiff]           Open diff modal for an item
-   * @param {(item: object, container: HTMLElement) => void} [opts.renderEditPanel] Lazy edit panel builder
-   * @param {(selectedItems: Array<object>) => Promise<{
-   *   applied: Array<{ item: object, summary: string }>,
-   *   failed: Array<{ item: object, error: string }>,
-   *   backupId?: string | null,
-   *   historyLines?: string[],
-   * }>} opts.onApply
-   * @param {(backupId: string) => Promise<boolean>} [opts.onUndo]
-   * @param {() => void} [opts.onDismiss]
-   * @returns {HTMLElement}
-   */
-  function createGroupedProposalCard(opts) {
-      const {
-          cardClass = '',
-          msgId = '',
-          iconHtml = I.edit,
-          title = 'Proposed Changes',
-          headerExtraEl = null,
-          warningText = null,
-          items: initialItems = [],
-          onDiff = null,
-          renderEditPanel = null,
-          onApply,
-          onUndo = null,
-          undoLabel = 'Undo',
-          onDismiss = null,
-      } = opts;
-
-      let activeItems = initialItems.map((it, idx) => ({
-          ...it,
-          _key: it.id || `item_${idx}`,
-          _selected: it.selected !== false,
-          _error: null,
-      }));
-
-      let activeFilter = 'all';
-      let searchQuery = '';
-      let collapsed = false;
-      let applying = false;
-
-      const card = document.createElement('div');
-      card.className = `scp-prop-card ${cardClass}`.trim();
-      if (msgId) card.dataset.for = msgId;
-
-      // ── Header ──
-      const header = document.createElement('div');
-      header.className = 'scp-prop-header';
-
-      const titleWrap = document.createElement('div');
-      titleWrap.className = 'scp-prop-title-wrap';
-      titleWrap.innerHTML = `<span class="scp-prop-icon">${iconHtml}</span><span class="scp-prop-title">${escHtml(title)}</span>`;
-
-      const summaryBadge = document.createElement('span');
-      summaryBadge.className = 'scp-prop-summary';
-      titleWrap.appendChild(summaryBadge);
-
-      const collapseBtn = document.createElement('button');
-      collapseBtn.className = 'scp-prop-icon-btn';
-      collapseBtn.title = 'Collapse / Expand';
-      collapseBtn.textContent = '▾';
-
-      header.append(titleWrap);
-      if (headerExtraEl) {
-          const extraWrap = document.createElement('div');
-          extraWrap.className = 'scp-prop-header-extra';
-          extraWrap.appendChild(headerExtraEl);
-          header.appendChild(extraWrap);
-      }
-      header.appendChild(collapseBtn);
-      card.appendChild(header);
-
-      const bodyWrap = document.createElement('div');
-      bodyWrap.className = 'scp-prop-body';
-      card.appendChild(bodyWrap);
-
-      if (warningText) {
-          const warn = document.createElement('div');
-          warn.className = 'scp-prop-warning';
-          warn.textContent = warningText;
-          bodyWrap.appendChild(warn);
-      }
-
-      // ── Filter bar (auto-shown for >= 6 items) ──
-      const filterBar = document.createElement('div');
-      filterBar.className = 'scp-prop-filter-bar';
-      bodyWrap.appendChild(filterBar);
-
-      // ── Items container ──
-      const listEl = document.createElement('div');
-      listEl.className = 'scp-prop-list';
-      bodyWrap.appendChild(listEl);
-
-      // ── Footer ──
-      const footer = document.createElement('div');
-      footer.className = 'scp-prop-footer';
-
-      const selControls = document.createElement('div');
-      selControls.className = 'scp-prop-sel-controls';
-      const selAllBtn = document.createElement('button');
-      selAllBtn.className = 'scp-prop-link-btn';
-      selAllBtn.textContent = 'All';
-      const selNoneBtn = document.createElement('button');
-      selNoneBtn.className = 'scp-prop-link-btn';
-      selNoneBtn.textContent = 'None';
-      selControls.append(selAllBtn, selNoneBtn);
-
-      const actionBtns = document.createElement('div');
-      actionBtns.className = 'scp-prop-actions';
-
-      const dismissBtn = document.createElement('button');
-      dismissBtn.className = 'scp-prop-btn scp-prop-btn-ghost';
-      dismissBtn.textContent = 'Dismiss';
-
-      const applyBtn = document.createElement('button');
-      applyBtn.className = 'scp-prop-btn scp-prop-btn-primary';
-
-      actionBtns.append(dismissBtn, applyBtn);
-      footer.append(selControls, actionBtns);
-      bodyWrap.appendChild(footer);
-
-      // ── Result / Undo Banner ──
-      const resultBanner = document.createElement('div');
-      resultBanner.className = 'scp-prop-result';
-      resultBanner.style.display = 'none';
-      card.appendChild(resultBanner);
-
-      const _updateSummary = () => {
-          const counts = {};
-          for (const it of activeItems) {
-              const k = (it.action || 'edit').toLowerCase();
-              counts[k] = (counts[k] || 0) + 1;
-          }
-          const breakdown = Object.entries(counts).map(([k, n]) => `${n} ${k}`).join(', ');
-          summaryBadge.textContent = `${activeItems.length} item${activeItems.length === 1 ? '' : 's'}${breakdown ? ` · ${breakdown}` : ''}`;
-
-          const selectedCount = activeItems.filter(it => it._selected).length;
-          applyBtn.textContent = `Apply Selected (${selectedCount})`;
-          applyBtn.disabled = applying || selectedCount === 0;
-          selControls.style.display = activeItems.length > 1 ? 'flex' : 'none';
-      };
-
-      const _renderFilterBar = () => {
-          if (activeItems.length < 6) {
-              filterBar.style.display = 'none';
-              return;
-          }
-          filterBar.style.display = 'flex';
-          filterBar.innerHTML = '';
-
-          const actions = ['all', ...new Set(activeItems.map(it => (it.action || 'edit').toLowerCase()))];
-          const pillsWrap = document.createElement('div');
-          pillsWrap.className = 'scp-prop-pills';
-          for (const act of actions) {
-              const pill = document.createElement('button');
-              pill.className = `scp-prop-pill${activeFilter === act ? ' active' : ''}`;
-              const cnt = act === 'all' ? activeItems.length : activeItems.filter(i => (i.action || 'edit').toLowerCase() === act).length;
-              pill.textContent = `${act === 'all' ? 'All' : act.toUpperCase()} (${cnt})`;
-              pill.addEventListener('click', () => {
-                  activeFilter = act;
-                  _renderFilterBar();
-                  _renderList();
-              });
-              pillsWrap.appendChild(pill);
-          }
-
-          const searchInp = document.createElement('input');
-          searchInp.type = 'text';
-          searchInp.className = 'scp-prop-search';
-          searchInp.placeholder = 'Filter items…';
-          searchInp.value = searchQuery;
-          searchInp.addEventListener('input', () => {
-              searchQuery = searchInp.value;
-              _renderList();
-          });
-
-          filterBar.append(pillsWrap, searchInp);
-      };
-
-      const _getVisibleItems = () => {
-          const lq = searchQuery.trim().toLowerCase();
-          return activeItems.filter(it => {
-              if (activeFilter !== 'all' && (it.action || 'edit').toLowerCase() !== activeFilter) return false;
-              if (lq) {
-                  const hay = `${it.group || ''} ${it.title || ''} ${it.subtitle || ''} ${it.preview || ''}`.toLowerCase();
-                  if (!hay.includes(lq)) return false;
-              }
-              return true;
-          });
-      };
-
-      const _renderList = () => {
-          listEl.innerHTML = '';
-          const visible = _getVisibleItems();
-          if (!visible.length) {
-              const empty = document.createElement('div');
-              empty.className = 'scp-prop-empty';
-              empty.textContent = activeItems.length ? 'No items match this filter.' : 'All items processed.';
-              listEl.appendChild(empty);
-              _updateSummary();
-              return;
-          }
-
-          const frag = document.createDocumentFragment();
-          let lastGroup = null;
-          for (const it of visible) {
-              if (it.group && it.group !== lastGroup) {
-                  lastGroup = it.group;
-                  const grpEl = document.createElement('div');
-                  grpEl.className = 'scp-prop-group-hdr';
-                  grpEl.textContent = it.group;
-                  frag.appendChild(grpEl);
-              }
-              const row = document.createElement('div');
-              const actCls = (it.action || 'edit').toLowerCase().replace(/[^a-z0-9_-]/g, '');
-              row.className = `scp-prop-item${it._error ? ' scp-prop-item-error' : ''}`;
-
-              const top = document.createElement('div');
-              top.className = 'scp-prop-item-top';
-
-              const cb = document.createElement('input');
-              cb.type = 'checkbox';
-              cb.className = 'scp-prop-cb';
-              cb.checked = it._selected;
-              cb.addEventListener('change', () => {
-                  it._selected = cb.checked;
-                  _updateSummary();
-              });
-
-              const badge = document.createElement('span');
-              badge.className = `scp-prop-badge scp-prop-badge-${actCls}`;
-              badge.textContent = it.actionLabel || (it.action || 'edit').toUpperCase();
-
-              const info = document.createElement('div');
-              info.className = 'scp-prop-item-info';
-              const tEl = document.createElement('div');
-              tEl.className = 'scp-prop-item-title';
-              tEl.textContent = it.title || '';
-              info.appendChild(tEl);
-              if (it.subtitle) {
-                  const subEl = document.createElement('div');
-                  subEl.className = 'scp-prop-item-sub';
-                  subEl.textContent = it.subtitle;
-                  info.appendChild(subEl);
-              }
-
-              const itemBtns = document.createElement('div');
-              itemBtns.className = 'scp-prop-item-btns';
-
-              if (onDiff && it.hasDiff !== false) {
-                  const diffBtn = document.createElement('button');
-                  diffBtn.className = 'scp-prop-mini-btn';
-                  diffBtn.textContent = 'Diff';
-                  diffBtn.title = 'Compare before & after';
-                  diffBtn.addEventListener('click', e => { e.stopPropagation(); onDiff(it); });
-                  itemBtns.appendChild(diffBtn);
-              }
-
-              let editDrawer = null;
-              if (renderEditPanel) {
-                  const editBtn = document.createElement('button');
-                  editBtn.className = 'scp-prop-mini-btn';
-                  editBtn.textContent = 'Edit';
-                  editBtn.title = 'Modify before applying';
-                  editBtn.addEventListener('click', e => {
-                      e.stopPropagation();
-                      if (!editDrawer) {
-                          editDrawer = document.createElement('div');
-                          editDrawer.className = 'scp-prop-edit-drawer';
-                          renderEditPanel(it, editDrawer);
-                          row.appendChild(editDrawer);
-                          editBtn.classList.add('active');
-                      } else {
-                          const hidden = editDrawer.style.display === 'none';
-                          editDrawer.style.display = hidden ? '' : 'none';
-                          editBtn.classList.toggle('active', hidden);
-                      }
-                  });
-                  itemBtns.appendChild(editBtn);
-              }
-
-              top.append(cb, badge, info, itemBtns);
-              row.appendChild(top);
-
-              if (it.preview) {
-                  const prev = document.createElement('div');
-                  prev.className = 'scp-prop-item-preview';
-                  prev.textContent = it.preview;
-                  row.appendChild(prev);
-              }
-
-              if (it._error) {
-                  const errEl = document.createElement('div');
-                  errEl.className = 'scp-prop-item-err-msg';
-                  errEl.textContent = `⚠ ${it._error}`;
-                  row.appendChild(errEl);
-              }
-
-              frag.appendChild(row);
-          }
-          listEl.appendChild(frag);
-          _updateSummary();
-      };
-
-      collapseBtn.addEventListener('click', () => {
-          collapsed = !collapsed;
-          bodyWrap.style.display = collapsed ? 'none' : '';
-          collapseBtn.textContent = collapsed ? '▸' : '▾';
-      });
-
-      selAllBtn.addEventListener('click', () => {
-          for (const it of _getVisibleItems()) it._selected = true;
-          _renderList();
-      });
-      selNoneBtn.addEventListener('click', () => {
-          for (const it of _getVisibleItems()) it._selected = false;
-          _renderList();
-      });
-
-      dismissBtn.addEventListener('click', () => {
-          if (onDismiss) onDismiss();
-          card.remove();
-      });
-
-      applyBtn.addEventListener('click', async () => {
-          if (applying) return;
-          const selected = activeItems.filter(it => it._selected);
-          if (!selected.length) return;
-          applying = true;
-          applyBtn.disabled = true;
-          applyBtn.textContent = 'Applying…';
-
-          try {
-              const res = await onApply(selected);
-              const appliedList = Array.isArray(res?.applied) ? res.applied : [];
-              const failedList = Array.isArray(res?.failed) ? res.failed : [];
-              const backupId = res?.backupId || null;
-
-              const appliedKeys = new Set(appliedList.map(a => a.item?._key));
-              const failedMap = new Map(failedList.map(f => [f.item?._key, f.error || 'Failed to apply']));
-
-              // Retain unselected items AND failed items (with error banners) so nothing is silently lost.
-              activeItems = activeItems
-                  .filter(it => !appliedKeys.has(it._key))
-                  .map(it => failedMap.has(it._key) ? { ...it, _error: failedMap.get(it._key), _selected: true } : it);
-
-              // Show result + 1-click Undo banner when anything was applied
-              if (appliedList.length > 0) {
-                  resultBanner.style.display = 'flex';
-                  resultBanner.innerHTML = '';
-                  const msgSpan = document.createElement('span');
-                  msgSpan.className = 'scp-prop-result-text';
-                  msgSpan.textContent = `✓ Applied ${appliedList.length} change${appliedList.length === 1 ? '' : 's'}${failedList.length ? ` (${failedList.length} failed — kept below)` : ''}.`;
-                  resultBanner.appendChild(msgSpan);
-
-                  if (backupId && onUndo) {
-                      const undoBtn = document.createElement('button');
-                      undoBtn.className = 'scp-prop-btn scp-prop-btn-undo';
-                      undoBtn.textContent = undoLabel;
-                      undoBtn.addEventListener('click', async () => {
-                          undoBtn.disabled = true;
-                          undoBtn.textContent = 'Undoing…';
-                          const ok = await onUndo(backupId);
-                          if (ok) {
-                              msgSpan.textContent = '↺ Changes undone and previous state restored.';
-                              undoBtn.remove();
-                          } else {
-                              undoBtn.disabled = false;
-                              undoBtn.textContent = 'Undo failed — retry';
-                          }
-                      });
-                      resultBanner.appendChild(undoBtn);
-                  }
-              }
-
-              if (activeItems.length === 0) {
-                  bodyWrap.style.display = 'none';
-                  collapseBtn.style.display = 'none';
-                  summaryBadge.textContent = 'Applied';
-              } else {
-                  _renderFilterBar();
-                  _renderList();
-              }
-          } catch (err) {
-              resultBanner.style.display = 'flex';
-              resultBanner.innerHTML = `<span class="scp-prop-result-text scp-prop-result-err">⚠ ${escHtml(err?.message || String(err))}</span>`;
-          } finally {
-              applying = false;
-              _updateSummary();
-          }
-      });
-
-      _renderFilterBar();
-      _renderList();
-      return card;
-  }
-
-  async function _getCaptionViaExtension(file) {
-      const ctx = SillyTavern.getContext();
-      try {
-          const dataUrl = await _fileToDataUrl(file);
-          const base64 = dataUrl.split(',')[1];
-          const res = await fetch('/api/extra/caption', {
-              method: 'POST',
-              headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-              body: JSON.stringify({ image: base64 }),
-          });
-          if (res.ok) {
-              const data = await res.json();
-              return data.caption || '';
-          }
-      } catch (_) {}
-      return '';
-  }
-
   // Editing of SillyTavern Chat Completion presets attached to a Copilot message.
   //
   // The model never sees or rewrites the raw preset file. It gets a readable outline of the
@@ -9764,55 +9465,6 @@ ${PRESET_CHANGES_FORMAT}
       return problems;
   }
 
-  function _attachmentId() { 
-      return `att_${Date.now()}_${Math.random().toString(36).slice(2,6)}`; 
-  }
-
-  async function _processAttachmentsBeforeSend(atts, isPreview = false) {
-      const s = getSettings();
-      const mode = s.imageAnalysisMode || 'direct';
-      const processed = [];
-      for (const a of atts) {
-          if (a.isImage && mode === 'caption') {
-              if (isPreview) {
-                  processed.push({ ...a, sendAsText: true, textContent: `[Image "${a.name}" (caption will be generated on send)]` });
-              } else {
-                  let cap = await _getCaptionViaExtension(a.file).catch((e)=>{
-                      console.warn("[ST-Copilot] Captioning error:", e);
-                      _dbgAdd('IMAGE_CAPTIONING_SERVICE_MISSING', { name: a.name });
-                      return '';
-                  });
-                  if (!cap) toastr.warning(`Captioning failed for ${a.name}`, EXT_DISPLAY);
-                  processed.push({
-                      ...a,
-                      sendAsText: true,
-                      textContent: cap ? `[Image "${a.name}" caption: ${cap}]` : `[Image "${a.name}" (captioning failed)]`
-                  });
-              }
-          } else if (!a.isImage) {
-              let text = a.textContent;
-              if (!text && a.file) {
-                  try { text = await a.file.text(); } catch(e) { text = '(binary data or read error)'; }
-              }
-              const preset = /\.json$/i.test(a.name || '') || /json/i.test(a.type || '') ? detectChatCompletionPreset(text) : null;
-              if (preset) {
-                  // The raw file is never sent. The model gets an outline of the session's working
-                  // copy in the system prompt and edits it through preset-changes operations.
-                  processed.push({
-                      ...a, isPreset: true, sendAsText: true,
-                      textContent: `[Attached SillyTavern Chat Completion preset "${a.name}". It is loaded as this session's working copy and outlined in <attached_preset>; edit it with a preset-changes block.]`,
-                      presetPayload: { fileName: a.name, data: preset.data, format: preset.format },
-                  });
-                  continue;
-              }
-              processed.push({ ...a, isTextFile: true, sendAsText: true, textContent: text });
-          } else {
-              processed.push({ ...a });
-          }
-      }
-      return processed;
-  }
-
   function _mergeContent(baseText, atts) {
       if (!atts || !atts.length) return baseText;
       // Attachment text is wrapped as verbatim so macro/outlet expansion never touches it.
@@ -9833,189 +9485,6 @@ ${PRESET_CHANGES_FORMAT}
       }
       return combinedText;
   }
-
-  function _renderAttachmentPreviews() {
-      let previewBar = document.getElementById('scp-attachment-bar');
-      const inputRow = document.querySelector('.scp-input-row');
-      if (!inputRow) return;
-
-      if (!state.pendingAttachments.length) {
-          previewBar?.remove();
-          return;
-      }
-
-      if (!previewBar) {
-          previewBar = document.createElement('div');
-          previewBar.id = 'scp-attachment-bar';
-          previewBar.className = 'scp-attachment-bar';
-          inputRow.parentNode.insertBefore(previewBar, inputRow);
-      }
-      previewBar.innerHTML = '';
-
-      for (const att of state.pendingAttachments) {
-          const item = document.createElement('div');
-          item.className = 'scp-att-item';
-          item.dataset.id = att.id;
-
-          if (att.isImage) {
-              const img = document.createElement('img');
-              img.src = att.dataUrl;
-              img.className = 'scp-att-thumb';
-              img.title = att.name;
-              img.addEventListener('click', () => _openImageLightbox(att));
-              item.appendChild(img);
-          } else {
-              const icon = document.createElement('div');
-              icon.className = 'scp-att-icon';
-              icon.innerHTML = `<i class="fa-solid fa-file"></i>`;
-              icon.title = att.name;
-              item.appendChild(icon);
-              const lbl = document.createElement('div');
-              lbl.className = 'scp-att-label';
-              lbl.textContent = att.name.length > 14 ? att.name.slice(0, 12) + '…' : att.name;
-              item.appendChild(lbl);
-              item.addEventListener('click', () => _openTextLightbox(att));
-          }
-
-          const removeBtn = document.createElement('button');
-          removeBtn.className = 'scp-att-remove';
-          removeBtn.innerHTML = '×';
-          removeBtn.title = 'Remove';
-          removeBtn.addEventListener('click', e => {
-              e.stopPropagation();
-              _dbgAdd('ATTACHMENT_REMOVE', { id: att.id });
-              state.pendingAttachments = state.pendingAttachments.filter(a => a.id !== att.id);
-              _renderAttachmentPreviews();
-              updateMsgCount(getCurrentSession());
-          });
-          item.appendChild(removeBtn);
-          previewBar.appendChild(item);
-      }
-  }
-
-  let _lightboxEl = null;
-  let _lightboxScale = 1;
-  let _lightboxEscHandler = null;
-
-  function _closeLightbox() {
-      if (_lightboxEl) { _lightboxEl.remove(); _lightboxEl = null; }
-      if (_lightboxEscHandler) {
-          document.removeEventListener('keydown', _lightboxEscHandler);
-          _lightboxEscHandler = null;
-      }
-  }
-
-  function _openImageLightbox(att) {
-      _dbgAdd('ATTACHMENT_LIGHTBOX_OPEN', { isImage: true });
-
-      _closeLightbox();
-      _lightboxScale = 1;
-
-      const overlay = document.createElement('div');
-      overlay.className = 'scp-lightbox';
-      _lightboxEl = overlay;
-
-      const img = document.createElement('img');
-      img.src = att.dataUrl;
-      img.className = 'scp-lightbox-img';
-      img.style.transform = `scale(1)`;
-      img.style.transformOrigin = '50% 50%';
-
-      overlay.appendChild(img);
-      document.body.appendChild(overlay);
-
-      img.addEventListener('click', e => {
-          if (_lightboxScale >= 3) { _lightboxScale = 1; }
-          else { _lightboxScale = Math.min(3, _lightboxScale + 1); }
-          const rect = img.getBoundingClientRect();
-          const ox = ((e.clientX - rect.left) / rect.width * 100).toFixed(1);
-          const oy = ((e.clientY - rect.top) / rect.height * 100).toFixed(1);
-          img.style.transformOrigin = `${ox}% ${oy}%`;
-          img.style.transform = `scale(${_lightboxScale})`;
-          img.style.cursor = _lightboxScale > 1 ? 'zoom-out' : 'zoom-in';
-      });
-      overlay.addEventListener('click', e => {
-          if (e.target === overlay) _closeLightbox();
-      });
-      _lightboxEscHandler = e => { if (e.key === 'Escape') _closeLightbox(); };
-      document.addEventListener('keydown', _lightboxEscHandler);
-  }
-
-  async function _openTextLightbox(att) {
-      _dbgAdd('ATTACHMENT_LIGHTBOX_OPEN', { isImage: false });
-
-      _closeLightbox();
-      const overlay = document.createElement('div');
-      overlay.className = 'scp-lightbox';
-      _lightboxEl = overlay;
-      const pre = document.createElement('pre');
-      pre.className = 'scp-lightbox-text';
-      
-      let text = att.textContent;
-      if (!text && att.file) {
-          try { text = await att.file.text(); att.textContent = text; } 
-          catch(e) { text = 'Error reading file.'; }
-      }
-      pre.textContent = text || 'Loading...';
-      
-      overlay.appendChild(pre);
-      document.body.appendChild(overlay);
-      overlay.addEventListener('click', e => { if (e.target === overlay) _closeLightbox(); });
-      _lightboxEscHandler = e => { if (e.key === 'Escape') _closeLightbox(); };
-      document.addEventListener('keydown', _lightboxEscHandler);
-  }
-
-  async function _addAttachments(files) {
-      for (const file of files) {
-          const isImage = file.type.startsWith('image/');
-          let dataUrl = null;
-          if (isImage) {
-              dataUrl = await _fileToDataUrl(file).catch(() => null);
-              if (!dataUrl) continue;
-          }
-          
-          state.pendingAttachments.push({
-              id: _attachmentId(),
-              name: file.name, type: file.type, mimeType: file.type,
-              dataUrl, isImage, file, textContent: null,
-          });
-
-          _dbgAdd('ATTACHMENT_ADD', { name: file.name, type: file.type, size: file.size });
-      }
-      _renderAttachmentPreviews();
-      updateMsgCount(getCurrentSession());
-  }
-
-  function _setupAttachButton() {
-      const btn = document.getElementById('scp-attach-btn');
-      if (!btn) return;
-      btn.addEventListener('click', () => {
-          const inp = document.createElement('input');
-          inp.type = 'file';
-          inp.multiple = true;
-          inp.accept = 'image/*,text/*,.pdf,.json,.txt,.md,.csv,.log,.js,.py,.html,.css';
-          inp.onchange = () => { 
-              if (inp.files?.length) {
-                  const file = inp.files[0];
-                  if (file.size > 25 * 1024 * 1024) _dbgAdd('ATTACHMENT_SIZE_EXCEEDED', { name: file.name, size: file.size });
-                  _addAttachments(Array.from(inp.files)); 
-              }
-          };
-          inp.click();
-      });
-  }
-
-  var featureAttachments = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    _addAttachments: _addAttachments,
-    _attachmentId: _attachmentId,
-    _mergeContent: _mergeContent,
-    _openImageLightbox: _openImageLightbox,
-    _openTextLightbox: _openTextLightbox,
-    _processAttachmentsBeforeSend: _processAttachmentsBeforeSend,
-    _renderAttachmentPreviews: _renderAttachmentPreviews,
-    _setupAttachButton: _setupAttachButton
-  });
 
   function _getSummaryceptionSummary() {
       try {
@@ -10220,38 +9689,11 @@ ${PRESET_CHANGES_FORMAT}
       } catch(_) {}
   }
 
-  async function logChatEditHistory$1(changes, statusStr, afterMsgId = null) {
-      if (!changes?.length) return;
-      try {
-          const session = getCurrentSession();
-          const icon = statusStr === 'Applied' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
-          const actionText = statusStr === 'Applied' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED');
-          
-          const newLines = changes.map(c => {
-              let target = `\`#${escHtml(c.msg_index ?? c.msg_id ?? '?')}\``;
-              if (c.msg_range && Array.isArray(c.msg_range)) target = `[${c.msg_range[0]}–${c.msg_range[1]}]`;
-              if (Array.isArray(c.msg_indices) && c.msg_indices.length) target = `[${c.msg_indices.join(', ')}]`;
-              let extras = c.affectedCount !== undefined ? ` (${c.affectedCount} affected)` : '';
-              return `${icon} **${actionText}**: \`${escHtml(c.action)}\` on message ${target}${extras}`;
-          });
-          
-          const uiChatMod = await Promise.resolve().then(function () { return uiChat; });
-          if (afterMsgId && uiChatMod.addHistoryToSwipe(afterMsgId, newLines)) return;
-
-          const histText = `**System Notification** — Chat message edits:\n${newLines.join('\n')}`;
-          const msg = addMessage(session, 'system', histText, { isChatEditHistory: true, isLBHistory: true, appliedLines: [...newLines] });
-          
-          const lbUiMod = await Promise.resolve().then(function () { return featureLorebookUi; });
-          if (lbUiMod.appendLBHistoryEl) {
-              lbUiMod.appendLBHistoryEl(msg);
-          }
-      } catch(_) {}
-  }
-
-  async function applyChatChanges(changes, afterMsgId = null) {
+  /** Applies the changes to the main chat and returns the ones that took effect. */
+  async function applyChatChanges(changes) {
       const ctx = SillyTavern.getContext();
       const msgs = ctx.chat;
-      if (!msgs) { toastr.error('[ChatEdit] No active chat.', EXT_DISPLAY); return; }
+      if (!msgs) { toastr.error('[ChatEdit] No active chat.', EXT_DISPLAY); return []; }
       const successLog = [];
 
       for (const change of changes) {
@@ -10259,17 +9701,9 @@ ${PRESET_CHANGES_FORMAT}
               if (change.action === 'rename_chat') {
                   const newName = change.name.trim();
                   const ctx2 = SillyTavern.getContext();
-                  const oldChatId = getCurrentChatId();
-                  
                   try {
                       if (typeof ctx2.executeSlashCommandsWithOptions === 'function') {
                           await ctx2.executeSlashCommandsWithOptions(`/renamechat ${newName}`);
-                      }
-                      
-                      const newChatId = getCurrentChatId();
-                      if (newChatId && newChatId !== oldChatId) {
-                          const sess = getCurrentSession();
-                          if (sess?.stChatId === oldChatId) sess.stChatId = newChatId;
                       }
 
                       if (ctx2.chatMetadata) {
@@ -10459,25 +9893,10 @@ ${PRESET_CHANGES_FORMAT}
 
       if (successLog.length > 0) {
           setTimeout(() => _refreshSTChatDOM(ctx), 100);
-          await logChatEditHistory$1(successLog, 'Applied', afterMsgId);
           toastr.success(`[ChatEdit] ${successLog.length} change(s) applied.`, EXT_DISPLAY);
       }
+      return successLog;
   }
-
-  var featureChateditEngine = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    _refreshSTChatDOM: _refreshSTChatDOM,
-    _resolveStMsgByIndexOrId: _resolveStMsgByIndexOrId,
-    _sanitizeChatChanges: _sanitizeChatChanges,
-    _saveChatAfterDelete: _saveChatAfterDelete,
-    _saveChatMessage: _saveChatMessage,
-    applyChatChanges: applyChatChanges,
-    buildChatEditAIInstructions: buildChatEditAIInstructions,
-    logChatEditHistory: logChatEditHistory$1,
-    parseChatChangesFromText: parseChatChangesFromText,
-    reconstructChatChangesBlock: reconstructChatChangesBlock,
-    stripChatChangesBlock: stripChatChangesBlock
-  });
 
   const VALID_MEMORY_SCOPES = ['global', 'canon', 'character', 'chat', 'session'];
 
@@ -11247,6 +10666,536 @@ ${scopeHtml}
     updateMemory: updateMemory,
     updateMemoryDot: updateMemoryDot
   });
+
+  // Multi-Entity Session Workspace & Two-Tier Context Engine (v3.0).
+  // Manages the Working Set of Characters, Lorebooks, Lorebook Entries, and Personas
+  // attached to a Copilot session, supporting:
+  //   - Tier 1 ('full'): Full fields/entries injected directly into context
+  //   - Tier 2 ('index'): Compact ~40-token manifest line + on-demand tool retrieval
+  //   - 'muted': Retained in workspace pills without token cost
+  // Also provides @mention candidate discovery and per-category Token Budget Breakdown.
+
+
+  function ensureSessionWorkspace(session) {
+      if (!session) return { items: [] };
+      if (!session.workspace || typeof session.workspace !== 'object') {
+          session.workspace = { items: [] };
+      }
+      if (!Array.isArray(session.workspace.items)) {
+          session.workspace.items = [];
+      }
+      return session.workspace;
+  }
+
+  function workspaceItemKey(type, id) {
+      return `${type}:${String(id || '').trim()}`;
+  }
+
+  function getCharacterBoundLorebooks(char) {
+      const bindings = char ? getCharacterLorebookBindings(char) : null;
+      return { primary: bindings?.primary || null, extra: bindings?.extraBooks || [] };
+  }
+
+  /**
+   * Attach or update an entity in the session's workspace and link it in the central v5 index.
+   */
+  function attachWorkspaceItem(session, { type, id, mode = 'index', label = '', meta = {}, autoLinked = false } = {}) {
+      if (!session || !type || !id) return null;
+      const cleanId = String(id).trim();
+      if (!cleanId) return null;
+
+      const ws = ensureSessionWorkspace(session);
+      const key = workspaceItemKey(type, cleanId);
+      const validMode = ['full', 'index', 'muted'].includes(mode) ? mode : 'index';
+      let existing = ws.items.find(it => workspaceItemKey(it.type, it.id) === key);
+
+      if (existing) {
+          existing.mode = validMode;
+          if (!autoLinked) existing.autoLinked = false;
+          if (label) existing.label = label;
+          if (meta && Object.keys(meta).length) existing.meta = { ...(existing.meta || {}), ...meta };
+      } else {
+          existing = {
+              type,
+              id: cleanId,
+              mode: validMode,
+              label: label || cleanId,
+              autoLinked: !!autoLinked,
+              meta: meta || {},
+          };
+          ws.items.push(existing);
+      }
+
+      if (!autoLinked) {
+          session._explicit = true;
+          if (type === 'character') linkEntityToSession(session, 'character', cleanId);
+          else if (type === 'lorebook') linkEntityToSession(session, 'lorebook', cleanId);
+          else if (type === 'lorebook_entry' && meta?.bookName) linkEntityToSession(session, 'lorebook', meta.bookName);
+          else if (type === 'persona') linkEntityToSession(session, 'persona', cleanId);
+          saveSessionsToMetadata();
+      }
+      return existing;
+  }
+
+  function attachToWorkspace(item) {
+      const session = getActiveSession(true);
+      return attachWorkspaceItem(session, item);
+  }
+
+  function setWorkspaceItemMode(session, type, id, mode) {
+      if (!session || !type || !id) return false;
+      const validMode = ['full', 'index', 'muted'].includes(mode) ? mode : 'index';
+      const ws = ensureSessionWorkspace(session);
+      const key = workspaceItemKey(type, id);
+      const found = ws.items.find(it => workspaceItemKey(it.type, it.id) === key);
+      if (found) {
+          found.mode = validMode;
+          found.autoLinked = false;
+          session._explicit = true;
+          saveSessionsToMetadata();
+          return true;
+      }
+      // Allows overriding an auto-active character or lorebook into index/muted/full mode.
+      attachWorkspaceItem(session, { type, id, mode: validMode, autoLinked: false });
+      return true;
+  }
+
+  function removeWorkspaceItem(session, type, id) {
+      if (!session || !type || !id) return false;
+      const ws = ensureSessionWorkspace(session);
+      const key = workspaceItemKey(type, id);
+      const before = ws.items.length;
+      ws.items = ws.items.filter(it => workspaceItemKey(it.type, it.id) !== key);
+      if (ws.items.length !== before) {
+          if (type === 'character') unlinkEntityFromSession(session, 'character', id);
+          else if (type === 'lorebook') unlinkEntityFromSession(session, 'lorebook', id);
+          else if (type === 'persona') unlinkEntityFromSession(session, 'persona', id);
+          saveSessionsToMetadata();
+          return true;
+      }
+      return false;
+  }
+
+  const detachWorkspaceItem = removeWorkspaceItem;
+
+  /**
+   * Compute the merged Working Set for the current session:
+   * - Active chat character(s) default to 'full' (unless excluded or overridden in session.workspace)
+   * - Active chat lorebooks default to 'auto' (handled by keyword scan + listed as active) unless overridden
+   * - Explicitly attached characters/lorebooks/entries/personas default to 'index' (two-tier context!)
+   */
+  function getEffectiveWorkspaceItems(session = null, settings = null) {
+      const s = settings || getSettings();
+      const sess = session || getActiveSession(false);
+      const ws = sess ? ensureSessionWorkspace(sess) : { items: [] };
+      const explicitMap = new Map(ws.items.map(it => [workspaceItemKey(it.type, it.id), it]));
+
+      const allChars = getAllCharacters();
+      const activeEntities = getActiveCharacterEntities();
+      const activeBooks = getActiveLorebookNames();
+      const out = [];
+      const seen = new Set();
+
+      // 1. Active chat characters
+      for (const ent of activeEntities) {
+          const key = workspaceItemKey('character', ent.id);
+          seen.add(key);
+          const explicit = explicitMap.get(key);
+          const defaultMode = isCharacterExcluded(s, ent.id) ? 'muted' : 'full';
+          out.push({
+              type: 'character',
+              id: ent.id,
+              label: ent.name || ent.id,
+              char: ent.char,
+              mode: explicit ? explicit.mode : defaultMode,
+              isActiveChatEntity: true,
+              isExplicit: !!explicit && !explicit.autoLinked,
+              meta: explicit?.meta || {},
+          });
+      }
+
+      // 2. Active chat lorebooks
+      for (const bookName of activeBooks) {
+          const key = workspaceItemKey('lorebook', bookName);
+          seen.add(key);
+          const explicit = explicitMap.get(key);
+          const excluded = (s.lorebookExcludedBooks || []).includes(bookName);
+          // Active books use keyword-driven injection by default ('index' = keyword-triggered + summarized; 'full' = force all enabled entries)
+          out.push({
+              type: 'lorebook',
+              id: bookName,
+              label: getDisplayName(bookName),
+              mode: explicit ? explicit.mode : (excluded ? 'muted' : 'index'),
+              isActiveChatEntity: true,
+              isExplicit: !!explicit && !explicit.autoLinked,
+              meta: explicit?.meta || {},
+          });
+      }
+
+      // 3. Explicit workspace attachments (non-active canon characters, extra lorebooks, specific entries, extra personas)
+      for (const it of ws.items) {
+          const key = workspaceItemKey(it.type, it.id);
+          if (seen.has(key)) continue;
+          seen.add(key);
+
+          if (it.type === 'character') {
+              const charObj = allChars.find(c => c && (c.avatar === it.id || c.name === it.id));
+              if (!charObj) continue;
+              out.push({
+                  type: 'character',
+                  id: charObj.avatar,
+                  label: charObj.name || charObj.avatar,
+                  char: charObj,
+                  mode: it.mode || 'index',
+                  isActiveChatEntity: false,
+                  isExplicit: true,
+                  meta: it.meta || {},
+              });
+          } else if (it.type === 'lorebook') {
+              out.push({
+                  type: 'lorebook',
+                  id: it.id,
+                  label: it.label || getDisplayName(it.id),
+                  mode: it.mode || 'index',
+                  isActiveChatEntity: false,
+                  isExplicit: true,
+                  meta: it.meta || {},
+              });
+          } else if (it.type === 'lorebook_entry') {
+              out.push({
+                  type: 'lorebook_entry',
+                  id: it.id,
+                  label: it.label || it.id,
+                  mode: it.mode || 'full',
+                  isActiveChatEntity: false,
+                  isExplicit: true,
+                  meta: it.meta || {},
+              });
+          } else if (it.type === 'persona') {
+              out.push({
+                  type: 'persona',
+                  id: it.id,
+                  label: it.label || it.id,
+                  mode: it.mode || 'index',
+                  isActiveChatEntity: it.id === getActivePersonaId(),
+                  isExplicit: true,
+                  meta: it.meta || {},
+              });
+          }
+      }
+
+      return out;
+  }
+
+  /**
+   * Returns all characters currently in scope for the session (non-muted workspace characters).
+   */
+  function getWorkspaceCharacterEntities(session = null, settings = null, { includeMuted = false } = {}) {
+      const items = getEffectiveWorkspaceItems(session, settings);
+      return items
+          .filter(it => it.type === 'character' && it.char && (includeMuted || it.mode !== 'muted'))
+          .map(it => ({
+              id: it.char.avatar,
+              name: it.char.name,
+              avatar: it.char.avatar,
+              char: it.char,
+              mode: it.mode,
+              isActiveChatEntity: it.isActiveChatEntity,
+              isPersona: false,
+          }));
+  }
+
+  /**
+   * Returns all lorebook names currently in scope for the session (active + workspace-attached).
+   */
+  function getWorkspaceLorebookNames(session = null, settings = null, { includeMuted = false } = {}) {
+      const items = getEffectiveWorkspaceItems(session, settings);
+      return items
+          .filter(it => it.type === 'lorebook' && (includeMuted || it.mode !== 'muted'))
+          .map(it => it.id);
+  }
+
+  /**
+   * Build Tier-1 ('full') character XML blocks + Tier-2 ('index') compact manifest across
+   * all workspace entities (characters, lorebooks, pinned lorebook entries, extra personas).
+   */
+  async function buildWorkspaceContextBlocks(session, settings) {
+      const items = getEffectiveWorkspaceItems(session, settings);
+      const fullCharBlocks = [];
+      const indexLines = [];
+      const pinnedEntryBlocks = [];
+      const extraPersonaBlocks = [];
+
+      for (const it of items) {
+          if (it.mode === 'muted') continue;
+
+          if (it.type === 'character' && it.char) {
+              if (it.mode === 'full') {
+                  const block = buildSingleCharacterBlockForEntity(settings, { id: it.char.avatar, char: it.char });
+                  if (block) fullCharBlocks.push(block);
+              } else if (it.mode === 'index') {
+                  const d = it.char.data || {};
+                  const tags = getTagsForCharacter(it.char);
+                  const descLen = String(d.description || it.char.description || '').length;
+                  const persLen = String(d.personality || it.char.personality || '').length;
+                  const scenLen = String(d.scenario || it.char.scenario || '').length;
+                  const agCount = Array.isArray(d.alternate_greetings) ? d.alternate_greetings.length : 0;
+                  const { primary, extra } = getCharacterBoundLorebooks(it.char);
+                  const booksNote = [primary ? `primary="${primary}"` : '', extra.length ? `extra=[${extra.join(', ')}]` : ''].filter(Boolean).join(', ');
+                  indexLines.push(
+                      `- [Character: "${it.char.name}"] avatar="${it.char.avatar}"`
+                      + (tags.length ? ` | tags: ${tags.slice(0, 8).join(', ')}` : '')
+                      + ` | sizes: desc=${descLen}ch, pers=${persLen}ch, scen=${scenLen}ch, alt_greetings=${agCount}`
+                      + (booksNote ? ` | lorebooks: ${booksNote}` : '')
+                      + ` → Call \`get_card_fields\` with character="${it.char.name}" to read exact text before editing.`
+                  );
+              }
+          } else if (it.type === 'lorebook') {
+              const data = await fetchWorldInfoBook(it.id).catch(() => null);
+              const entries = data ? wiEntriesToArray(data) : [];
+              if (it.mode === 'full' && !it.isActiveChatEntity) {
+                  // Force-inject all enabled non-outlet entries of an explicitly 'full'-pinned inactive book
+                  const enabledEntries = entries.filter(e => !e.disable && !isEntryOutlet(e));
+                  if (enabledEntries.length) {
+                      const body = enabledEntries.map(e => {
+                          const kw = Array.isArray(e.key) && e.key.length ? ` triggers="${escHtml(e.key.join(', '))}"` : '';
+                          return `  <entry uid="${e.uid}" name="${escHtml(e.comment || `Entry #${e.uid}`)}"${kw}>\n${e.content || ''}\n  </entry>`;
+                      }).join('\n');
+                      pinnedEntryBlocks.push(`<workspace_lorebook name="${escHtml(it.id)}" mode="full">\n${body}\n</workspace_lorebook>`);
+                  }
+              } else if (it.mode === 'index' && !it.isActiveChatEntity) {
+                  let enabledCount = 0, constantCount = 0, outletCount = 0;
+                  for (const e of entries) {
+                      if (!e.disable) enabledCount++;
+                      if (e.constant && !e.disable) constantCount++;
+                      if (isEntryOutlet(e)) outletCount++;
+                  }
+                  indexLines.push(
+                      `- [Lorebook: "${it.id}"] ${entries.length} entries (${enabledCount} enabled, ${constantCount} constant, ${outletCount} outlets)`
+                      + ` → Call \`list_lorebook_entries\` or \`search_lorebook_entries\` with book_name="${it.id}" to inspect entries.`
+                  );
+              }
+          } else if (it.type === 'lorebook_entry') {
+              const bookName = it.meta?.bookName || String(it.id).split('::')[0];
+              const uid = it.meta?.uid ?? String(it.id).split('::')[1];
+              if (bookName && uid !== undefined) {
+                  const data = await fetchWorldInfoBook(bookName).catch(() => null);
+                  const entries = data ? wiEntriesToArray(data) : [];
+                  const entry = entries.find(e => String(e.uid) === String(uid));
+                  if (entry) {
+                      const kw = Array.isArray(entry.key) ? entry.key.join(', ') : '';
+                      pinnedEntryBlocks.push(
+                          `<referenced_lorebook_entry book="${escHtml(bookName)}" uid="${entry.uid}" name="${escHtml(entry.comment || '')}" triggers="${escHtml(kw)}">\n${entry.content || ''}\n</referenced_lorebook_entry>`
+                      );
+                  }
+              }
+          } else if (it.type === 'persona' && !it.isActiveChatEntity) {
+              const p = getPersona(it.id);
+              if (p && !p.error) {
+                  if (it.mode === 'full') {
+                      extraPersonaBlocks.push(`<workspace_persona name="${escHtml(p.name)}" avatar="${escHtml(p.avatarId)}">\n${p.description || ''}\n</workspace_persona>`);
+                  } else {
+                      indexLines.push(
+                          `- [Persona: "${p.name}"] avatar="${p.avatarId}" (${String(p.description || '').length} chars)`
+                          + ` → Call \`get_persona\` with persona="${p.avatarId}" to read full description.`
+                      );
+                  }
+              }
+          }
+      }
+
+      const charactersXml = fullCharBlocks.length
+          ? `<characters>\n${fullCharBlocks.join('\n\n')}\n</characters>`
+          : '';
+
+      const workspaceIndexXml = indexLines.length
+          ? `\n\n<workspace_index>\nThe following additional canon entities are attached to this session in lightweight index mode to save tokens. Use your read/search tools to inspect their full text on demand, and you may target any of them in your proposed changes:\n${indexLines.join('\n')}\n</workspace_index>`
+          : '';
+
+      const extraLoreXml = pinnedEntryBlocks.length
+          ? `\n\n${pinnedEntryBlocks.join('\n\n')}`
+          : '';
+
+      const extraPersonaXml = extraPersonaBlocks.length
+          ? `\n\n${extraPersonaBlocks.join('\n\n')}`
+          : '';
+
+      return {
+          charactersXml,
+          workspaceIndexXml,
+          extraLoreXml,
+          extraPersonaXml,
+      };
+  }
+
+  // ─── @Mention Discovery & Inline Parsing ─────────────────────────────────────
+
+  async function getAtMentionCandidates(query = '') {
+      const lq = String(query || '').trim().toLowerCase();
+      const candidates = [];
+
+      // 1. Characters
+      for (const c of getAllCharacters()) {
+          if (!c || !c.avatar) continue;
+          const tags = getTagsForCharacter(c);
+          const hay = `${c.name || ''} ${c.avatar} ${tags.join(' ')}`.toLowerCase();
+          if (!lq || hay.includes(lq)) {
+              candidates.push({
+                  type: 'character',
+                  id: c.avatar,
+                  label: c.name || c.avatar,
+                  subtitle: tags.slice(0, 4).join(', ') || c.avatar,
+                  icon: '🎭',
+              });
+          }
+      }
+
+      // 2. Lorebooks (all installed + active)
+      const allBookNames = new Set([...getWorldNames(), ...getActiveLorebookNames()]);
+      for (const bookName of allBookNames) {
+          if (!bookName || bookName === EMBEDDED_BOOK_KEY) continue;
+          const disp = getDisplayName(bookName);
+          if (!lq || disp.toLowerCase().includes(lq) || bookName.toLowerCase().includes(lq)) {
+              candidates.push({
+                  type: 'lorebook',
+                  id: bookName,
+                  label: disp,
+                  subtitle: 'Lorebook',
+                  icon: '📚',
+              });
+          }
+      }
+
+      // 3. Specific Lorebook Entries (when user types a slash like "Eldoria/Guard" or >=2 chars matching loaded/active books)
+      if (lq.length >= 2) {
+          const slashIdx = lq.indexOf('/');
+          const bookFilter = slashIdx > 0 ? lq.slice(0, slashIdx).trim() : '';
+          const entryFilter = slashIdx > 0 ? lq.slice(slashIdx + 1).trim() : lq;
+          const booksToScan = [...allBookNames]
+              .filter(b => b && b !== EMBEDDED_BOOK_KEY && (!bookFilter || b.toLowerCase().includes(bookFilter)))
+              .slice(0, 6);
+
+          for (const bName of booksToScan) {
+              const data = await fetchWorldInfoBook(bName).catch(() => null);
+              if (!data) continue;
+              for (const e of wiEntriesToArray(data)) {
+                  const eName = e.comment || `Entry #${e.uid}`;
+                  const keys = Array.isArray(e.key) ? e.key.join(', ') : '';
+                  if (!entryFilter || eName.toLowerCase().includes(entryFilter) || keys.toLowerCase().includes(entryFilter)) {
+                      candidates.push({
+                          type: 'lorebook_entry',
+                          id: `${bName}::${e.uid}`,
+                          label: `${bName} / ${eName}`,
+                          subtitle: keys ? `Keys: ${keys.slice(0, 40)}` : `UID #${e.uid}`,
+                          icon: '📄',
+                          meta: { bookName: bName, uid: e.uid, entryName: eName },
+                      });
+                      if (candidates.length >= 45) break;
+                  }
+              }
+              if (candidates.length >= 45) break;
+          }
+      }
+
+      // 4. Personas
+      try {
+          const pRes = listPersonas();
+          for (const p of (pRes?.personas || [])) {
+              if (!lq || String(p.name || '').toLowerCase().includes(lq) || String(p.avatarId || '').toLowerCase().includes(lq)) {
+                  candidates.push({
+                      type: 'persona',
+                      id: p.avatarId,
+                      label: p.name || p.avatarId,
+                      subtitle: p.isActive ? 'Active Persona' : 'Persona',
+                      icon: '👤',
+                  });
+              }
+          }
+      } catch (_) {}
+
+      return candidates.slice(0, 40);
+  }
+
+  // ─── Interactive Token Budget Breakdown ──────────────────────────────────────
+
+  async function calculateTokenBreakdown(session, settings, estimateTokensFn, { rpChatText = '', memoryText = '', systemBaseText = '', historyText = '', draftText = '' } = {}) {
+      const est = typeof estimateTokensFn === 'function' ? estimateTokensFn : (async t => Math.ceil(String(t || '').length / 3.5));
+      const items = getEffectiveWorkspaceItems(session, settings);
+
+      const entityBreakdowns = [];
+      let charTokens = 0;
+      let lbTokens = 0;
+
+      for (const it of items) {
+          let tk = 0;
+          if (it.mode === 'muted') {
+              tk = 0;
+          } else if (it.type === 'character' && it.char) {
+              if (it.mode === 'full') {
+                  const blk = buildSingleCharacterBlockForEntity(settings, { id: it.char.avatar, char: it.char });
+                  tk = await est(blk);
+              } else {
+                  tk = 42; // compact index manifest line
+              }
+              charTokens += tk;
+          } else if (it.type === 'lorebook') {
+              if (it.mode === 'full') {
+                  const data = await fetchWorldInfoBook(it.id).catch(() => null);
+                  const entries = data ? wiEntriesToArray(data).filter(e => !e.disable && !isEntryOutlet(e)) : [];
+                  const txt = entries.map(e => `${e.comment || ''}\n${e.content || ''}`).join('\n');
+                  tk = await est(txt);
+              } else {
+                  tk = 36;
+              }
+              lbTokens += tk;
+          } else if (it.type === 'lorebook_entry') {
+              const bookName = it.meta?.bookName || String(it.id).split('::')[0];
+              const uid = it.meta?.uid ?? String(it.id).split('::')[1];
+              const data = bookName ? await fetchWorldInfoBook(bookName).catch(() => null) : null;
+              const entry = data ? wiEntriesToArray(data).find(e => String(e.uid) === String(uid)) : null;
+              tk = entry ? await est(entry.content || '') : 0;
+              lbTokens += tk;
+          } else if (it.type === 'persona') {
+              const p = getPersona(it.id);
+              tk = it.mode === 'full' ? await est(p?.description || '') : 28;
+              charTokens += tk;
+          }
+
+          entityBreakdowns.push({
+              type: it.type,
+              id: it.id,
+              label: it.label,
+              mode: it.mode,
+              isActiveChatEntity: it.isActiveChatEntity,
+              meta: it.meta || {},
+              tokens: tk,
+          });
+      }
+
+      const [sysTk, rpTk, memTk, histTk, draftTk] = await Promise.all([
+          est(systemBaseText),
+          est(rpChatText),
+          est(memoryText),
+          est(historyText),
+          draftText ? est(draftText) : Promise.resolve(0),
+      ]);
+
+      const total = sysTk + charTokens + lbTokens + rpTk + memTk + histTk + draftTk;
+
+      return {
+          categories: {
+              system: sysTk,
+              characters: charTokens,
+              lorebooks: lbTokens,
+              rpChat: rpTk,
+              memories: memTk,
+              history: histTk,
+              draft: draftTk,
+          },
+          total,
+          entities: entityBreakdowns,
+      };
+  }
 
   // Always available while the Copilot session has an attached preset, even with tools off:
   // large presets are only outlined in context, so this is how the model reads exact text.
@@ -12442,6 +12391,2549 @@ ${scopeHtml}
       return baseBreakdown;
   }
 
+  let _tokenCalcTid = null;
+
+  let _isTokenCalculating = false;
+
+  let _pendingTokenCalc = false;
+
+  function updateMsgCount(session) {
+      const msgs = Array.isArray(session?.messages) ? session.messages : [];
+      const el = document.getElementById('scp-msg-count');
+      if (el) el.textContent = `${msgs.length} msgs`;
+
+      const tel = document.getElementById('scp-token-count');
+      if (!tel) return;
+
+      clearTimeout(_tokenCalcTid);
+      _tokenCalcTid = setTimeout(() => {
+          if (_isTokenCalculating) { _pendingTokenCalc = true; return; }
+
+          const runCalc = async () => {
+              _isTokenCalculating = true;
+              try {
+                  const settings = getEffectiveSettings();
+                  const currentInput = document.getElementById('scp-input')?.value || '';
+                  
+                  try {
+                      const tempSess = session ? { ...session, messages: [...msgs] } : { id: 'empty', messages: [] };
+                      if (currentInput.trim() || state.pendingAttachments?.length) {
+                          tempSess.messages.push({ 
+                              id: 'tmp', 
+                              role: 'user', 
+                              content: currentInput, 
+                              timestamp: Date.now(),
+                              attachments: state.pendingAttachments || []
+                          });
+                      }
+                      const builtMsgs = await assembleMessages(tempSess, settings, null);
+                      const fullText = builtMsgs.map(m => m.content).join('\n');
+                      const tokens = await estimateTokens(fullText);
+                      const node = document.getElementById('scp-token-count');
+                      if (node) node.textContent = `~${tokens} tkns`;
+                      return;
+                  } catch (e) {
+                      console.warn('ST-Copilot: Exact token calculation failed, falling back', e);
+                  }
+
+                  const ctx = SillyTavern.getContext();
+                  const incHidden = !!settings.includeHiddenMessages;
+
+                  let totalChars = (settings.systemPrompt || '').length;
+
+                  const depth = Math.max(0, parseInt(settings.contextDepth) || 0);
+                  const chat = ctx.chat || [];
+                  let chatSlice = [];
+                  try {
+                      const sess = getActiveSession(false);
+                      const picked = sess?.pickedChatIndices;
+                      if (picked && picked.length > 0) {
+                          chatSlice = picked.filter(i => i >= 0 && i < chat.length).map(i => chat[i]);
+                      } else if (depth > 0) {
+                          chatSlice = chat.slice(-depth);
+                      }
+                  } catch(_) {
+                      if (depth > 0) chatSlice = chat.slice(-depth);
+                  }
+
+                  for (const m of chatSlice) {
+                      if (!incHidden && (m.is_system || m.is_hidden || m.extra?.is_hidden || m.extra?.sc_ghosted)) continue;
+                      totalChars += (m.mes || '').length;
+                  }
+
+                  const limit = Math.max(1, parseInt(settings.localHistoryLimit) || 50);
+                  for (const m of msgs.slice(-limit)) {
+                      totalChars += (m.content || '').length;
+                  }
+
+                  totalChars += currentInput.length;
+                  const count = Math.ceil(totalChars / 3.5);
+                  const node = document.getElementById('scp-token-count');
+                  if (node) node.textContent = `~${count} tkns`;
+              } finally {
+                  _isTokenCalculating = false;
+                  if (_pendingTokenCalc) { _pendingTokenCalc = false; runCalc(); }
+              }
+          };
+          runCalc();
+      }, 400);
+  }
+
+  function _parseRgba(str) {
+      if (!str) return null;
+      const m = str.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/);
+      if (m) return { r: +m[1], g: +m[2], b: +m[3], a: m[4] !== undefined ? +m[4] : 1 };
+      const h = str.match(/^#([0-9a-f]{3,8})$/i);
+      if (h) {
+          let hex = h[1];
+          if (hex.length === 3) hex = hex.split('').map(c => c+c).join('');
+          if (hex.length < 6) return null;
+          return { r: parseInt(hex.slice(0,2),16), g: parseInt(hex.slice(2,4),16), b: parseInt(hex.slice(4,6),16), a: hex.length === 8 ? parseInt(hex.slice(6,8),16)/255 : 1 };
+      }
+      return null;
+  }
+
+  function _rgbToHex(r, g, b) {
+      return '#' + [r,g,b].map(v => Math.round(Math.max(0,Math.min(255,v))).toString(16).padStart(2,'0')).join('');
+  }
+
+  function _toRgbaStr(r, g, b, a) {
+      const ri = Math.round(Math.max(0,Math.min(255,r)));
+      const gi = Math.round(Math.max(0,Math.min(255,g)));
+      const bi = Math.round(Math.max(0,Math.min(255,b)));
+      const ai = Math.round(Math.max(0,Math.min(1,a))*100)/100;
+      return ai >= 1 ? `rgb(${ri},${gi},${bi})` : `rgba(${ri},${gi},${bi},${ai})`;
+  }
+
+  let _activeColorPop = null;
+
+  function showColorPicker(anchorEl, initialVal, onChange) {
+      if (_activeColorPop) { _activeColorPop.remove(); _activeColorPop = null; }
+      const parsed = _parseRgba(initialVal);
+      const hexVal = parsed ? _rgbToHex(parsed.r, parsed.g, parsed.b) : '#7c6dfa';
+      const alphaVal = parsed ? Math.round(parsed.a * 100) : 100;
+
+      const settingsOverlay = anchorEl.closest('#scp-settings-overlay');
+      if (settingsOverlay) {
+          settingsOverlay.style.opacity = '0';
+          settingsOverlay.style.pointerEvents = 'none';
+      }
+
+      const pop = document.createElement('div');
+      pop.className = 'scp-color-pop';
+      pop.innerHTML = `
+        <div class="scp-color-pop-row">
+            <input type="color" class="scp-color-pop-wheel" value="${hexVal}">
+            <div class="scp-color-pop-alpha-col">
+                <span class="scp-color-pop-alpha-label">Alpha</span>
+                <input type="range" class="scp-slider scp-color-pop-alpha" min="0" max="100" value="${alphaVal}">
+                <span class="scp-color-pop-alpha-val">${alphaVal}%</span>
+            </div>
+        </div>
+        <input type="text" class="scp-color-pop-text text_pole" value="${escHtml(initialVal)}">
+    `;
+      document.body.appendChild(pop);
+      _activeColorPop = pop;
+
+      const rect = anchorEl.getBoundingClientRect();
+      pop.style.cssText += `position:fixed;z-index:2147483060;left:${rect.left}px;top:${rect.bottom + 6}px`;
+      requestAnimationFrame(() => {
+          const pr = pop.getBoundingClientRect();
+          if (pr.right > window.innerWidth - 8) pop.style.left = `${window.innerWidth - pr.width - 8}px`;
+          if (pr.bottom > window.innerHeight - 8) pop.style.top = `${rect.top - pr.height - 6}px`;
+      });
+
+      const wheel = pop.querySelector('.scp-color-pop-wheel');
+      const alpha = pop.querySelector('.scp-color-pop-alpha');
+      const alphaValEl = pop.querySelector('.scp-color-pop-alpha-val');
+      const textEl = pop.querySelector('.scp-color-pop-text');
+
+      let _emitPending = false;
+      const buildVal = () => {
+          const hex = wheel.value;
+          const a = parseInt(alpha.value) / 100;
+          return _toRgbaStr(parseInt(hex.slice(1,3),16), parseInt(hex.slice(3,5),16), parseInt(hex.slice(5,7),16), a);
+      };
+      const emit = () => {
+          if (_emitPending) return;
+          _emitPending = true;
+          requestAnimationFrame(() => {
+              _emitPending = false;
+              const val = buildVal();
+              textEl.value = val;
+              onChange(val);
+          });
+      };
+
+      wheel.addEventListener('input', emit);
+      alpha.addEventListener('input', () => { alphaValEl.textContent = `${alpha.value}%`; emit(); });
+      textEl.addEventListener('input', () => {
+          const p = _parseRgba(textEl.value);
+          if (p) {
+              wheel.value = _rgbToHex(p.r, p.g, p.b);
+              alpha.value = Math.round(p.a * 100);
+              alphaValEl.textContent = `${alpha.value}%`;
+              onChange(textEl.value);
+          }
+      });
+
+      const onOutside = e => {
+          if (!pop.contains(e.target) && e.target !== anchorEl) {
+              pop.remove(); _activeColorPop = null;
+              if (settingsOverlay) {
+                  settingsOverlay.style.opacity = '';
+                  settingsOverlay.style.pointerEvents = '';
+              }
+              document.removeEventListener('mousedown', onOutside, true);
+          }
+      };
+      setTimeout(() => document.addEventListener('mousedown', onOutside, true), 0);
+  }
+
+  // ─── Settings Registry ────────────────────────────────────────────────────────
+  //
+  // FIELDS:
+  //   key             — key in the settings object
+  //   stId            — element id in the ST-drawer (null if none)
+  //   spId            — element id in the overlay (null if none)
+  //   type            — 'checkbox' | 'input' | 'textarea' | 'select' | 'slider'
+  //   toVal           — transforms el.value before saving (optional)
+  //   fromSetting     — s => val, how to read from settings for display (optional)
+  //   stValId/spValId — ID of the display span for sliders
+  //   valFmt          — v => string, formatting for slider values
+  //   onChange        — (val) => void, side effect after saving
+  //   updCtx          — update token counter
+  //   profileKey      — include in configuration profiles
+
+  const _SETTINGS_DEF = [
+      // ── General ──────────────────────────────────────────────────────────────
+      { key: 'enabled', stId: 'scp-enabled', spId: 'scp-sp-enabled', type: 'checkbox',
+        onChange: val => {
+            const btn = document.getElementById('scp-wand-btn');
+            if (btn) btn.style.display = val ? '' : 'none';
+            if (!val) Promise.resolve().then(function () { return uiWindow; }).then(m => m.hideWindow());
+            Promise.resolve().then(function () { return uiWindow; }).then(m => {
+                m.updateIconVisibility(document.getElementById('scp-dock-icon'));
+                m.setupHotkey();
+            });
+        }
+      },
+      { key: 'hotkeyEnabled',        stId: 'scp-hotkey-enabled',        spId: 'scp-sp-hotkey-enabled',        type: 'checkbox' },
+      { key: 'hotkey',               stId: 'scp-hotkey',                spId: 'scp-sp-hotkey',                type: 'input',
+        onChange: () => Promise.resolve().then(function () { return uiWindow; }).then(m => m.setupHotkey()) },
+      { key: 'searchHotkeyEnabled',  stId: 'scp-search-hotkey-enabled', spId: 'scp-sp-search-hotkey-enabled', type: 'checkbox',
+        onChange: () => Promise.resolve().then(function () { return uiChat; }).then(m => m.setupSearchHotkey()) },
+      { key: 'searchHotkey',         stId: 'scp-search-hotkey',         spId: 'scp-sp-search-hotkey',         type: 'input',
+        onChange: () => Promise.resolve().then(function () { return uiChat; }).then(m => m.setupSearchHotkey()) },
+      { key: 'floatingIconPersistent', stId: 'scp-icon-persistent', spId: 'scp-sp-icon-persistent', type: 'checkbox',
+        onChange: () => Promise.resolve().then(function () { return uiWindow; }).then(m => m.updateIconVisibility(document.getElementById('scp-dock-icon'))) },
+      { key: 'wobbleWindow',   stId: 'scp-wobble-window',  spId: 'scp-sp-wobble-window', type: 'checkbox', fromSetting: s => s.wobbleWindow !== false },
+      { key: 'performanceMode', stId: 'scp-perf-mode', spId: 'scp-sp-perf-mode', type: 'checkbox',
+        onChange: () => Promise.resolve().then(function () { return uiWindow; }).then(m => m.applyCustomTheme(getSettings().customTheme || THEME_PRESETS.default)) },
+      { key: 'ghostModeHotkeyEnabled', stId: 'scp-ghost-hotkey-enabled', spId: 'scp-sp-ghost-hotkey-enabled', type: 'checkbox',
+        onChange: () => Promise.resolve().then(function () { return uiWindow; }).then(m => m.setupGhostHotkey()) },
+      { key: 'ghostModeHotkey', stId: 'scp-ghost-hotkey', spId: 'scp-sp-ghost-hotkey', type: 'input',
+        onChange: () => Promise.resolve().then(function () { return uiWindow; }).then(m => m.setupGhostHotkey()) },
+      { key: 'windowMode', stId: null, spId: 'scp-sp-window-mode', type: 'select',
+        fromSetting: s => s.windowMode || 'floating',
+        onChange: val => Promise.resolve().then(function () { return uiWindow; }).then(m => m.applyWindowMode(val, { persist: false })) },
+      { key: 'chatMessageActionMode', stId: null, spId: 'scp-sp-chat-msg-action-mode', type: 'select',
+        fromSetting: s => s.chatMessageActionMode || 'bar',
+        onChange: () => Promise.resolve().then(function () { return featureMessageActions; }).then(m => m.syncChatMessageActionButtons()) },
+      { key: 'changelogAutoShow',    stId: null, spId: 'scp-sp-changelog-auto', type: 'checkbox' },
+      { key: 'includeSummaryception', stId: 'scp-include-summaryception', spId: 'scp-sp-include-summaryception', type: 'checkbox', fromSetting: s => s.includeSummaryception !== false },
+      { key: 'useAspectEvolutia',    stId: 'scp-use-aspect-evolutia',    spId: 'scp-sp-use-aspect-evolutia',    type: 'checkbox', fromSetting: s => s.useAspectEvolutia !== false },
+      { key: 'autoExpandMacros',     stId: 'scp-auto-expand-macros',     spId: 'scp-sp-auto-expand-macros',     type: 'checkbox' },
+      { key: 'includeHiddenMessages', stId: 'scp-include-hidden-msgs',   spId: 'scp-sp-include-hidden-msgs',    type: 'checkbox', updCtx: true },
+      { key: 'completionSoundOnlyWhenUnfocused', stId: 'scp-sound-unfocused', spId: 'scp-sp-sound-unfocused',  type: 'checkbox' },
+
+      // ── Sliders ───────────────────────────────────────────────────────────────
+      { key: 'opacity', stId: 'scp-opacity-slider', spId: 'scp-sp-opacity-slider', type: 'slider', toVal: Number,
+        stValId: 'scp-opacity-val', spValId: 'scp-sp-opacity-val', valFmt: v => `${v}%`,
+        onChange: val => { const w = document.getElementById('scp-window'); if (w && !state.ghostModeActive) w.style.opacity = (val / 100).toString(); } },
+      { key: 'ghostModeOpacity', stId: 'scp-ghost-opacity', spId: 'scp-sp-ghost-opacity', type: 'slider', toVal: Number,
+        stValId: 'scp-ghost-opacity-val', spValId: 'scp-sp-ghost-opacity-val', valFmt: v => `${v}%`,
+        onChange: val => { const w = document.getElementById('scp-window'); if (w && state.ghostModeActive) w.style.opacity = (val / 100).toString(); } },
+
+      // ── Connection ────────────────────────────────────────────────────────────
+      { key: 'connectionSource',  stId: 'scp-conn-source',  spId: 'scp-sp-conn-source',  type: 'select', profileKey: true, onChange: _applyConnectionSourceVisibility },
+      { key: 'connectionProfileId', stId: 'scp-conn-profile', spId: 'scp-sp-conn-profile', type: 'select', profileKey: true },
+      { key: 'customUrl',   stId: 'scp-custom-url',   spId: 'scp-sp-custom-url',   type: 'input', profileKey: true },
+      { key: 'customKey',   stId: 'scp-custom-key',   spId: 'scp-sp-custom-key',   type: 'input', profileKey: true },
+      { key: 'customModel', stId: 'scp-custom-model', spId: 'scp-sp-custom-model', type: 'input', profileKey: true },
+      { key: 'maxTokens',   stId: 'scp-max-tokens',   spId: 'scp-sp-max-tokens',   type: 'input', toVal: Number, profileKey: true },
+      { key: 'reasoningEffort', stId: 'scp-reasoning-effort', spId: 'scp-sp-reasoning-effort', type: 'select', profileKey: true,
+        fromSetting: s => s.reasoningEffort || 'follow_st',
+        onChange: () => { _syncReasoningQuickSelector(); } },
+      { key: 'reasoningBudgetTokens', stId: 'scp-reasoning-budget', spId: 'scp-sp-reasoning-budget', type: 'input',
+        toVal: v => Math.max(0, parseInt(v) || 0), profileKey: true },
+
+      // ── Context ───────────────────────────────────────────────────────────────
+      { key: 'contextDepth', stId: 'scp-depth-slider', spId: 'scp-sp-depth-slider', type: 'slider', toVal: Number,
+        stValId: 'scp-depth-val', spValId: 'scp-sp-depth-val', updCtx: true, profileKey: true },
+      { key: 'localHistoryLimit',   stId: 'scp-history-limit',    spId: 'scp-sp-history-limit',    type: 'input',    toVal: Number, updCtx: true, profileKey: true },
+      { key: 'includeSystemPrompt', stId: 'scp-include-sysprompt', spId: 'scp-sp-include-sysprompt', type: 'checkbox', updCtx: true, profileKey: true },
+      { key: 'includeUserPersonality', stId: 'scp-include-persona', spId: 'scp-sp-include-persona', type: 'checkbox', updCtx: true, profileKey: true },
+      { key: 'includeAlternateSwipes', stId: 'scp-include-alt-swipes', spId: 'scp-sp-include-alt-swipes', type: 'checkbox', updCtx: true, profileKey: true },
+      { key: 'includeActivePreset', stId: 'scp-include-active-preset', spId: 'scp-sp-include-active-preset', type: 'checkbox', updCtx: true, profileKey: true },
+      { key: 'applyRegexToContext', stId: 'scp-apply-regex', spId: 'scp-sp-apply-regex', type: 'checkbox', updCtx: true, profileKey: true },
+      { key: 'reasoningTrimStrings', stId: 'scp-reasoning-trim', spId: 'scp-sp-reasoning-trim', type: 'textarea', profileKey: true },
+
+      // ── Prompts ───────────────────────────────────────────────────────────────
+      { key: 'systemPrompt', stId: 'scp-sysprompt', spId: 'scp-sp-sysprompt', type: 'textarea', updCtx: true, profileKey: true,
+        fromSetting: s => s.systemPrompt || DEFAULT_SYSTEM_PROMPT,
+        toVal: v => v.trim() === DEFAULT_SYSTEM_PROMPT.trim() ? '' : v },
+
+      // ── Character & Persona Edit ──────────────────────────────────────────────
+      { key: 'charEditAIEnabled', stId: 'scp-char-edit-enabled', spId: 'scp-sp-char-edit-enabled', type: 'checkbox', updCtx: true, profileKey: true },
+      { key: 'personaEditAIEnabled', stId: 'scp-persona-edit-enabled', spId: 'scp-sp-persona-edit-enabled', type: 'checkbox', updCtx: true, profileKey: true },
+      { key: 'charEditPrompt', stId: 'scp-char-edit-prompt', spId: 'scp-sp-char-edit-prompt', type: 'textarea', updCtx: true, profileKey: true,
+        fromSetting: s => s.charEditPrompt || DEFAULT_CHAR_EDIT_DIRECTIVE.trim(),
+        toVal: v => v.trim() === DEFAULT_CHAR_EDIT_DIRECTIVE.trim() ? '' : v },
+      { key: 'cardGuideMode', stId: 'scp-card-guide-mode', spId: 'scp-sp-card-guide-mode', type: 'select', updCtx: true, profileKey: true,
+        fromSetting: s => s.cardGuideMode || (s.cardGuideEnabled === false ? 'off' : 'on_demand'),
+        onChange: val => { getSettings().cardGuideEnabled = val !== 'off'; saveSettings(); } },
+      { key: 'cardGuidePrompt', stId: 'scp-card-guide-prompt', spId: 'scp-sp-card-guide-prompt', type: 'textarea', updCtx: true, profileKey: true,
+        fromSetting: s => s.cardGuidePrompt || DEFAULT_CARD_GUIDE_PROMPT.trim(),
+        toVal: v => v.trim() === DEFAULT_CARD_GUIDE_PROMPT.trim() ? '' : v },
+
+      // ── Lorebook ──────────────────────────────────────────────────────────────
+      { key: 'lorebookAIManageEnabled', stId: 'scp-lb-ai-enabled-st', spId: 'scp-sp-lb-ai-enabled', type: 'checkbox', profileKey: true },
+      { key: 'lorebookAutoKeyword', stId: 'scp-lb-auto-kw-st', spId: 'scp-sp-lb-auto-kw', type: 'checkbox', profileKey: true,
+        onChange: () => {
+            const s = getSettings();
+            Promise.resolve().then(function () { return featureLorebookEngine; }).then(async m => {
+                await m.buildLorebookContextBlock(s);
+                Promise.resolve().then(function () { return featureLorebookUi; }).then(ui => {
+                    ui.updateLBFooterInfo();
+                    if (state.lbActiveBook) ui.renderEntryList(state.lbActiveBook, state.lbSearchQuery);
+                });
+            });
+        }
+      },
+      { key: 'lorebookManagePrompt', stId: 'scp-lb-manage-prompt', spId: 'scp-sp-lb-manage-prompt', type: 'textarea', profileKey: true,
+        fromSetting: s => s.lorebookManagePrompt || DEFAULT_LB_MANAGE_PROMPT,
+        toVal: v => v.trim() === DEFAULT_LB_MANAGE_PROMPT.trim() ? '' : v },
+      { key: 'lorebookSTScanDepth',     stId: 'scp-lb-st-scan-depth',      spId: 'scp-sp-lb-st-scan-depth',      type: 'input', toVal: Number, profileKey: true },
+      { key: 'lorebookCopilotScanDepth', stId: 'scp-lb-copilot-scan-depth', spId: 'scp-sp-lb-copilot-scan-depth', type: 'input', toVal: Number, profileKey: true },
+
+      // ── Chat Edit ─────────────────────────────────────────────────────────────
+      { key: 'chatEditAIEnabled', stId: 'scp-chat-edit-enabled-st', spId: 'scp-sp-chat-edit-enabled', type: 'checkbox', updCtx: true, profileKey: true },
+      { key: 'chatEditPrompt', stId: 'scp-chat-edit-prompt-st', spId: 'scp-sp-chat-edit-prompt', type: 'textarea', updCtx: true, profileKey: true,
+        fromSetting: s => s.chatEditPrompt || DEFAULT_CHAT_EDIT_DIRECTIVE.trim(),
+        toVal: v => v.trim() === DEFAULT_CHAT_EDIT_DIRECTIVE.trim() ? '' : v },
+
+      // ── Memory ────────────────────────────────────────────────────────────────
+      { key: 'memoryEnabled',      stId: 'scp-memory-enabled', spId: 'scp-sp-memory-enabled', type: 'checkbox', updCtx: true },
+      { key: 'memoryInject',       stId: 'scp-memory-inject',  spId: 'scp-sp-memory-inject',  type: 'checkbox', updCtx: true },
+      { key: 'memoryNotify',       stId: null,                 spId: 'scp-sp-memory-notify',  type: 'checkbox' },
+      { key: 'memoryManagePrompt', stId: 'scp-memory-prompt',  spId: 'scp-sp-memory-prompt',  type: 'textarea', updCtx: true,
+        fromSetting: s => s.memoryManagePrompt || DEFAULT_MEMORY_PROMPT,
+        toVal: v => v.trim() === DEFAULT_MEMORY_PROMPT.trim() ? '' : v },
+
+      // ── Tools ─────────────────────────────────────────────────────────────────
+      { key: 'toolsEnabled', stId: 'scp-tools-enabled', spId: 'scp-sp-tools-enabled', type: 'checkbox', updCtx: true },
+      { key: 'toolsMaxRounds', stId: null, spId: 'scp-sp-tools-max-rounds', type: 'input',
+        fromSetting: s => s.toolsMaxRounds ?? 5, toVal: v => parseInt(v) || 5 },
+      { key: 'toolsSystemPrompt', stId: null, spId: 'scp-sp-tools-prompt', type: 'textarea', updCtx: true,
+        fromSetting: s => (typeof s.toolsSystemPrompt === 'string' && s.toolsSystemPrompt.trim()) ? s.toolsSystemPrompt : DEFAULT_TOOLS_PROMPT,
+        toVal: v => (!v.trim() || v.trim() === DEFAULT_TOOLS_PROMPT.trim()) ? '' : v },
+
+      // ── Misc ──────────────────────────────────────────────────────────────────
+      { key: 'pickerPreviewLines',     stId: 'scp-picker-lines',      spId: 'scp-sp-picker-lines',      type: 'input', toVal: v => parseInt(v) || 1 },
+      { key: 'pickerPreviewLastLines', stId: 'scp-picker-last-lines', spId: 'scp-sp-picker-last-lines', type: 'input', toVal: v => parseInt(v) || 0 },
+      { key: 'imageAnalysisMode',      stId: 'scp-image-mode',        spId: 'scp-sp-image-mode',        type: 'select' },
+  ];
+
+  // charEditFields
+  const _CE_FIELDS_DEF = [
+      { fk: 'tags',                      stId: 'scp-ce-tags',           spId: 'scp-sp-ce-tags',           ovId: 'scp-sp-ov-ce-tags' },
+      { fk: 'description',               stId: 'scp-ce-description',    spId: 'scp-sp-ce-description',    ovId: 'scp-sp-ov-ce-description' },
+      { fk: 'personality',               stId: 'scp-ce-personality',    spId: 'scp-sp-ce-personality',    ovId: 'scp-sp-ov-ce-personality' },
+      { fk: 'scenario',                  stId: 'scp-ce-scenario',       spId: 'scp-sp-ce-scenario',       ovId: 'scp-sp-ov-ce-scenario' },
+      { fk: 'first_mes',                 stId: 'scp-ce-first-mes',      spId: 'scp-sp-ce-first-mes',      ovId: 'scp-sp-ov-ce-first-mes' },
+      { fk: 'mes_example',               stId: 'scp-ce-mes-example',    spId: 'scp-sp-ce-mes-example',    ovId: 'scp-sp-ov-ce-mes-example' },
+      { fk: 'authors_note',              stId: 'scp-ce-authors-note',   spId: 'scp-sp-ce-authors-note',   ovId: 'scp-sp-ov-ce-authors-note' },
+      { fk: 'system_prompt',             stId: 'scp-ce-system-prompt',  spId: 'scp-sp-ce-system-prompt',  ovId: 'scp-sp-ov-ce-system-prompt' },
+      { fk: 'post_history_instructions', stId: 'scp-ce-post-history',   spId: 'scp-sp-ce-post-history',   ovId: 'scp-sp-ov-ce-post-history' },
+      { fk: 'alternate_greetings',       stId: 'scp-ce-alt-greetings',  spId: 'scp-sp-ce-alt-greetings',  ovId: 'scp-sp-ov-ce-alt-greetings', altGreetingPicker: true },
+      { fk: 'creator_notes',             stId: 'scp-ce-creator-notes',  spId: 'scp-sp-ce-creator-notes',  ovId: 'scp-sp-ov-ce-creator-notes' },
+  ];
+
+  // Mapping override keys to elements (for the override reset button)
+  const _OV_EL_MAP = {
+      contextDepth: ['scp-sp-ov-depth-slider', 'scp-sp-ov-depth-val'],
+      maxTokens: ['scp-sp-ov-max-tokens'],           localHistoryLimit: ['scp-sp-ov-history-limit'],
+      reasoningEffort: ['scp-sp-ov-reasoning-effort'],
+      reasoningTrimStrings: ['scp-sp-ov-reasoning-trim'], systemPrompt: ['scp-sp-ov-sysprompt'],
+      connectionSource: ['scp-sp-ov-conn-source'],   customUrl: ['scp-sp-ov-custom-url'],
+      customKey: ['scp-sp-ov-custom-key'],           customModel: ['scp-sp-ov-custom-model'],
+      connectionProfileId: ['scp-sp-ov-conn-profile'],
+      includeSystemPrompt: ['scp-sp-ov-include-sysprompt'], includeUserPersonality: ['scp-sp-ov-include-persona'],
+      includeAlternateSwipes: ['scp-sp-ov-include-alt-swipes'], includeActivePreset: ['scp-sp-ov-include-active-preset'],
+      applyRegexToContext: ['scp-sp-ov-apply-regex'],
+      charEditAIEnabled: ['scp-sp-ov-char-edit-enabled'], charEditPrompt: ['scp-sp-ov-char-edit-prompt'],
+      lorebookAIManageEnabled: ['scp-sp-ov-lb-ai-enabled'], lorebookManagePrompt: ['scp-sp-ov-lb-manage-prompt'],
+      lorebookAutoKeyword: ['scp-sp-ov-lb-auto-kw'], chatEditAIEnabled: ['scp-sp-ov-chat-edit-enabled'],
+      chatEditPrompt: ['scp-sp-ov-chat-edit-prompt'],
+      charField_tags: ['scp-sp-ov-ce-tags'],                 charField_description: ['scp-sp-ov-ce-description'],
+      charField_personality: ['scp-sp-ov-ce-personality'],   charField_scenario: ['scp-sp-ov-ce-scenario'],
+      charField_first_mes: ['scp-sp-ov-ce-first-mes'],       charField_mes_example: ['scp-sp-ov-ce-mes-example'],
+      charField_authors_note: ['scp-sp-ov-ce-authors-note'], charField_system_prompt: ['scp-sp-ov-ce-system-prompt'],
+      charField_post_history_instructions: ['scp-sp-ov-ce-post-history'],
+      charField_alternate_greetings: ['scp-sp-ov-ce-alt-greetings'],
+      charField_creator_notes: ['scp-sp-ov-ce-creator-notes'],
+      forceStreaming: [],
+  };
+
+  // Profile keys
+  const _PROFILE_KEYS = [
+      ..._SETTINGS_DEF.filter(d => d.profileKey).map(d => d.key),
+  ];
+
+  // ─── Configuration Profiles ───────────────────────────────────────────────────
+
+  let _profileSnapshot = null;
+
+  function _takeProfileSnapshot() {
+      const s = getSettings();
+      _profileSnapshot = {};
+      for (const k of _PROFILE_KEYS) _profileSnapshot[k] = JSON.stringify(s[k]);
+      _profileSnapshot._charEditFields = JSON.stringify(s.charEditFields || {});
+  }
+
+  function isConfigProfileDirty() {
+      if (!_profileSnapshot) return false;
+      const s = getSettings();
+      for (const k of _PROFILE_KEYS) { if (JSON.stringify(s[k]) !== _profileSnapshot[k]) return true; }
+      if (JSON.stringify(s.charEditFields || {}) !== _profileSnapshot._charEditFields) return true;
+      return false;
+  }
+
+  function _markDirty(type) {
+      if (type === 'config') state.configDirty = isConfigProfileDirty();
+      if (type === 'theme') state.themeDirty = isThemeDirty();
+      _updateDirtyDots();
+  }
+
+  function _clearDirty(type) {
+      if (type === 'config') { state.configDirty = false; _takeProfileSnapshot(); }
+      if (type === 'theme') state.themeDirty = false;
+      _updateDirtyDots();
+  }
+
+  function _updateDirtyDots() {
+      const dot = '<span class="scp-save-dirty-dot"></span>';
+      ['scp-profile-save', 'scp-sp-profile-save'].forEach(id => {
+          const btn = document.getElementById(id); if (!btn) return;
+          btn.querySelectorAll('.scp-save-dirty-dot').forEach(d => d.remove());
+          if (state.configDirty) btn.insertAdjacentHTML('beforeend', dot);
+      });
+      document.querySelectorAll('#scp-theme-save').forEach(btn => {
+          btn.querySelectorAll('.scp-save-dirty-dot').forEach(d => d.remove());
+          if (state.themeDirty) btn.insertAdjacentHTML('beforeend', dot);
+      });
+  }
+
+  function saveProfile(name) {
+      const s = getSettings(); const p = {};
+      for (const k of _PROFILE_KEYS) p[k] = s[k];
+      p.charEditFields = JSON.parse(JSON.stringify(s.charEditFields || {}));
+      s.profiles[name] = p; s.activeProfile = name; saveSettings();
+  }
+
+  function loadProfile(name) {
+      const s = getSettings(); const p = s.profiles[name]; if (!p) return;
+      for (const k of _PROFILE_KEYS) { if (p[k] !== undefined) s[k] = p[k]; }
+      if (p.charEditFields) s.charEditFields = JSON.parse(JSON.stringify(p.charEditFields));
+      s.activeProfile = name; saveSettings();
+      if (typeof updateSettingsUI === 'function') updateSettingsUI();
+      _takeProfileSnapshot(); state.configDirty = false; _updateDirtyDots();
+      _pruneMatchingOverrides();
+  }
+
+  function deleteProfile(name) {
+      const s = getSettings(); delete s.profiles[name];
+      if (s.activeProfile === name) s.activeProfile = '';
+      for (const k in s.profileBindings) { if (s.profileBindings[k] === name) delete s.profileBindings[k]; }
+      saveSettings();
+  }
+
+  function refreshProfilesDropdown() {
+      const sel = document.getElementById('scp-profile-select'); if (!sel) return;
+      const s = getSettings();
+      if (!Object.keys(s.profiles).length) {
+          s.profiles['Default'] = { systemPrompt: DEFAULT_SYSTEM_PROMPT, includeSystemPrompt: true, includeAuthorsNote: true, includeCharacterCard: true, includeUserPersonality: true, contextDepth: 15, localHistoryLimit: 50, connectionSource: 'default', connectionProfileId: '', maxTokens: 8200, applyRegexToContext: true };
+          s.activeProfile = 'Default'; saveSettings();
+      }
+      sel.innerHTML = ''; let hasActive = false;
+      for (const name of Object.keys(s.profiles)) {
+          const opt = document.createElement('option'); opt.value = name; opt.textContent = name;
+          if (name === s.activeProfile) { opt.selected = true; hasActive = true; }
+          sel.appendChild(opt);
+      }
+      if (!hasActive && Object.keys(s.profiles).length > 0) { loadProfile(Object.keys(s.profiles)[0]); sel.value = Object.keys(s.profiles)[0]; }
+      updateBindingSection();
+  }
+
+  function updateBindingSection() {
+      const sel = document.getElementById('scp-profile-select');
+      const section = document.getElementById('scp-binding-section');
+      if (!section) return;
+      section.style.display = sel?.value ? '' : 'none'; if (!sel?.value) return;
+      const s = getSettings(); const { charId, chatId } = getBindingKey();
+      document.getElementById('scp-bind-char')?.classList.toggle('active', s.profileBindings[`char_${charId}`] === sel.value);
+      document.getElementById('scp-bind-chat')?.classList.toggle('active', s.profileBindings[`chat_${charId}_${chatId}`] === sel.value);
+  }
+
+  function autoLoadBoundProfile() {
+      const s = getSettings(); const { charId, chatId } = getBindingKey();
+      const name = s.profileBindings[`chat_${charId}_${chatId}`] || s.profileBindings[`char_${charId}`];
+      if (name && s.profiles[name]) { loadProfile(name); const sel = document.getElementById('scp-profile-select'); if (sel) sel.value = name; }
+      else if (name && !s.profiles[name]) _dbgAdd('PROFILE_LOAD_BINDING_MISSING', { name });
+  }
+
+  async function updateProfilesList() {
+      const profSel = document.getElementById('scp-conn-profile'); if (!profSel) return;
+      const ctx = SillyTavern.getContext(); const s = getSettings(); let currentVal = s.connectionProfileId || '';
+      const service = ctx.ConnectionManagerRequestService;
+      let profiles = service?.getSupportedProfiles?.() ?? ctx.extensionSettings?.connectionManager?.profiles ?? [];
+      if (currentVal && !profiles.some(p => p.id === currentVal)) {
+          _dbgAdd('PROFILE_GHOST_CLEANUP', { removedId: currentVal });
+          s.connectionProfileId = ''; saveSettings(); currentVal = '';
+      }
+      if (service?.handleDropdown) { service.handleDropdown(profSel); if (currentVal && Array.from(profSel.options).some(o => o.value === currentVal)) profSel.value = currentVal; return; }
+      profSel.innerHTML = '<option value="">-- Select Profile --</option>';
+      profiles.forEach(p => { const o = document.createElement('option'); o.value = p.id; o.textContent = p.name; profSel.appendChild(o); });
+      if (Array.from(profSel.options).some(o => o.value === currentVal)) profSel.value = currentVal;
+  }
+
+  async function updateSPConnProfileList() {
+      const selIds = ['scp-sp-conn-profile', 'scp-sp-ov-conn-profile'];
+      const s = getSettings(); const eff = getEffectiveSettings();
+      const ctx = SillyTavern.getContext(); const service = ctx.ConnectionManagerRequestService;
+      let profiles = service?.getSupportedProfiles?.() ?? ctx.extensionSettings?.connectionManager?.profiles ?? [];
+      selIds.forEach(sid => {
+          const sel = document.getElementById(sid); if (!sel) return;
+          const isOv = sid === 'scp-sp-ov-conn-profile';
+          let targetVal = isOv ? (eff.connectionProfileId || '') : (s.connectionProfileId || '');
+          if (targetVal && !profiles.some(p => p.id === targetVal)) {
+              if (isOv) setSessionOverride('connectionProfileId', undefined); else { s.connectionProfileId = ''; saveSettings(); }
+              targetVal = '';
+          }
+          sel.innerHTML = '<option value="">-- Select Profile --</option>';
+          profiles.forEach(p => { const o = document.createElement('option'); o.value = p.id; o.textContent = p.name; sel.appendChild(o); });
+          if (Array.from(sel.options).some(o => o.value === targetVal)) sel.value = targetVal;
+      });
+  }
+
+  function refreshSPProfilesDropdown() {
+      const sel = document.getElementById('scp-sp-profile-select'); if (!sel) return;
+      const s = getSettings();
+      if (!Object.keys(s.profiles).length) {
+          s.profiles['Default'] = { systemPrompt: DEFAULT_SYSTEM_PROMPT, includeSystemPrompt: true, includeAuthorsNote: true, includeCharacterCard: true, includeUserPersonality: true, contextDepth: 15, localHistoryLimit: 50, connectionSource: 'default', connectionProfileId: '', maxTokens: 8200, applyRegexToContext: true };
+          s.activeProfile = 'Default'; saveSettings();
+      }
+      sel.innerHTML = '';
+      for (const name of Object.keys(s.profiles)) {
+          const opt = document.createElement('option'); opt.value = name; opt.textContent = name;
+          if (name === s.activeProfile) opt.selected = true;
+          sel.appendChild(opt);
+      }
+      updateSPBindingSection();
+  }
+
+  function updateSPBindingSection() {
+      const sel = document.getElementById('scp-sp-profile-select');
+      const section = document.getElementById('scp-sp-binding-section');
+      if (!section) return;
+      section.style.display = sel?.value ? '' : 'none'; if (!sel?.value) return;
+      const s = getSettings(); const { charId, chatId } = getBindingKey();
+      document.getElementById('scp-sp-bind-char')?.classList.toggle('active', s.profileBindings[`char_${charId}`] === sel.value);
+      document.getElementById('scp-sp-bind-chat')?.classList.toggle('active', s.profileBindings[`chat_${charId}_${chatId}`] === sel.value);
+  }
+
+  // ─── Theme Editor ─────────────────────────────────────────────────────────────
+
+  const _COLOR_KEYS = new Set(['bg','text','textMuted','accent','accentDim','accentBg','headerBg','toolbarBg','msgUserBg','msgAiBg','inputBg','codeBg','danger','success']);
+
+  function isThemeDirty() {
+      const s = getSettings(); const current = s.customTheme || {};
+      if (s.activeThemeProfile && s.savedThemes[s.activeThemeProfile]) {
+          const saved = s.savedThemes[s.activeThemeProfile];
+          return THEME_VAR_DEFS.some(def => (current[def.key] || '') !== (saved[def.key] || ''));
+      }
+      for (const preset of Object.values(THEME_PRESETS)) {
+          if (THEME_VAR_DEFS.every(def => (current[def.key] || '') === (preset[def.key] || ''))) return false;
+      }
+      return true;
+  }
+
+  function buildThemeEditor(containerOverride) {
+      const container = containerOverride || document.getElementById('scp-theme-section'); if (!container) return;
+      container.innerHTML = '';
+      const s = getSettings();
+      if (!s.savedThemes || !Object.keys(s.savedThemes).length) {
+          s.savedThemes = { 'Default': { ...THEME_PRESETS.default } }; s.activeThemeProfile = 'Default';
+          s.customTheme = { ...s.savedThemes['Default'] }; saveSettings();
+      }
+      const profileRow = document.createElement('div'); profileRow.className = 'scp-profile-bar'; profileRow.style.marginBottom = '12px';
+      profileRow.innerHTML = `
+        <select id="scp-theme-profile-select"></select>
+        <button class="scp-profile-icon-btn" id="scp-theme-save" title="Save current theme"><i class="fa-solid fa-floppy-disk"></i></button>
+        <button class="scp-profile-icon-btn" id="scp-theme-create" title="Create new theme"><i class="fa-solid fa-plus"></i></button>
+        <button class="scp-profile-icon-btn" id="scp-theme-duplicate" title="Duplicate theme"><i class="fa-solid fa-copy"></i></button>
+        <button class="scp-profile-icon-btn" id="scp-theme-rename" title="Rename theme"><i class="fa-solid fa-pen"></i></button>
+        <button class="scp-profile-icon-btn danger" id="scp-theme-delete" title="Delete theme"><i class="fa-solid fa-trash"></i></button>
+        <button class="scp-profile-icon-btn" id="scp-theme-export" title="Export theme"><i class="fa-solid fa-file-export"></i></button>
+        <button class="scp-profile-icon-btn" id="scp-theme-import" title="Import theme"><i class="fa-solid fa-file-import"></i></button>`;
+      container.appendChild(profileRow);
+      const sel = profileRow.querySelector('#scp-theme-profile-select');
+      const optGrpDefault = document.createElement('optgroup'); optGrpDefault.label = 'Default Presets';
+      for (const [key, preset] of Object.entries(THEME_PRESETS)) {
+          const opt = document.createElement('option'); opt.value = `__preset__${key}`; opt.textContent = preset.label; optGrpDefault.appendChild(opt);
+      }
+      sel.appendChild(optGrpDefault);
+      const userKeys = Object.keys(s.savedThemes);
+      if (userKeys.length) {
+          const optGrpCustom = document.createElement('optgroup'); optGrpCustom.label = 'Custom Themes';
+          for (const name of userKeys) {
+              const opt = document.createElement('option'); opt.value = name; opt.textContent = name;
+              if (name === s.activeThemeProfile) opt.selected = true;
+              optGrpCustom.appendChild(opt);
+          }
+          sel.appendChild(optGrpCustom);
+      }
+      if (!s.activeThemeProfile || !s.savedThemes[s.activeThemeProfile]) {
+          const matchKey = Object.keys(THEME_PRESETS).find(k => THEME_VAR_DEFS.every(d => (s.customTheme?.[d.key] || '') === (THEME_PRESETS[k][d.key] || '')));
+          if (matchKey) sel.value = `__preset__${matchKey}`;
+      }
+      sel.addEventListener('change', async () => {
+          const name = sel.value;
+          if (isThemeDirty()) {
+              const ok = await showCustomDialog({ type: 'confirm', title: 'Unsaved Changes', message: 'You have unsaved changes. Switch anyway?' });
+              if (!ok) { sel.value = s.activeThemeProfile ? s.activeThemeProfile : sel.value; return; }
+          }
+          const s2 = getSettings();
+          if (name.startsWith('__preset__')) {
+              s2.customTheme = { ...THEME_PRESETS[name.replace('__preset__', '')] }; s2.activeThemeProfile = '';
+          } else if (s2.savedThemes[name]) {
+              s2.customTheme = { ...s2.savedThemes[name] }; s2.activeThemeProfile = name;
+          }
+          saveSettings(); applyCustomTheme(s2.customTheme); buildThemeEditor(containerOverride);
+      });
+      profileRow.querySelector('#scp-theme-save').addEventListener('click', async () => {
+          const val = sel.value;
+          if (val.startsWith('__preset__')) {
+              const name = await showCustomDialog({ type: 'prompt', title: 'Save as Custom Theme', message: 'Name for your custom theme:', placeholder: 'My Theme' });
+              if (!name?.trim()) return;
+              const s2 = getSettings(); s2.savedThemes[name.trim()] = { ...s2.customTheme }; s2.activeThemeProfile = name.trim(); saveSettings(); buildThemeEditor(containerOverride); toastr.success(`Theme "${name.trim()}" saved`, EXT_DISPLAY); _clearDirty('theme');
+          } else if (val) {
+              const s2 = getSettings(); s2.savedThemes[val] = { ...s2.customTheme }; saveSettings(); toastr.success(`Theme "${val}" updated`, EXT_DISPLAY); _clearDirty('theme');
+          }
+      });
+      profileRow.querySelector('#scp-theme-create').addEventListener('click', async () => {
+          const name = await showCustomDialog({ type: 'prompt', title: 'New Theme', message: 'Enter name for new theme:', placeholder: 'My New Theme' });
+          if (!name?.trim()) return;
+          const s2 = getSettings(); s2.savedThemes[name.trim()] = { ...s2.customTheme }; s2.activeThemeProfile = name.trim(); saveSettings(); buildThemeEditor(containerOverride); toastr.success(`Created theme "${name.trim()}"`, EXT_DISPLAY);
+      });
+      profileRow.querySelector('#scp-theme-duplicate').addEventListener('click', async () => {
+          const val = sel.value; if (!val) return;
+          const baseTheme = val.startsWith('__preset__') ? THEME_PRESETS[val.replace('__preset__', '')] : s.savedThemes[val]; if (!baseTheme) return;
+          const defaultName = (val.startsWith('__preset__') ? THEME_PRESETS[val.replace('__preset__', '')].label : val) + ' (Copy)';
+          const name = await showCustomDialog({ type: 'prompt', title: 'Duplicate Theme', message: 'Name for the duplicated theme:', defaultValue: defaultName });
+          if (!name?.trim()) return;
+          const s2 = getSettings(); s2.savedThemes[name.trim()] = JSON.parse(JSON.stringify(baseTheme)); s2.activeThemeProfile = name.trim(); s2.customTheme = { ...s2.savedThemes[name.trim()] };
+          saveSettings(); applyCustomTheme(s2.customTheme); buildThemeEditor(containerOverride); toastr.success(`Theme duplicated as "${name.trim()}"`, EXT_DISPLAY);
+      });
+      profileRow.querySelector('#scp-theme-rename').addEventListener('click', async () => {
+          const val = sel.value; if (!val || val.startsWith('__preset__')) { toastr.info('Select a custom theme to rename.', EXT_DISPLAY); return; }
+          const newName = await showCustomDialog({ type: 'prompt', title: 'Rename Theme', message: 'Enter new name:', defaultValue: val });
+          if (!newName?.trim() || newName.trim() === val) return;
+          const s2 = getSettings(); s2.savedThemes[newName.trim()] = s2.savedThemes[val]; delete s2.savedThemes[val]; s2.activeThemeProfile = newName.trim(); saveSettings(); buildThemeEditor(containerOverride); toastr.success('Theme renamed.', EXT_DISPLAY);
+      });
+      profileRow.querySelector('#scp-theme-delete').addEventListener('click', async () => {
+          const val = sel.value; if (!val || val.startsWith('__preset__')) { toastr.info('Select a custom theme to delete.', EXT_DISPLAY); return; }
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Theme', message: `Delete "${val}"?` }); if (!ok) return;
+          const s2 = getSettings(); delete s2.savedThemes[val]; s2.activeThemeProfile = Object.keys(s2.savedThemes)[0] || '';
+          s2.customTheme = s2.activeThemeProfile ? { ...s2.savedThemes[s2.activeThemeProfile] } : { ...THEME_PRESETS.default };
+          saveSettings(); applyCustomTheme(s2.customTheme); buildThemeEditor(containerOverride); toastr.success('Deleted.', EXT_DISPLAY);
+      });
+      profileRow.querySelector('#scp-theme-export').addEventListener('click', () => {
+          const s2 = getSettings(); const val = sel.value;
+          const rawName = val.startsWith('__preset__') ? val.replace('__preset__', '') : (val || 'custom');
+          const blob = new Blob([JSON.stringify({ name: rawName, version: 1, theme: s2.customTheme }, null, 2)], { type: 'application/json' });
+          const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `st-copilot-theme-${rawName.replace(/[^a-z0-9]/gi, '_')}.json`; a.click(); URL.revokeObjectURL(a.href);
+      });
+      profileRow.querySelector('#scp-theme-import').addEventListener('click', () => {
+          const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.json';
+          inp.onchange = async () => {
+              const file = inp.files?.[0]; if (!file) return;
+              try {
+                  const data = JSON.parse(await file.text()); const imported = data.theme || data;
+                  if (typeof imported !== 'object' || Array.isArray(imported)) throw new Error('Invalid format');
+                  const themeName = (data.name && typeof data.name === 'string') ? data.name : file.name.replace(/\.json$/i, '');
+                  const s2 = getSettings(); s2.savedThemes[themeName] = { ...THEME_PRESETS.default, ...imported }; s2.activeThemeProfile = themeName; s2.customTheme = { ...s2.savedThemes[themeName] };
+                  saveSettings(); applyCustomTheme(s2.customTheme); buildThemeEditor(containerOverride); toastr.success(`Theme "${escHtml(themeName)}" imported.`, EXT_DISPLAY);
+              } catch (e) { toastr.error('Invalid theme file.', EXT_DISPLAY); }
+          };
+          inp.click();
+      });
+      const grid = document.createElement('div'); grid.className = 'scp-theme-var-grid';
+      const windowEl = document.getElementById('scp-window');
+      for (const def of THEME_VAR_DEFS) {
+          const item = document.createElement('div'); item.className = 'scp-theme-var-item';
+          const label = document.createElement('div'); label.className = 'scp-theme-var-label'; label.textContent = def.label;
+          const wrap = document.createElement('div'); wrap.className = 'scp-theme-var-wrap';
+          const isColorKey = _COLOR_KEYS.has(def.key); const isFontKey = def.key === 'font' || def.key === 'fontSize';
+          const preview = document.createElement('div'); preview.className = 'scp-theme-var-preview';
+          let curVal = s.customTheme?.[def.key] ?? '';
+          if (def.key === 'fontSize' && /^\d+$/.test(curVal)) curVal += 'px';
+          if (isColorKey) { preview.style.background = curVal; preview.style.display = curVal ? '' : 'none'; preview.classList.add('scp-color-clickable'); }
+          else { preview.style.display = 'none'; }
+          const input = document.createElement('input'); input.type = 'text'; input.className = 'scp-theme-var-input'; input.value = curVal; input.placeholder = def.hint; input.dataset.key = def.key;
+          const cssVar = THEME_CSS_MAP[def.key];
+          const getDefaultVal = () => {
+              const ss = getSettings();
+              if (ss.activeThemeProfile && ss.savedThemes?.[ss.activeThemeProfile]) return ss.savedThemes[ss.activeThemeProfile][def.key] ?? '';
+              const selEl = container.querySelector('#scp-theme-profile-select'); const selVal = selEl?.value || '';
+              if (selVal.startsWith('__preset__')) return (THEME_PRESETS[selVal.replace('__preset__', '')] || THEME_PRESETS.default)[def.key] ?? '';
+              return THEME_PRESETS.default[def.key] ?? '';
+          };
+          const resetBtn = document.createElement('button'); resetBtn.className = 'scp-theme-var-reset'; resetBtn.title = 'Reset to profile default'; resetBtn.textContent = '↺';
+          const updateResetState = val => { resetBtn.disabled = !val || val === getDefaultVal(); };
+          updateResetState(curVal);
+          let _fontDebounce = null;
+          const applyVal = val => {
+              const s2 = getSettings(); if (!s2.customTheme) s2.customTheme = {};
+              s2.customTheme[def.key] = val; saveSettings(); _markDirty('theme');
+              document.querySelectorAll(`input.scp-theme-var-input[data-key="${def.key}"]`).forEach(inp => { if (inp.value !== val) inp.value = val; });
+              if (isColorKey) {
+                  if (cssVar) [windowEl, document.getElementById('scp-lb-overlay'), document.getElementById('scp-diff-modal')].filter(Boolean).forEach(t => t.style.setProperty(cssVar, val));
+                  preview.style.background = val; preview.style.display = val ? '' : 'none';
+              } else if (isFontKey) {
+                  clearTimeout(_fontDebounce);
+                  _fontDebounce = setTimeout(() => {
+                      let fVal = val.trim(); if (def.key === 'fontSize' && /^\d+$/.test(fVal)) fVal += 'px';
+                      const targets = [windowEl, document.getElementById('scp-lb-overlay'), document.getElementById('scp-diff-modal'), document.getElementById('scp-settings-overlay'), document.getElementById('scp-picker-overlay')].filter(Boolean);
+                      targets.forEach(t => { if (fVal) { t.style.setProperty(cssVar, fVal); if (def.key === 'fontSize') t.style.fontSize = fVal; } else { t.style.removeProperty(cssVar); if (def.key === 'fontSize') t.style.fontSize = ''; } });
+                  }, 600);
+              } else {
+                  if (cssVar) [windowEl, document.getElementById('scp-lb-overlay'), document.getElementById('scp-diff-modal')].filter(Boolean).forEach(t => t.style.setProperty(cssVar, val));
+              }
+              updateResetState(val);
+          };
+          input.addEventListener('input', () => applyVal(input.value));
+          resetBtn.addEventListener('click', () => applyVal(getDefaultVal() || ''));
+          if (isColorKey) preview.addEventListener('click', () => showColorPicker(preview, input.value || '#7c6dfa', val => applyVal(val)));
+          wrap.appendChild(preview); wrap.appendChild(input); wrap.appendChild(resetBtn);
+          item.appendChild(label); item.appendChild(wrap); grid.appendChild(item);
+      }
+      container.appendChild(grid);
+  }
+
+  // ─── Settings Engine ──────────────────────────────────────────────────────────
+
+  function _syncReasoningQuickSelector() {
+      const q = document.getElementById('scp-reasoning-effort-quick');
+      if (!q) return;
+      const eff = getEffectiveSettings();
+      q.value = eff.reasoningEffort || 'follow_st';
+      q.classList.toggle('scp-overridden', 'reasoningEffort' in getSessionOverrides());
+  }
+
+  function _applyConnectionSourceVisibility(val) {
+      [['scp-profile-group', 'scp-custom-profile-group', 'scp-reasoning-budget-group'],
+       ['scp-sp-global-profile-group', 'scp-sp-custom-profile-group', 'scp-sp-reasoning-budget-group']].forEach(([pId, cId, bId]) => {
+          const pEl = document.getElementById(pId); const cEl = document.getElementById(cId); const bEl = document.getElementById(bId);
+          if (pEl) pEl.style.display = val === 'profile' ? '' : 'none';
+          if (cEl) cEl.style.display = val === 'custom' ? '' : 'none';
+          if (bEl) bEl.style.display = val === 'custom' ? '' : 'none';
+      });
+      if (val === 'profile') updateSPConnProfileList();
+  }
+
+  function _pruneMatchingOverrides() {
+      const s = getSettings(); const bucket = getChatBucket(); let changed = false;
+      
+      if (bucket && bucket.sessions) {
+          bucket.sessions.forEach(sess => {
+              if (!sess.overrides) return;
+              for (const key of Object.keys(sess.overrides)) {
+                  const globalVal = key.startsWith('charField_') ? (s.charEditFields || {})[key.replace('charField_', '')] !== false : s[key];
+                  const isEqual = typeof globalVal === 'boolean' ? sess.overrides[key] === globalVal : String(sess.overrides[key]) === String(globalVal);
+                  if (isEqual) { delete sess.overrides[key]; changed = true; }
+              }
+          });
+          if (changed) { saveSessionsToMetadata(); updateSessionOverrideIndicator(); }
+      }
+
+      let charChanged = false;
+      if (s.charMgrFieldOverrides) {
+          for (const charId of Object.keys(s.charMgrFieldOverrides)) {
+              const ovs = s.charMgrFieldOverrides[charId];
+              for (const key of Object.keys(ovs)) {
+                  const globalVal = (s.charEditFields || {})[key] !== false;
+                  if (ovs[key] === globalVal) {
+                      delete ovs[key];
+                      charChanged = true;
+                  }
+              }
+              if (Object.keys(ovs).length === 0) {
+                  delete s.charMgrFieldOverrides[charId];
+              }
+          }
+      }
+      if (charChanged) saveSettings();
+      
+      document.querySelectorAll('.scp-char-ov-row').forEach(row => {
+          if (typeof row._refreshOverride === 'function') row._refreshOverride();
+      });
+  }
+
+  function _readFromSettings(def) {
+      const s = getSettings();
+      return def.fromSetting ? def.fromSetting(s) : s[def.key];
+  }
+
+  function _writeToEl(el, def, val) {
+      if (!el) return;
+      if (def.type === 'checkbox') el.checked = !!val;
+      else el.value = val ?? '';
+  }
+
+  function _bindSetting(def) {
+      const stEl = def.stId ? document.getElementById(def.stId) : null;
+      const spEl = def.spId ? document.getElementById(def.spId) : null;
+      if (!stEl && !spEl) return;
+
+      const apply = raw => {
+          const val = def.toVal ? def.toVal(raw) : raw;
+          getSettings()[def.key] = val; saveSettings();
+          _markDirty('config'); _pruneMatchingOverrides();
+          if (def.onChange) def.onChange(val, getSettings());
+          if (def.updCtx) updateMsgCount(getCurrentSession());
+      };
+
+      if (def.type === 'slider') {
+          const setDisplayVal = (valId, v) => { const el = document.getElementById(valId); if (el) el.textContent = def.valFmt ? def.valFmt(v) : String(v); };
+          stEl?.addEventListener('input', () => setDisplayVal(def.stValId, stEl.value));
+          spEl?.addEventListener('input', () => setDisplayVal(def.spValId, spEl.value));
+          stEl?.addEventListener('change', () => {
+              const v = def.toVal ? def.toVal(stEl.value) : stEl.value;
+              _writeToEl(spEl, def, v); setDisplayVal(def.stValId, v); setDisplayVal(def.spValId, v); apply(stEl.value);
+          });
+          spEl?.addEventListener('change', () => {
+              const v = def.toVal ? def.toVal(spEl.value) : spEl.value;
+              _writeToEl(stEl, def, v); setDisplayVal(def.stValId, v); setDisplayVal(def.spValId, v); apply(spEl.value);
+          });
+      } else {
+          const ev = (def.type === 'input' || def.type === 'textarea') ? 'input' : 'change';
+          stEl?.addEventListener(ev, () => { const raw = def.type === 'checkbox' ? stEl.checked : stEl.value; _writeToEl(spEl, def, raw); apply(raw); });
+          spEl?.addEventListener(ev, () => { const raw = def.type === 'checkbox' ? spEl.checked : spEl.value; _writeToEl(stEl, def, raw); apply(raw); });
+      }
+  }
+
+  function _bindCeField(ceDef) {
+      const stEl = document.getElementById(ceDef.stId);
+      const spEl = document.getElementById(ceDef.spId);
+      const apply = val => {
+          const s = getSettings(); if (!s.charEditFields) s.charEditFields = {};
+          s.charEditFields[ceDef.fk] = val; saveSettings(); _markDirty('config'); _pruneMatchingOverrides();
+          updateMsgCount(getCurrentSession());
+          if (ceDef.altGreetingPicker) {
+              ['scp-ce-alt-greetings-picker', 'scp-sp-ce-alt-greetings-picker'].forEach(id => { const el = document.getElementById(id); if (el) el.style.display = val ? '' : 'none'; });
+              Promise.resolve().then(function () { return featureCharacterUi; }).then(m => m.refreshAltGreetingsPickers());
+          }
+      };
+      stEl?.addEventListener('change', () => { if (spEl) spEl.checked = stEl.checked; apply(stEl.checked); });
+      spEl?.addEventListener('change', () => { if (stEl) stEl.checked = spEl.checked; apply(spEl.checked); });
+  }
+
+  function _bindAllSettings() {
+      _SETTINGS_DEF.forEach(_bindSetting);
+      _CE_FIELDS_DEF.forEach(_bindCeField);
+  }
+
+  function _syncOvToGlobal(key, newVal) {
+      const s = getSettings();
+      const globalVal = key.startsWith('charField_') ? (s.charEditFields || {})[key.replace('charField_', '')] !== false : s[key];
+      const isDefault = (newVal === undefined || newVal === null) ? true
+          : (typeof globalVal === 'boolean' ? newVal === globalVal : String(newVal) === String(globalVal));
+      setSessionOverride(key, isDefault ? undefined : newVal);
+      updateSPOverrideIndicators();
+      updateMsgCount(getCurrentSession());
+  }
+
+  function _resetOvElToEffective(key) {
+      const eff = getEffectiveSettings();
+      (_OV_EL_MAP[key] || []).forEach(id => {
+          const el = document.getElementById(id); if (!el) return;
+          if (id.endsWith('-depth-val') || (id.endsWith('-val') && !id.endsWith('slider'))) {
+              el.textContent = eff.contextDepth ?? 15; return;
+          }
+          if (el.type === 'checkbox') {
+              el.checked = key.startsWith('charField_') ? (getSettings().charEditFields || {})[key.replace('charField_', '')] !== false : !!eff[key];
+          } else if (el.type === 'range') {
+              el.value = eff[key] ?? 15;
+          } else {
+              el.value = eff[key] ?? '';
+          }
+      });
+      if (key === 'connectionSource') {
+          const val = eff.connectionSource ?? 'default';
+          const pg = document.getElementById('scp-sp-ov-profile-group'); const cg = document.getElementById('scp-sp-ov-custom-profile-group');
+          if (pg) pg.style.display = val === 'profile' ? '' : 'none';
+          if (cg) cg.style.display = val === 'custom' ? '' : 'none';
+      }
+      if (key === 'forceStreaming') {
+          const val = eff.forceStreaming === true ? 'on' : (eff.forceStreaming === false ? 'auto' : (eff.forceStreaming || 'auto'));
+          document.querySelectorAll('.scp-ov-stream-btn').forEach(b => {
+              const active = b.dataset.stream === val; b.classList.toggle('active', active);
+              b.style.color = active ? 'var(--scp-accent)' : ''; b.style.borderColor = active ? 'var(--scp-accent-dim)' : ''; b.style.background = active ? 'var(--scp-accent-bg)' : '';
+          });
+      }
+  }
+
+  // ─── UI Sync ──────────────────────────────────────────────────────────────────
+
+  function syncOverlayUI(key, val) {
+      const def = _SETTINGS_DEF.find(d => d.key === key);
+      if (def?.spId) {
+          _writeToEl(document.getElementById(def.spId), def, val);
+          if (def.type === 'slider' && def.spValId) { const el = document.getElementById(def.spValId); if (el) el.textContent = def.valFmt ? def.valFmt(val) : String(val ?? ''); }
+      }
+      if (key === 'forceStreaming') {
+          const sv = val === true ? 'on' : (val === false ? 'auto' : (val || 'auto'));
+          document.querySelectorAll('.scp-stream-btn:not(.scp-ov-stream-btn)').forEach(b => b.classList.toggle('active', b.dataset.stream === sv));
+          if (!('forceStreaming' in getSessionOverrides())) document.querySelectorAll('.scp-ov-stream-btn').forEach(b => b.classList.toggle('active', b.dataset.stream === sv));
+          return;
+      }
+      if (key === 'connectionSource') { _applyConnectionSourceVisibility(val); return; }
+      if (key === 'contextDepth') { const dv = document.getElementById('scp-sp-depth-val'); if (dv) dv.textContent = val ?? 15; }
+      if (key in getSessionOverrides()) return;
+      if (key.startsWith('charField_')) {
+          const ceDef = _CE_FIELDS_DEF.find(d => d.fk === key.replace('charField_', ''));
+          if (ceDef) { const el = document.getElementById(ceDef.ovId); if (el) el.checked = !!val; }
+          return;
+      }
+      if (_OV_EL_MAP[key]) _resetOvElToEffective(key);
+  }
+
+  function updateSettingsUI() {
+      const s = getSettings();
+      for (const def of _SETTINGS_DEF) {
+          const val = _readFromSettings(def);
+          if (def.stId) _writeToEl(document.getElementById(def.stId), def, val);
+          if (def.spId) _writeToEl(document.getElementById(def.spId), def, val);
+          if (def.type === 'slider') {
+              const fmt = def.valFmt ? def.valFmt(val) : String(val ?? '');
+              [def.stValId, def.spValId].forEach(id => { if (!id) return; const el = document.getElementById(id); if (el) el.textContent = fmt; });
+          }
+      }
+      for (const ceDef of _CE_FIELDS_DEF) {
+          const val = (s.charEditFields || {})[ceDef.fk] !== false;
+          if (ceDef.stId) { const el = document.getElementById(ceDef.stId); if (el) el.checked = val; }
+          if (ceDef.spId) { const el = document.getElementById(ceDef.spId); if (el) el.checked = val; }
+      }
+      const fsVal = s.forceStreaming === true ? 'on' : (s.forceStreaming === false ? 'auto' : (s.forceStreaming || 'auto'));
+      document.querySelectorAll('#scp-st-stream-auto, #scp-st-stream-on, #scp-st-stream-off').forEach(b => {
+          const active = b.dataset.stream === fsVal; b.classList.toggle('active', active);
+          b.style.color = active ? 'var(--SmartThemeQuoteColor,#a99bfb)' : ''; b.style.borderColor = active ? 'rgba(124,109,250,0.5)' : ''; b.style.background = active ? 'rgba(124,109,250,0.12)' : '';
+      });
+      _applyConnectionSourceVisibility(s.connectionSource ?? 'default');
+      _syncReasoningQuickSelector();
+      const agPicker = document.getElementById('scp-ce-alt-greetings-picker');
+      if (agPicker) agPicker.style.display = s.charEditFields?.alternate_greetings ? '' : 'none';
+      refreshProfilesDropdown(); buildThemeEditor();
+      Promise.resolve().then(function () { return uiWindow; }).then(m => m._setupBgUpload('scp-bg-upload-btn', 'scp-bg-url', () => _syncBgToOverlay()));
+      Promise.resolve().then(function () { return uiWidgets; }).then(m => m.buildSoundSettingsUI(document.getElementById('scp-sound-settings')));
+      Promise.resolve().then(function () { return featureCharacterUi; }).then(m => m.refreshAltGreetingsPickers());
+  }
+
+  function syncSPFromSettings() {
+      const s = getSettings(); const ov = getSessionOverrides(); const eff = getEffectiveSettings();
+      Promise.resolve().then(function () { return uiChat; }).then(m => { if (m.updateDepthSlidersMax) m.updateDepthSlidersMax(); });
+
+      for (const def of _SETTINGS_DEF) {
+          if (!def.spId) continue;
+          const val = _readFromSettings(def);
+          _writeToEl(document.getElementById(def.spId), def, val);
+          if (def.type === 'slider' && def.spValId) { const el = document.getElementById(def.spValId); if (el) el.textContent = def.valFmt ? def.valFmt(val) : String(val ?? ''); }
+      }
+      for (const ceDef of _CE_FIELDS_DEF) {
+          const val = (s.charEditFields || {})[ceDef.fk] !== false;
+          const el = document.getElementById(ceDef.spId); if (el) el.checked = val;
+      }
+
+      const streamVal = s.forceStreaming === true ? 'on' : (s.forceStreaming === false ? 'auto' : (s.forceStreaming || 'auto'));
+      document.querySelectorAll('.scp-stream-btn:not(.scp-ov-stream-btn)').forEach(b => { b.classList.toggle('active', b.dataset.stream === streamVal); b.style.color = ''; b.style.borderColor = ''; b.style.background = ''; });
+      _applyConnectionSourceVisibility(s.connectionSource ?? 'default');
+      refreshSPProfilesDropdown(); updateSPConnProfileList();
+
+      // ── Session Override UI ──
+      const g  = (id, val) => { const el = document.getElementById(id); if (el) el.value = val ?? ''; };
+      const gC = (id, val) => { const el = document.getElementById(id); if (el) el.checked = !!val; };
+
+      const ovDs = document.getElementById('scp-sp-ov-depth-slider'); const ovDv = document.getElementById('scp-sp-ov-depth-val');
+      if (ovDs) ovDs.value = eff.contextDepth ?? 15; if (ovDv) ovDv.textContent = eff.contextDepth ?? 15;
+
+      g('scp-sp-ov-conn-source', eff.connectionSource ?? 'default');
+      const ovPg = document.getElementById('scp-sp-ov-profile-group'); const ovCus = document.getElementById('scp-sp-ov-custom-profile-group');
+      if (ovPg) ovPg.style.display = eff.connectionSource === 'profile' ? '' : 'none';
+      if (ovCus) ovCus.style.display = eff.connectionSource === 'custom' ? '' : 'none';
+      g('scp-sp-ov-conn-profile', eff.connectionProfileId ?? '');
+      g('scp-sp-ov-reasoning-effort', eff.reasoningEffort || 'follow_st');
+
+      const ovi = (id, key) => { const el = document.getElementById(id); if (el) el.value = key in ov ? (ov[key] ?? '') : ''; };
+      ovi('scp-sp-ov-custom-url', 'customUrl'); ovi('scp-sp-ov-custom-key', 'customKey'); ovi('scp-sp-ov-custom-model', 'customModel');
+      ovi('scp-sp-ov-max-tokens', 'maxTokens'); ovi('scp-sp-ov-history-limit', 'localHistoryLimit');
+      ovi('scp-sp-ov-reasoning-trim', 'reasoningTrimStrings'); ovi('scp-sp-ov-sysprompt', 'systemPrompt');
+      ovi('scp-sp-ov-char-edit-prompt', 'charEditPrompt'); ovi('scp-sp-ov-lb-manage-prompt', 'lorebookManagePrompt'); ovi('scp-sp-ov-chat-edit-prompt', 'chatEditPrompt');
+
+      gC('scp-sp-ov-include-sysprompt', eff.includeSystemPrompt); gC('scp-sp-ov-include-persona', eff.includeUserPersonality);
+      gC('scp-sp-ov-include-alt-swipes', eff.includeAlternateSwipes); gC('scp-sp-ov-include-active-preset', eff.includeActivePreset); gC('scp-sp-ov-apply-regex', eff.applyRegexToContext);
+      gC('scp-sp-ov-char-edit-enabled',  'charEditAIEnabled'        in ov ? ov.charEditAIEnabled        : s.charEditAIEnabled);
+      gC('scp-sp-ov-lb-ai-enabled',      'lorebookAIManageEnabled'  in ov ? ov.lorebookAIManageEnabled  : s.lorebookAIManageEnabled);
+      gC('scp-sp-ov-chat-edit-enabled',  'chatEditAIEnabled'        in ov ? ov.chatEditAIEnabled        : s.chatEditAIEnabled);
+      gC('scp-sp-ov-lb-auto-kw',         'lorebookAutoKeyword'      in ov ? ov.lorebookAutoKeyword      : s.lorebookAutoKeyword);
+
+      const ovStreamVal = eff.forceStreaming === true ? 'on' : (eff.forceStreaming === false ? 'auto' : (eff.forceStreaming || 'auto'));
+      document.querySelectorAll('.scp-ov-stream-btn').forEach(b => {
+          const active = b.dataset.stream === ovStreamVal; b.classList.toggle('active', active);
+          b.style.color = active ? 'var(--scp-accent)' : ''; b.style.borderColor = active ? 'var(--scp-accent-dim)' : ''; b.style.background = active ? 'var(--scp-accent-bg)' : '';
+      });
+      for (const ceDef of _CE_FIELDS_DEF) {
+          const ovKey = 'charField_' + ceDef.fk;
+          const val = ovKey in ov ? !!ov[ovKey] : (s.charEditFields || {})[ceDef.fk] !== false;
+          const el = document.getElementById(ceDef.ovId); if (el) el.checked = val;
+      }
+      const altGrOvEl = document.getElementById('scp-sp-ov-ce-alt-greetings');
+      if (altGrOvEl) {
+          const picker = document.getElementById('scp-sp-ov-ce-alt-greetings-picker');
+          if (picker) picker.style.display = altGrOvEl.checked ? '' : 'none';
+          Promise.resolve().then(function () { return featureCharacterUi; }).then(m => m.refreshAltGreetingsPickers());
+      }
+      updateSPOverrideIndicators();
+      _syncReasoningQuickSelector();
+      buildThemeEditor(document.getElementById('scp-sp-theme-section'));
+      buildBackgroundSettingsUI(document.getElementById('scp-sp-bg-settings'));
+      Promise.resolve().then(function () { return featureMemory; }).then(m => m.updateMemoryDot());
+  }
+
+  const _revealedOverrideKeys = new Set();
+
+  function _refreshActiveOverrideRows() {
+      const ov = getSessionOverrides();
+      const activeKeys = new Set([...Object.keys(ov), ..._revealedOverrideKeys]);
+      if (activeKeys.has('connectionSource')) {
+          const eff = getEffectiveSettings();
+          if (eff.connectionSource === 'profile') activeKeys.add('connectionProfileId');
+          if (eff.connectionSource === 'custom') {
+              activeKeys.add('customUrl');
+              activeKeys.add('customKey');
+              activeKeys.add('customModel');
+          }
+      }
+
+      let visibleCount = 0;
+      document.querySelectorAll('#scp-sp-ov-active-container .scp-ov-item[data-ov-row]').forEach(row => {
+          const rowKeys = String(row.dataset.ovRow || '').split(',').map(s => s.trim()).filter(Boolean);
+          const show = rowKeys.some(k => activeKeys.has(k));
+          row.style.display = show ? '' : 'none';
+          if (show) visibleCount++;
+      });
+
+      const emptyEl = document.getElementById('scp-sp-ov-empty');
+      if (emptyEl) emptyEl.style.display = visibleCount === 0 ? '' : 'none';
+  }
+
+  function updateSPOverrideIndicators() {
+      const ov = getSessionOverrides();
+      document.querySelectorAll('.scp-sp-ov-label[data-ovkey]').forEach(l => l.classList.toggle('has-override', l.dataset.ovkey in ov));
+      document.querySelectorAll('.scp-sp-ov-clear[data-ovkey]').forEach(btn => {
+          const active = btn.dataset.ovkey in ov; btn.classList.toggle('active', active); btn.disabled = !active;
+      });
+      _refreshActiveOverrideRows();
+  }
+
+  function updateSessionOverrideIndicator() {
+      const has = hasSessionOverrides();
+      const dot = document.getElementById('scp-sp-override-dot'); if (dot) dot.style.display = has ? '' : 'none';
+      const gearDot = document.getElementById('scp-gear-ov-dot'); if (gearDot) gearDot.style.display = has ? '' : 'none';
+      document.getElementById('scp-ext-settings-btn')?.classList.toggle('scp-has-overrides', has);
+      updateSPOverrideIndicators();
+      _syncReasoningQuickSelector();
+      const info = document.getElementById('scp-sp-footer-info');
+      if (info) { const count = Object.keys(getSessionOverrides()).length; info.textContent = count ? `${count} session override${count !== 1 ? 's' : ''} active` : ''; }
+      const ov = getSessionOverrides(); const hasDepthOv = 'contextDepth' in ov;
+      document.getElementById('scp-depth-slider')?.classList.toggle('scp-slider-overridden', hasDepthOv);
+      document.getElementById('scp-depth-val')?.classList.toggle('scp-depth-val-overridden', hasDepthOv);
+  }
+
+  // ─── Panel Open/Close ─────────────────────────────────────────────────────────
+
+  function openSettingsPanel(initialTab = 'general') {
+      const overlay = document.getElementById('scp-settings-overlay'); if (!overlay) return;
+      _revealedOverrideKeys.clear();
+      Promise.resolve().then(function () { return uiWindow; }).then(m => m.applyCustomTheme(getSettings().customTheme || THEME_PRESETS.default));
+      syncSPFromSettings(); buildThemeEditor(document.getElementById('scp-sp-theme-section')); _updateDirtyDots();
+      Promise.resolve().then(function () { return uiWidgets; }).then(mod => {
+          mod.buildSoundSettingsUI(document.getElementById('scp-sp-sound-settings'));
+          buildQPSettingsUI(document.getElementById('scp-sp-qp-container'));
+          mod.buildQPSetManager(document.getElementById('scp-sp-qp-set-manager'), () => buildQPSettingsUI(document.getElementById('scp-sp-qp-container')));
+          const mkPresetMgr = (containerId, getTextId, dictKey) => mod.buildPromptPresetManager(
+              document.getElementById(containerId),
+              () => document.getElementById(getTextId)?.value || '',
+              text => { const ta = document.getElementById(getTextId); if (ta) { ta.value = text; ta.dispatchEvent(new Event('input', { bubbles: true })); } },
+              dictKey
+          );
+          mkPresetMgr('scp-sp-prompt-preset-manager',      'scp-sp-ov-sysprompt',       undefined);
+          mkPresetMgr('scp-sp-ov-char-preset-manager',     'scp-sp-ov-char-edit-prompt', 'charEditPromptPresets');
+          mkPresetMgr('scp-sp-ov-lb-preset-manager',       'scp-sp-ov-lb-manage-prompt', 'lbEditPromptPresets');
+          mkPresetMgr('scp-sp-ov-chat-preset-manager',     'scp-sp-ov-chat-edit-prompt', 'chatEditPromptPresets');
+      }).catch(() => {});
+      Promise.resolve().then(function () { return featureCharacterUi; }).then(m => m.refreshAltGreetingsPickers());
+
+      const searchInp = document.getElementById('scp-sp-search');
+      if (searchInp) { searchInp.value = ''; _applySettingsSearch(''); }
+
+      const targetTab = initialTab === 'global' ? 'general' : (initialTab || 'general');
+      overlay.style.display = 'flex'; updateSessionOverrideIndicator();
+      bringWindowToFront();
+      Promise.resolve().then(function () { return featureMemory; }).then(m => m.updateMemoryDot());
+      overlay.querySelectorAll('.scp-sp-tab').forEach(t => t.classList.toggle('active', t.dataset.sptab === targetTab));
+      overlay.querySelectorAll('.scp-sp-tab-pane').forEach(p => { p.style.display = p.id === `scp-sp-pane-${targetTab}` ? '' : 'none'; });
+      if (targetTab === 'memory') Promise.resolve().then(function () { return featureMemory; }).then(m => m.setupMemorySettingsUI());
+      if (targetTab === 'tools') Promise.resolve().then(function () { return featureToolsUi; }).then(m => m.setupToolsSettingsUI());
+      if (targetTab === 'stats') Promise.resolve().then(function () { return featureStats; }).then(m => { const c = document.getElementById('scp-sp-stats-container'); if (c) m.renderStatsPane(c); });
+  }
+
+  function _applySettingsSearch(query) {
+      const overlay = document.getElementById('scp-settings-overlay');
+      const body = document.getElementById('scp-sp-body');
+      const emptyEl = document.getElementById('scp-sp-search-empty');
+      const clearBtn = document.getElementById('scp-sp-search-clear');
+      if (!overlay || !body) return;
+
+      const q = String(query || '').trim().toLowerCase();
+      if (clearBtn) clearBtn.style.display = q ? '' : 'none';
+
+      const panes = Array.from(overlay.querySelectorAll('.scp-sp-tab-pane'));
+      if (!q) {
+          body.classList.remove('scp-sp-searching');
+          if (emptyEl) emptyEl.style.display = 'none';
+          const activeTab = overlay.querySelector('.scp-sp-tab.active')?.dataset.sptab || 'general';
+          panes.forEach(p => {
+              p.style.display = p.id === `scp-sp-pane-${activeTab}` ? '' : 'none';
+              p.querySelectorAll('.scp-sp-group').forEach(g => { g.style.display = ''; });
+              p.querySelectorAll('.scp-prompt-drawer').forEach(d => { d.style.display = ''; });
+          });
+          _refreshActiveOverrideRows();
+          return;
+      }
+
+      body.classList.add('scp-sp-searching');
+      let matchedGroups = 0;
+
+      panes.forEach(p => {
+          if (p.id === 'scp-sp-pane-stats' || p.id === 'scp-sp-pane-session') {
+              p.style.display = 'none';
+              return;
+          }
+          const groups = Array.from(p.querySelectorAll('.scp-sp-group'));
+          let paneHits = 0;
+          groups.forEach(g => {
+              const hay = `${p.dataset.catLabel || ''} ${g.textContent || ''}`.toLowerCase();
+              const hit = hay.includes(q);
+              g.style.display = hit ? '' : 'none';
+              if (hit) {
+                  paneHits++;
+                  matchedGroups++;
+              }
+          });
+          p.style.display = paneHits > 0 ? '' : 'none';
+      });
+
+      if (emptyEl) emptyEl.style.display = matchedGroups === 0 ? '' : 'none';
+  }
+
+  function closeSettingsPanel() {
+      const overlay = document.getElementById('scp-settings-overlay'); if (overlay) overlay.style.display = 'none';
+  }
+
+  // ─── Background Sync Helper ───────────────────────────────────────────────────
+
+  function _syncBgToOverlay() {
+      const s = getSettings(); const bgId = s.windowBg || 'none';
+      ['scp-sp-bg-type', 'scp-bg-type'].forEach(id => { const el = document.getElementById(id); if (el) el.value = bgId; });
+      const dim = s.windowBgDim ?? 50;
+      ['scp-sp-bg-dim', 'scp-bg-dim'].forEach(id => { const el = document.getElementById(id); if (el) el.value = dim; });
+      ['scp-sp-bg-dim-val', 'scp-bg-dim-val'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = `${dim}%`; });
+  }
+
+  // ─── Main Setup Functions ─────────────────────────────────────────────────────
+
+  function setupSettingsHandlers() {
+      _bindAllSettings();
+
+      // ── forceStreaming button group ──
+      document.querySelectorAll('#scp-st-stream-auto, #scp-st-stream-on, #scp-st-stream-off').forEach(btn => {
+          btn.addEventListener('click', () => {
+              const val = btn.dataset.stream; getSettings().forceStreaming = val; saveSettings();
+              syncOverlayUI('forceStreaming', val); _markDirty('config');
+          });
+      });
+
+      // ── Reset buttons ──
+      const _resetPrompt = async (key, defaultVal, stId, spId, label) => {
+          const ok = await showCustomDialog({ type: 'confirm', title: `Reset ${label}`, message: `Reset to default?` }); if (!ok) return;
+          getSettings()[key] = '';
+          saveSettings(); _markDirty('config');
+          const displayVal = defaultVal;
+          [stId, spId].forEach(id => { const el = document.getElementById(id); if (el) el.value = displayVal; });
+          updateMsgCount(getCurrentSession());
+          toastr.success(`${label} reset.`, EXT_DISPLAY);
+      };
+      document.getElementById('scp-reset-prompt')?.addEventListener('click', () => _resetPrompt('systemPrompt', DEFAULT_SYSTEM_PROMPT, 'scp-sysprompt', 'scp-sp-sysprompt', 'System Prompt'));
+      ['scp-reset-card-guide-prompt', 'scp-sp-reset-card-guide-prompt'].forEach(btnId => document.getElementById(btnId)?.addEventListener('click', async () => {
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Card Craft Guide', message: 'Reset to built-in default?' }); if (!ok) return;
+          getSettings().cardGuidePrompt = ''; saveSettings(); _markDirty('config');
+          ['scp-card-guide-prompt', 'scp-sp-card-guide-prompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_CARD_GUIDE_PROMPT.trim(); });
+          updateMsgCount(getCurrentSession()); toastr.success('Card craft guide reset.', EXT_DISPLAY);
+      }));
+      document.getElementById('scp-reset-char-edit-prompt')?.addEventListener('click', async () => {
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Char Edit Prompt', message: 'Reset to built-in default?' }); if (!ok) return;
+          getSettings().charEditPrompt = ''; saveSettings(); _markDirty('config');
+          ['scp-char-edit-prompt', 'scp-sp-char-edit-prompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_CHAR_EDIT_DIRECTIVE.trim(); });
+          updateMsgCount(getCurrentSession()); toastr.success('Char edit prompt reset.', EXT_DISPLAY);
+      });
+      document.getElementById('scp-reset-lb-prompt')?.addEventListener('click', async () => {
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Lorebook Prompt', message: 'Reset to default?' }); if (!ok) return;
+          getSettings().lorebookManagePrompt = ''; saveSettings();
+          ['scp-lb-manage-prompt', 'scp-sp-lb-manage-prompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_LB_MANAGE_PROMPT; });
+          toastr.success('Lorebook prompt reset.', EXT_DISPLAY);
+      });
+      document.getElementById('scp-reset-memory-prompt')?.addEventListener('click', async () => {
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Prompt', message: 'Reset memory prompt to default?' }); if (!ok) return;
+          getSettings().memoryManagePrompt = ''; saveSettings();
+          ['scp-memory-prompt', 'scp-sp-memory-prompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_MEMORY_PROMPT; });
+          updateMsgCount(getCurrentSession()); toastr.success('Prompt reset.', EXT_DISPLAY);
+      });
+
+      // ── Profile management (ST drawer) ──
+      document.getElementById('scp-profile-select')?.addEventListener('change', async () => {
+          const sel = document.getElementById('scp-profile-select'); const name = sel.value;
+          if (isConfigProfileDirty()) {
+              const ok = await showCustomDialog({ type: 'confirm', title: 'Unsaved Configuration', message: 'You have unsaved changes. Switch anyway?' });
+              if (!ok) { sel.value = getSettings().activeProfile || ''; return; }
+          }
+          if (name) loadProfile(name); updateBindingSection();
+      });
+      document.getElementById('scp-profile-save')?.addEventListener('click', async () => {
+          const sel = document.getElementById('scp-profile-select'); let name = sel?.value;
+          if (!name) { name = await showCustomDialog({ type: 'prompt', title: 'Save Configuration', message: 'Enter a name for this configuration:', placeholder: 'My Config' }); if (!name?.trim()) return; name = name.trim(); }
+          saveProfile(name); refreshProfilesDropdown(); if (sel) sel.value = name;
+          updateBindingSection(); toastr.success(`Saved "${name}"`, EXT_DISPLAY); _clearDirty('config');
+      });
+      document.getElementById('scp-profile-create-new')?.addEventListener('click', async () => {
+          const name = await showCustomDialog({ type: 'prompt', title: 'New Configuration', message: 'Enter a name for the new default profile:', placeholder: 'New Config' }); if (!name?.trim()) return;
+          const n = name.trim(); const s = getSettings();
+          s.profiles[n] = { systemPrompt: DEFAULT_SYSTEM_PROMPT, includeSystemPrompt: true, includeAuthorsNote: true, includeCharacterCard: true, includeUserPersonality: true, contextDepth: 15, localHistoryLimit: 50, connectionSource: 'default', connectionProfileId: '', maxTokens: 8200 };
+          saveSettings(); refreshProfilesDropdown(); loadProfile(n);
+          const sel = document.getElementById('scp-profile-select'); if (sel) sel.value = n;
+          updateBindingSection(); toastr.success(`Created "${n}"`, EXT_DISPLAY);
+      });
+      document.getElementById('scp-profile-duplicate')?.addEventListener('click', async () => {
+          const sel = document.getElementById('scp-profile-select'); if (!sel?.value) return toastr.info('No configuration selected.', EXT_DISPLAY);
+          const newName = await showCustomDialog({ type: 'prompt', title: 'Duplicate Configuration', message: 'Name for the new profile:', defaultValue: sel.value + ' (Copy)' }); if (!newName?.trim()) return;
+          const n = newName.trim(); const s = getSettings(); const p = s.profiles[sel.value]; if (!p) return;
+          s.profiles[n] = JSON.parse(JSON.stringify(p)); saveSettings(); refreshProfilesDropdown(); refreshSPProfilesDropdown(); loadProfile(n);
+          const newSel = document.getElementById('scp-profile-select'); if (newSel) newSel.value = n;
+          updateBindingSection(); toastr.success(`Duplicated as "${n}"`, EXT_DISPLAY);
+      });
+      document.getElementById('scp-profile-rename')?.addEventListener('click', async () => {
+          const sel = document.getElementById('scp-profile-select'); if (!sel?.value) return toastr.info('No configuration selected.', EXT_DISPLAY);
+          const newName = await showCustomDialog({ type: 'prompt', title: 'Rename Configuration', message: 'New name:', defaultValue: sel.value }); if (!newName?.trim() || newName.trim() === sel.value) return;
+          const s = getSettings(); const p = s.profiles[sel.value]; if (!p) return;
+          s.profiles[newName.trim()] = p; delete s.profiles[sel.value];
+          if (s.activeProfile === sel.value) s.activeProfile = newName.trim();
+          for (const k in s.profileBindings) { if (s.profileBindings[k] === sel.value) s.profileBindings[k] = newName.trim(); }
+          saveSettings(); refreshProfilesDropdown();
+          const newSel = document.getElementById('scp-profile-select'); if (newSel) newSel.value = newName.trim();
+          updateBindingSection(); toastr.success('Renamed.', EXT_DISPLAY);
+      });
+      document.getElementById('scp-profile-delete')?.addEventListener('click', async () => {
+          const sel = document.getElementById('scp-profile-select'); if (!sel?.value) return;
+          const s = getSettings(); if (Object.keys(s.profiles).length <= 1) { toastr.warning('Cannot delete the last remaining configuration profile.', EXT_DISPLAY); return; }
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Configuration', message: `Delete "${sel.value}"?` }); if (!ok) return;
+          deleteProfile(sel.value); refreshProfilesDropdown(); updateBindingSection(); toastr.success('Deleted.', EXT_DISPLAY);
+      });
+      document.getElementById('scp-bind-char')?.addEventListener('click', () => {
+          const sel = document.getElementById('scp-profile-select'); if (!sel?.value) return;
+          const s = getSettings(); const { charId } = getBindingKey(); const key = `char_${charId}`;
+          if (s.profileBindings[key] === sel.value) delete s.profileBindings[key]; else s.profileBindings[key] = sel.value;
+          _dbgAdd(s.profileBindings[key] ? 'PROFILE_BIND' : 'PROFILE_UNBIND', { target: 'char', profile: sel.value }); saveSettings(); updateBindingSection();
+      });
+      document.getElementById('scp-bind-chat')?.addEventListener('click', () => {
+          const sel = document.getElementById('scp-profile-select'); if (!sel?.value) return;
+          const s = getSettings(); const { charId, chatId } = getBindingKey(); const key = `chat_${charId}_${chatId}`;
+          if (s.profileBindings[key] === sel.value) delete s.profileBindings[key]; else s.profileBindings[key] = sel.value;
+          _dbgAdd(s.profileBindings[key] ? 'PROFILE_BIND' : 'PROFILE_UNBIND', { target: 'chat', profile: sel.value }); saveSettings(); updateBindingSection();
+      });
+
+      // ── Misc buttons ──
+      document.getElementById('scp-open-window')?.addEventListener('click', () => Promise.resolve().then(function () { return uiWindow; }).then(m => m.showWindow()));
+      document.getElementById('scp-open-full-settings')?.addEventListener('click', () => openSettingsPanel('general'));
+      document.getElementById('scp-download-debug')?.addEventListener('click', () => Promise.resolve().then(function () { return debugReport; }).then(m => m.dbgDownload()));
+      document.getElementById('scp-open-memory-settings')?.addEventListener('click', () => openSettingsPanel('memory'));
+      document.getElementById('scp-open-tools-settings')?.addEventListener('click', () => openSettingsPanel('tools'));
+      document.getElementById('scp-clear-sessions')?.addEventListener('click', async () => {
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Clear All Sessions', message: 'Delete ALL Copilot sessions? This cannot be undone.', delayConfirm: 3 }); if (!ok) return;
+          const { charId, chatId } = getBindingKey();
+          _dbgAdd('SESSION_CLEAR_REQUESTED', { source: 'st-drawer', charId, chatId });
+          getSettings().sessions = {}; saveSettings();
+          try {
+              await initChatBucket({ forceReset: true });
+              _dbgAdd('SESSION_CLEAR_DONE', { source: 'st-drawer', charId, chatId });
+          } catch (e) {
+              _dbgAdd('SESSION_CLEAR_FAILED', { source: 'st-drawer', charId, chatId, error: e?.message || String(e), stack: e?.stack });
+              toastr.error(`Failed to clear sessions: ${e.message}`, EXT_DISPLAY);
+              return;
+          }
+          Promise.resolve().then(function () { return uiChat; }).then(m => m.onChatChanged());
+          toastr.success('Sessions cleared.', EXT_DISPLAY);
+      });
+
+      // ── Background (ST) ──
+      buildBackgroundSettingsUI(document.getElementById('scp-bg-settings'));
+      Promise.resolve().then(function () { return uiWindow; }).then(m => m._setupBgUpload('scp-bg-upload-btn', 'scp-bg-url', () => _syncBgToOverlay()));
+
+      refreshProfilesDropdown();
+  }
+
+  function setupSettingsPanelListeners() {
+      const overlay = document.getElementById('scp-settings-overlay'); if (!overlay) return;
+
+      document.getElementById('scp-sp-close')?.addEventListener('click', () => closeSettingsPanel());
+      let _spMD = null;
+      overlay.addEventListener('mousedown', e => { _spMD = e.target; });
+      overlay.addEventListener('click', e => { if (e.target === overlay && _spMD === overlay) closeSettingsPanel(); });
+
+      // ── Instant Search across all settings categories ──
+      const searchInp = document.getElementById('scp-sp-search');
+      const searchClear = document.getElementById('scp-sp-search-clear');
+      searchInp?.addEventListener('input', () => _applySettingsSearch(searchInp.value));
+      searchClear?.addEventListener('click', () => {
+          if (searchInp) searchInp.value = '';
+          _applySettingsSearch('');
+          searchInp?.focus();
+      });
+
+      // ── + Add Override picker in Session tab ──
+      document.getElementById('scp-sp-add-override-select')?.addEventListener('change', (e) => {
+          const key = e.target.value;
+          if (!key) return;
+          _revealedOverrideKeys.add(key);
+          if (key === 'customUrl') {
+              _revealedOverrideKeys.add('customKey');
+              _revealedOverrideKeys.add('customModel');
+          }
+          _refreshActiveOverrideRows();
+          e.target.value = '';
+          const targetRow = document.querySelector(`#scp-sp-ov-active-container .scp-ov-item[data-ov-row*="${key}"]`);
+          const focusable = targetRow?.querySelector('input, select, textarea, button');
+          if (focusable) focusable.focus();
+      });
+
+      // ── Tab switching ──
+      overlay.querySelectorAll('.scp-sp-tab').forEach(tab => {
+          tab.addEventListener('click', () => {
+              if (searchInp && searchInp.value) {
+                  searchInp.value = '';
+                  _applySettingsSearch('');
+              }
+              overlay.querySelectorAll('.scp-sp-tab').forEach(t => t.classList.remove('active')); tab.classList.add('active');
+              const pane = tab.dataset.sptab;
+              overlay.querySelectorAll('.scp-sp-tab-pane').forEach(p => { p.style.display = p.id === `scp-sp-pane-${pane}` ? '' : 'none'; });
+              if (pane === 'stats') Promise.resolve().then(function () { return featureStats; }).then(m => { const c = document.getElementById('scp-sp-stats-container'); if (c) m.renderStatsPane(c); });
+              if (pane === 'memory') Promise.resolve().then(function () { return featureMemory; }).then(m => m.setupMemorySettingsUI());
+              if (pane === 'tools') Promise.resolve().then(function () { return featureToolsUi; }).then(m => m.setupToolsSettingsUI());
+              if (pane === 'session') _refreshActiveOverrideRows();
+          });
+      });
+
+      // ── SP forceStreaming ──
+      document.querySelectorAll('.scp-stream-btn:not(.scp-ov-stream-btn)').forEach(btn => {
+          btn.addEventListener('click', () => {
+              const val = btn.dataset.stream; getSettings().forceStreaming = val; saveSettings();
+              syncOverlayUI('forceStreaming', val); _markDirty('config');
+          });
+      });
+
+      // ── SP Profile management ──
+      document.getElementById('scp-sp-profile-select')?.addEventListener('change', async () => {
+          const sel = document.getElementById('scp-sp-profile-select'); if (!sel?.value) return;
+          if (isConfigProfileDirty()) {
+              const ok = await showCustomDialog({ type: 'confirm', title: 'Unsaved Configuration', message: 'Unsaved changes. Switch anyway?' });
+              if (!ok) { sel.value = getSettings().activeProfile || ''; return; }
+          }
+          loadProfile(sel.value); syncSPFromSettings(); updateSettingsUI(); updateSPBindingSection();
+      });
+      document.getElementById('scp-sp-profile-save')?.addEventListener('click', async () => {
+          const sel = document.getElementById('scp-sp-profile-select'); let name = sel?.value;
+          if (!name) { name = await showCustomDialog({ type: 'prompt', title: 'Save Configuration', message: 'Profile name:', placeholder: 'My Config' }); if (!name?.trim()) return; name = name.trim(); }
+          saveProfile(name); refreshSPProfilesDropdown(); refreshProfilesDropdown(); if (sel) sel.value = name;
+          updateSPBindingSection(); toastr.success(`Saved "${name}"`, EXT_DISPLAY); _clearDirty('config');
+      });
+      document.getElementById('scp-sp-profile-create')?.addEventListener('click', async () => {
+          const name = await showCustomDialog({ type: 'prompt', title: 'New Configuration', message: 'Name:', placeholder: 'New Config' }); if (!name?.trim()) return;
+          const n = name.trim(); const s = getSettings();
+          s.profiles[n] = { systemPrompt: DEFAULT_SYSTEM_PROMPT, includeSystemPrompt: true, includeAuthorsNote: true, includeCharacterCard: true, includeUserPersonality: true, contextDepth: 15, localHistoryLimit: 50, connectionSource: 'default', connectionProfileId: '', maxTokens: 8200, applyRegexToContext: true };
+          saveSettings(); refreshSPProfilesDropdown(); refreshProfilesDropdown(); loadProfile(n); syncSPFromSettings(); updateSettingsUI();
+          const sel = document.getElementById('scp-sp-profile-select'); if (sel) sel.value = n;
+          updateSPBindingSection(); toastr.success(`Created "${n}"`, EXT_DISPLAY);
+      });
+      document.getElementById('scp-sp-profile-duplicate')?.addEventListener('click', async () => {
+          const sel = document.getElementById('scp-sp-profile-select'); if (!sel?.value) return toastr.info('No configuration selected.', EXT_DISPLAY);
+          const newName = await showCustomDialog({ type: 'prompt', title: 'Duplicate Configuration', message: 'Name for the new profile:', defaultValue: sel.value + ' (Copy)' }); if (!newName?.trim()) return;
+          const n = newName.trim(); const s = getSettings(); const p = s.profiles[sel.value]; if (!p) return;
+          s.profiles[n] = JSON.parse(JSON.stringify(p)); saveSettings(); refreshSPProfilesDropdown(); refreshProfilesDropdown(); loadProfile(n); syncSPFromSettings(); updateSettingsUI();
+          const newSel = document.getElementById('scp-sp-profile-select'); if (newSel) newSel.value = n;
+          updateSPBindingSection(); toastr.success(`Duplicated as "${n}"`, EXT_DISPLAY);
+      });
+      document.getElementById('scp-sp-profile-rename')?.addEventListener('click', async () => {
+          const sel = document.getElementById('scp-sp-profile-select'); if (!sel?.value) return;
+          const newName = await showCustomDialog({ type: 'prompt', title: 'Rename', message: 'New name:', defaultValue: sel.value }); if (!newName?.trim() || newName.trim() === sel.value) return;
+          const s = getSettings(); const p = s.profiles[sel.value]; if (!p) return;
+          s.profiles[newName.trim()] = p; delete s.profiles[sel.value];
+          if (s.activeProfile === sel.value) s.activeProfile = newName.trim();
+          for (const k in s.profileBindings) { if (s.profileBindings[k] === sel.value) s.profileBindings[k] = newName.trim(); }
+          saveSettings(); refreshSPProfilesDropdown(); refreshProfilesDropdown();
+          const newSel = document.getElementById('scp-sp-profile-select'); if (newSel) newSel.value = newName.trim();
+          updateSPBindingSection(); toastr.success('Renamed.', EXT_DISPLAY);
+      });
+      document.getElementById('scp-sp-profile-delete')?.addEventListener('click', async () => {
+          const sel = document.getElementById('scp-sp-profile-select'); if (!sel?.value) return;
+          const s = getSettings(); if (Object.keys(s.profiles).length <= 1) { toastr.warning('Cannot delete the last profile.', EXT_DISPLAY); return; }
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Profile', message: `Delete "${sel.value}"?` }); if (!ok) return;
+          deleteProfile(sel.value); refreshSPProfilesDropdown(); refreshProfilesDropdown(); updateSPBindingSection(); toastr.success('Deleted.', EXT_DISPLAY);
+      });
+      document.getElementById('scp-sp-bind-char')?.addEventListener('click', () => {
+          const sel = document.getElementById('scp-sp-profile-select'); if (!sel?.value) return;
+          const s = getSettings(); const { charId } = getBindingKey(); const key = `char_${charId}`;
+          if (s.profileBindings[key] === sel.value) delete s.profileBindings[key]; else s.profileBindings[key] = sel.value;
+          saveSettings(); updateSPBindingSection(); document.getElementById('scp-sp-bind-char')?.classList.toggle('active', s.profileBindings[key] === sel.value);
+      });
+      document.getElementById('scp-sp-bind-chat')?.addEventListener('click', () => {
+          const sel = document.getElementById('scp-sp-profile-select'); if (!sel?.value) return;
+          const s = getSettings(); const { charId, chatId } = getBindingKey(); const key = `chat_${charId}_${chatId}`;
+          if (s.profileBindings[key] === sel.value) delete s.profileBindings[key]; else s.profileBindings[key] = sel.value;
+          saveSettings(); updateSPBindingSection(); document.getElementById('scp-sp-bind-chat')?.classList.toggle('active', s.profileBindings[key] === sel.value);
+      });
+
+      // ── SP conn profile ──
+      document.getElementById('scp-sp-conn-profile')?.addEventListener('change', e => {
+          getSettings().connectionProfileId = e.target.value; saveSettings(); syncOverlayUI('connectionProfileId', e.target.value); _markDirty('config');
+      });
+
+      // ── SP Reset buttons ──
+      document.getElementById('scp-sp-reset-prompt')?.addEventListener('click', async () => {
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset System Prompt', message: 'Reset to default?' }); if (!ok) return;
+          getSettings().systemPrompt = ''; saveSettings();
+          ['scp-sp-sysprompt', 'scp-sysprompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_SYSTEM_PROMPT; });
+          updateMsgCount(getCurrentSession()); toastr.success('System prompt reset.', EXT_DISPLAY);
+      });
+      document.getElementById('scp-sp-reset-lb-prompt')?.addEventListener('click', async () => {
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset LB Prompt', message: 'Reset to default?' }); if (!ok) return;
+          getSettings().lorebookManagePrompt = ''; saveSettings();
+          ['scp-sp-lb-manage-prompt', 'scp-lb-manage-prompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_LB_MANAGE_PROMPT; });
+          toastr.success('Lorebook prompt reset.', EXT_DISPLAY);
+      });
+      document.getElementById('scp-sp-reset-char-edit-prompt')?.addEventListener('click', async () => {
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Char Edit Prompt', message: 'Reset to built-in default?' }); if (!ok) return;
+          getSettings().charEditPrompt = ''; saveSettings(); _markDirty('config');
+          ['scp-sp-char-edit-prompt', 'scp-char-edit-prompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_CHAR_EDIT_DIRECTIVE.trim(); });
+          updateMsgCount(getCurrentSession()); toastr.success('Char edit prompt reset.', EXT_DISPLAY);
+      });
+      document.getElementById('scp-sp-reset-chat-edit-prompt')?.addEventListener('click', async () => {
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Chat Edit Prompt', message: 'Reset to default?' }); if (!ok) return;
+          getSettings().chatEditPrompt = ''; saveSettings(); _markDirty('config');
+          ['scp-sp-chat-edit-prompt', 'scp-chat-edit-prompt-st'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_CHAT_EDIT_DIRECTIVE.trim(); });
+          updateMsgCount(getCurrentSession()); toastr.success('Chat edit prompt reset.', EXT_DISPLAY);
+      });
+      document.getElementById('scp-sp-reset-memory-prompt')?.addEventListener('click', async () => {
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Prompt', message: 'Reset memory prompt to default?' }); if (!ok) return;
+          getSettings().memoryManagePrompt = ''; saveSettings();
+          ['scp-sp-memory-prompt', 'scp-memory-prompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_MEMORY_PROMPT; });
+          toastr.success('Prompt reset.', EXT_DISPLAY);
+      });
+      document.getElementById('scp-sp-tools-reset')?.addEventListener('click', async () => {
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Prompt', message: 'Reset tools prompt to default?' }); if (!ok) return;
+          getSettings().toolsSystemPrompt = ''; saveSettings();
+          const ta = document.getElementById('scp-sp-tools-prompt'); if (ta) ta.value = DEFAULT_TOOLS_PROMPT;
+          updateMsgCount(getCurrentSession());
+          toastr.success('Tools prompt reset.', EXT_DISPLAY);
+      });
+
+      // ── Misc SP ──
+      document.getElementById('scp-sp-open-changelog')?.addEventListener('click', () => { closeSettingsPanel(); Promise.resolve().then(function () { return uiWidgets; }).then(m => m.openChangelog()); });
+      document.getElementById('scp-sp-download-debug')?.addEventListener('click', () => Promise.resolve().then(function () { return debugReport; }).then(m => m.dbgDownload()));
+      document.getElementById('scp-sp-clear-sessions')?.addEventListener('click', async () => {
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Clear All Sessions', message: 'Delete ALL Copilot sessions? This cannot be undone.', delayConfirm: 3 }); if (!ok) return;
+          const { charId, chatId } = getBindingKey();
+          _dbgAdd('SESSION_CLEAR_REQUESTED', { source: 'settings-overlay', charId, chatId });
+          getSettings().sessions = {}; saveSettings();
+          try {
+              await initChatBucket({ forceReset: true });
+              _dbgAdd('SESSION_CLEAR_DONE', { source: 'settings-overlay', charId, chatId });
+              Promise.resolve().then(function () { return uiChat; }).then(m => m.onChatChanged());
+              toastr.success('Sessions cleared.', EXT_DISPLAY);
+          } catch (e) {
+              _dbgAdd('SESSION_CLEAR_FAILED', { source: 'settings-overlay', charId, chatId, error: e?.message || String(e), stack: e?.stack });
+              toastr.error(`Failed to clear sessions: ${e.message}`, EXT_DISPLAY);
+          }
+      });
+      document.getElementById('scp-sp-reset-all-overrides')?.addEventListener('click', async () => {
+          if (!hasSessionOverrides() && _revealedOverrideKeys.size === 0) { toastr.info('No session overrides active.', EXT_DISPLAY); return; }
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Session Overrides', message: 'Clear all session overrides for this session?' }); if (!ok) return;
+          _revealedOverrideKeys.clear();
+          clearAllSessionOverrides(); syncSPFromSettings();
+          updateMsgCount(getCurrentSession()); toastr.success('Session overrides cleared.', EXT_DISPLAY);
+      });
+
+      // ── Session Override bindings ──
+      const bindOv = (id, key, isCheckbox = false, toVal = null) => {
+          const el = document.getElementById(id); if (!el) return;
+          el.addEventListener(isCheckbox ? 'change' : 'input', () => {
+              const raw = isCheckbox ? el.checked : el.value;
+              _syncOvToGlobal(key, (raw === '' || raw === undefined) ? undefined : (toVal ? toVal(raw) : raw));
+          });
+      };
+      const bindOvSel = (id, key) => { const el = document.getElementById(id); if (!el) return; el.addEventListener('change', () => _syncOvToGlobal(key, el.value || undefined)); };
+
+      const ovDs = document.getElementById('scp-sp-ov-depth-slider'); const ovDv = document.getElementById('scp-sp-ov-depth-val');
+      if (ovDs) { ovDs.addEventListener('input', () => { if (ovDv) ovDv.textContent = ovDs.value; }); ovDs.addEventListener('change', () => _syncOvToGlobal('contextDepth', parseInt(ovDs.value))); }
+
+      document.getElementById('scp-sp-ov-conn-source')?.addEventListener('change', e => {
+          _syncOvToGlobal('connectionSource', e.target.value);
+          const pg = document.getElementById('scp-sp-ov-profile-group'); const cg = document.getElementById('scp-sp-ov-custom-profile-group');
+          if (pg) pg.style.display = e.target.value === 'profile' ? '' : 'none';
+          if (cg) cg.style.display = e.target.value === 'custom' ? '' : 'none';
+          if (e.target.value === 'profile') updateSPConnProfileList();
+      });
+      bindOv('scp-sp-ov-custom-url', 'customUrl'); bindOv('scp-sp-ov-custom-key', 'customKey'); bindOv('scp-sp-ov-custom-model', 'customModel');
+      bindOvSel('scp-sp-ov-conn-profile', 'connectionProfileId');
+      bindOvSel('scp-sp-ov-reasoning-effort', 'reasoningEffort');
+      bindOv('scp-sp-ov-max-tokens', 'maxTokens', false, Number); bindOv('scp-sp-ov-history-limit', 'localHistoryLimit', false, Number);
+      bindOv('scp-sp-ov-reasoning-trim', 'reasoningTrimStrings'); bindOv('scp-sp-ov-char-edit-prompt', 'charEditPrompt');
+      bindOv('scp-sp-ov-lb-manage-prompt', 'lorebookManagePrompt'); bindOv('scp-sp-ov-chat-edit-prompt', 'chatEditPrompt');
+      document.getElementById('scp-sp-ov-sysprompt')?.addEventListener('input', e => _syncOvToGlobal('systemPrompt', e.target.value || undefined));
+      bindOv('scp-sp-ov-include-sysprompt',  'includeSystemPrompt',     true);
+      bindOv('scp-sp-ov-include-persona',    'includeUserPersonality',   true);
+      bindOv('scp-sp-ov-include-alt-swipes', 'includeAlternateSwipes',   true);
+      bindOv('scp-sp-ov-include-active-preset', 'includeActivePreset',  true);
+      bindOv('scp-sp-ov-apply-regex',        'applyRegexToContext',      true);
+      bindOv('scp-sp-ov-char-edit-enabled',  'charEditAIEnabled',        true);
+      bindOv('scp-sp-ov-lb-ai-enabled',      'lorebookAIManageEnabled',  true);
+      bindOv('scp-sp-ov-chat-edit-enabled',  'chatEditAIEnabled',        true);
+      bindOv('scp-sp-ov-lb-auto-kw',         'lorebookAutoKeyword',      true);
+
+      // Override streaming buttons
+      document.querySelectorAll('.scp-ov-stream-btn').forEach(btn => {
+          btn.addEventListener('click', () => {
+              const val = btn.dataset.stream; _syncOvToGlobal('forceStreaming', val);
+              document.querySelectorAll('.scp-ov-stream-btn').forEach(b => {
+                  const active = b.dataset.stream === val; b.classList.toggle('active', active);
+                  b.style.color = active ? 'var(--scp-accent)' : ''; b.style.borderColor = active ? 'var(--scp-accent-dim)' : ''; b.style.background = active ? 'var(--scp-accent-bg)' : '';
+              });
+          });
+      });
+
+      // CE override fields
+      _CE_FIELDS_DEF.forEach(ceDef => {
+          bindOv(ceDef.ovId, 'charField_' + ceDef.fk, true);
+          if (ceDef.altGreetingPicker) {
+              document.getElementById(ceDef.ovId)?.addEventListener('change', e => {
+                  const picker = document.getElementById('scp-sp-ov-ce-alt-greetings-picker');
+                  if (picker) picker.style.display = e.target.checked ? '' : 'none';
+                  Promise.resolve().then(function () { return featureCharacterUi; }).then(m => m.refreshAltGreetingsPickers());
+              });
+          }
+      });
+
+      // Override clear buttons
+      document.querySelectorAll('.scp-sp-ov-clear[data-ovkey]').forEach(btn => {
+          btn.addEventListener('click', () => {
+              const key = btn.dataset.ovkey;
+              _revealedOverrideKeys.delete(key);
+              setSessionOverride(key, undefined);
+              _resetOvElToEffective(key);
+              updateSPOverrideIndicators();
+              updateMsgCount(getCurrentSession());
+          });
+      });
+
+      // ── SP background ──
+      Promise.resolve().then(function () { return uiWindow; }).then(m => m._setupBgUpload('scp-sp-bg-upload-btn', 'scp-sp-bg-url', () => _syncBgToOverlay()));
+  }
+
+  // ─── Background Settings UI ───────────────────────────────────────────────────
+
+  function buildBackgroundSettingsUI(container) {
+      if (!container) return;
+      container.innerHTML = '';
+      const s = getSettings(); if (!s.customBackgrounds) s.customBackgrounds = {};
+      const isSP = container.id === 'scp-sp-bg-settings';
+
+      const mkRow = () => { const d = document.createElement('div'); d.className = isSP ? 'scp-sp-field' : ''; return d; };
+      const mkLbl = text => { const l = document.createElement(isSP ? 'label' : 'b'); l.className = isSP ? 'scp-sp-label' : ''; if (!isSP) l.style.cssText = 'font-size:11px;color:#888;display:block;margin-bottom:4px'; l.textContent = text; return l; };
+      const mkBtn = (icon, label, cls, cb) => { const b = document.createElement('button'); b.className = isSP ? `scp-action-btn${cls ? ' '+cls : ''}` : 'menu_button interactable'; b.innerHTML = `<i class="fa-solid fa-${icon}"></i><span>${label}</span>`; if (!isSP) b.style.flex = '1'; b.addEventListener('click', cb); return b; };
+
+      const typeRow = mkRow(); const typeLbl = mkLbl('Background Type');
+      const typeWrap = document.createElement('div'); typeWrap.style.cssText = 'display:flex;gap:6px;align-items:center';
+      const typeSel = document.createElement('select'); typeSel.className = isSP ? 'scp-sp-select text_pole' : 'text_pole'; typeSel.style.flex = '1';
+
+      const renderDropdown = () => {
+          typeSel.innerHTML = '<option value="none">None</option>';
+          if (Object.keys(s.customBackgrounds).length) {
+              const grp = document.createElement('optgroup'); grp.label = 'Custom Backgrounds';
+              for (const [key, bg] of Object.entries(s.customBackgrounds)) { const o = document.createElement('option'); o.value = key; o.textContent = bg.name; grp.appendChild(o); }
+              typeSel.appendChild(grp);
+          }
+          typeSel.value = s.windowBg || 'none';
+      };
+      renderDropdown();
+      typeWrap.appendChild(typeSel); typeRow.appendChild(typeLbl); typeRow.appendChild(typeWrap); container.appendChild(typeRow);
+
+      const actWrap = document.createElement('div'); actWrap.style.cssText = isSP ? 'display:flex;gap:6px;margin-top:6px' : 'display:flex;gap:6px;margin-top:6px;align-items:center';
+      const rebuildAll = () => { [document.getElementById('scp-bg-settings'), document.getElementById('scp-sp-bg-settings')].filter(Boolean).forEach(c => buildBackgroundSettingsUI(c)); Promise.resolve().then(function () { return uiWindow; }).then(m => m.applyWindowBackground()); };
+
+      actWrap.appendChild(mkBtn('upload', 'Upload', '', () => {
+          const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'image/*,video/mp4,video/webm';
+          inp.onchange = async () => {
+              const file = inp.files?.[0]; if (!file) return;
+              if (file.size > 25 * 1024 * 1024) { toastr.warning('File too large (>25MB).', EXT_DISPLAY); return; }
+              const dataUrl = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(null); r.readAsDataURL(file); });
+              if (!dataUrl || typeof dataUrl !== 'string') return;
+              const s2 = getSettings(); const id = 'bg_' + Date.now();
+              const isVideo = file.type.startsWith('video/');
+              const ext = (file.name.split('.').pop() || (isVideo ? 'mp4' : 'png')).replace(/[^a-z0-9]/gi, '').slice(0, 8) || 'bin';
+              const fileName = `copilot_${id}.${ext}`;
+              const commaIdx = dataUrl.indexOf(',');
+              const rawB64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+              let uploaded = false;
+              try {
+                  const ctx = SillyTavern.getContext();
+                  const res = await fetch('/api/files/upload', {
+                      method: 'POST',
+                      headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ name: fileName, data: rawB64 }),
+                  });
+                  uploaded = res.ok;
+              } catch (_) {}
+              if (uploaded) {
+                  s2.customBackgrounds[id] = { name: file.name, fileName, fileUrl: `/user/files/${fileName}`, isVideo, fit: 'cover' };
+              } else {
+                  s2.customBackgrounds[id] = { name: file.name, dataUrl, isVideo, fit: 'cover' };
+              }
+              s2.windowBg = id; saveSettings(); rebuildAll();
+          };
+          inp.click();
+      }));
+      actWrap.appendChild(mkBtn('link', 'URL', '', async () => {
+          const url = await showCustomDialog({ type: 'prompt', title: 'Add Background', message: 'Enter direct URL to image or video:', placeholder: 'https://...' });
+          if (url?.trim()) {
+              const s2 = getSettings(); const id = 'bg_' + Date.now();
+              s2.customBackgrounds[id] = { name: 'URL Background', dataUrl: url.trim(), isVideo: url.endsWith('.mp4') || url.endsWith('.webm'), fit: 'cover' }; s2.windowBg = id; saveSettings(); rebuildAll();
+          }
+      }));
+      actWrap.appendChild(mkBtn('pen', 'Rename', '', async () => {
+          const val = typeSel.value; if (val === 'none') return;
+          const newName = await showCustomDialog({ type: 'prompt', title: 'Rename Background', message: 'New name:', defaultValue: s.customBackgrounds[val]?.name });
+          if (newName?.trim()) { s.customBackgrounds[val].name = newName.trim(); saveSettings(); rebuildAll(); }
+      }));
+      actWrap.appendChild(mkBtn('trash', 'Delete', isSP ? 'scp-sp-danger-btn' : '', async () => {
+          const val = typeSel.value; if (val === 'none') return;
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Background', message: 'Delete this background?' }); if (!ok) return;
+          const s2 = getSettings();
+          const removed = s2.customBackgrounds[val];
+          if (removed?.fileName) {
+              Promise.resolve().then(function () { return session; }).then(m => m.deleteSessionFile(removed.fileName)).catch(() => {});
+          }
+          delete s2.customBackgrounds[val]; s2.windowBg = 'none'; saveSettings(); rebuildAll();
+      }));
+      container.appendChild(actWrap);
+
+      const extraWrap = document.createElement('div'); extraWrap.style.marginTop = '12px';
+      const fitRow = mkRow(); const fitLbl = mkLbl('Image/Video Fit');
+      const fitSel = document.createElement('select'); fitSel.className = isSP ? 'scp-sp-select text_pole' : 'text_pole'; fitSel.id = isSP ? 'scp-sp-fit-sel' : 'scp-fit-sel';
+      ['cover','contain','fill','center'].forEach(f => { const o = document.createElement('option'); o.value = f; o.textContent = f; fitSel.appendChild(o); });
+      fitSel.value = s.customBackgrounds[s.windowBg]?.fit || 'cover';
+      fitSel.addEventListener('change', () => { if (s.windowBg !== 'none' && s.customBackgrounds[s.windowBg]) { s.customBackgrounds[s.windowBg].fit = fitSel.value; saveSettings(); Promise.resolve().then(function () { return uiWindow; }).then(m => m.applyWindowBackground()); } });
+      fitRow.appendChild(fitLbl); fitRow.appendChild(fitSel); extraWrap.appendChild(fitRow);
+
+      const dimRow = mkRow(); dimRow.style.marginTop = '8px'; const dimLbl = mkLbl('Darkness Overlay');
+      const dimFlex = document.createElement('div'); dimFlex.className = isSP ? 'scp-sp-row' : ''; if (!isSP) dimFlex.style.cssText = 'display:flex;align-items:center;gap:10px';
+      const dimSlider = document.createElement('input'); dimSlider.type = 'range'; dimSlider.min = '0'; dimSlider.max = '100'; dimSlider.className = isSP ? 'scp-slider' : 'neo-range-slider'; dimSlider.style.flex = '1'; dimSlider.value = s.windowBgDim ?? 50;
+      const dimVal = document.createElement('span'); dimVal.style.cssText = isSP ? 'min-width:32px;text-align:right;font-size:11px;color:var(--scp-accent)' : 'font-size:12px;min-width:34px;text-align:right;color:var(--SmartThemeQuoteColor,#a99bfb)'; dimVal.textContent = `${dimSlider.value}%`;
+      dimSlider.addEventListener('input', () => { dimVal.textContent = `${dimSlider.value}%`; });
+      dimSlider.addEventListener('change', () => { getSettings().windowBgDim = parseInt(dimSlider.value); saveSettings(); Promise.resolve().then(function () { return uiWindow; }).then(m => m.applyWindowBackground()); _syncBgToOverlay(); });
+      dimFlex.appendChild(dimSlider); dimFlex.appendChild(dimVal); dimRow.appendChild(dimLbl); dimRow.appendChild(dimFlex); extraWrap.appendChild(dimRow);
+      container.appendChild(extraWrap);
+
+      const updateVis = () => { const isNone = typeSel.value === 'none'; extraWrap.style.display = isNone ? 'none' : 'block'; };
+      updateVis();
+      typeSel.addEventListener('change', () => { getSettings().windowBg = typeSel.value; saveSettings(); updateVis(); rebuildAll(); });
+  }
+
+  // ─── Quick Prompts Settings UI ────────────────────────────────────────────────
+
+  function buildQPSettingsUI(container) {
+      if (!container) return;
+      container.innerHTML = '';
+      const list = document.createElement('div'); list.className = 'scp-qp-settings-list';
+
+      const renderList = () => {
+          list.innerHTML = '';
+          const prompts = getSettings().quickPrompts || [];
+          if (!prompts.length) { list.innerHTML = `<div style="font-size:11px;color:var(--scp-text-muted);text-align:center;padding:10px 0">No quick prompts yet. Add one below.</div>`; }
+          prompts.forEach((qp, idx) => {
+              const row = document.createElement('div'); row.className = 'scp-qp-settings-row';
+              const iconBtn = document.createElement('button'); iconBtn.className = 'scp-qp-settings-icon-btn'; iconBtn.textContent = qp.icon || '⚡'; iconBtn.title = 'Change icon';
+              Promise.resolve().then(function () { return uiWidgets; }).then(mod => {
+                  iconBtn.addEventListener('click', e => { e.stopPropagation(); mod.showQPIconPicker(iconBtn, qp.icon || '⚡', emoji => { getSettings().quickPrompts[idx].icon = emoji; saveSettings(); iconBtn.textContent = emoji; mod.renderQuickPromptsBar(); }); });
+              });
+              const labelInput = document.createElement('input'); labelInput.type = 'text'; labelInput.className = 'scp-qp-settings-label-input scp-sp-input'; labelInput.placeholder = 'Label'; labelInput.value = qp.label || '';
+              labelInput.addEventListener('input', () => { getSettings().quickPrompts[idx].label = labelInput.value; saveSettings(); Promise.resolve().then(function () { return uiWidgets; }).then(m => m.renderQuickPromptsBar()); });
+              const cmdInput = document.createElement('input'); cmdInput.type = 'text'; cmdInput.className = 'scp-qp-settings-cmd-input scp-sp-input'; cmdInput.placeholder = '/slash'; cmdInput.title = 'Slash command trigger (e.g. /canon-audit)'; cmdInput.value = qp.command || '';
+              cmdInput.addEventListener('input', () => { getSettings().quickPrompts[idx].command = cmdInput.value.trim(); saveSettings(); });
+              const moveUpBtn = document.createElement('button'); moveUpBtn.className = 'scp-qp-settings-move'; moveUpBtn.textContent = '↑'; moveUpBtn.title = 'Move up'; moveUpBtn.disabled = idx === 0;
+              moveUpBtn.addEventListener('click', () => { if (idx === 0) return; const arr = getSettings().quickPrompts; [arr[idx-1], arr[idx]] = [arr[idx], arr[idx-1]]; saveSettings(); renderList(); Promise.resolve().then(function () { return uiWidgets; }).then(m => m.renderQuickPromptsBar()); });
+              const moveDnBtn = document.createElement('button'); moveDnBtn.className = 'scp-qp-settings-move'; moveDnBtn.textContent = '↓'; moveDnBtn.title = 'Move down'; moveDnBtn.disabled = idx === prompts.length - 1;
+              moveDnBtn.addEventListener('click', () => { const arr = getSettings().quickPrompts; if (idx >= arr.length - 1) return; [arr[idx], arr[idx+1]] = [arr[idx+1], arr[idx]]; saveSettings(); renderList(); Promise.resolve().then(function () { return uiWidgets; }).then(m => m.renderQuickPromptsBar()); });
+              const delBtn = document.createElement('button'); delBtn.className = 'scp-qp-settings-del'; delBtn.innerHTML = I.trash; delBtn.title = 'Delete';
+              delBtn.addEventListener('click', async () => { const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Prompt', message: `Delete "${qp.label || 'this prompt'}"?` }); if (!ok) return; getSettings().quickPrompts.splice(idx, 1); saveSettings(); renderList(); Promise.resolve().then(function () { return uiWidgets; }).then(m => m.renderQuickPromptsBar()); });
+              const textArea = document.createElement('textarea'); textArea.className = 'scp-qp-settings-text scp-sp-textarea'; textArea.placeholder = 'Prompt text… (supports {{user}}, {{char}} macros)'; textArea.rows = 2; textArea.value = qp.text || '';
+              textArea.addEventListener('input', () => { getSettings().quickPrompts[idx].text = textArea.value; saveSettings(); });
+              const controls = document.createElement('div'); controls.className = 'scp-qp-settings-controls'; controls.appendChild(moveUpBtn); controls.appendChild(moveDnBtn); controls.appendChild(delBtn);
+              const top = document.createElement('div'); top.className = 'scp-qp-settings-row-top'; top.appendChild(iconBtn); top.appendChild(labelInput); top.appendChild(cmdInput); top.appendChild(controls);
+              row.appendChild(top); row.appendChild(textArea); list.appendChild(row);
+          });
+      };
+      renderList();
+
+      const addBtn = document.createElement('button'); addBtn.className = 'scp-action-btn'; addBtn.style.marginTop = '8px'; addBtn.innerHTML = `${I.plus}<span>Add Prompt</span>`;
+      addBtn.addEventListener('click', async () => {
+          const label = await showCustomDialog({ type: 'prompt', title: 'New Quick Prompt', message: 'Label for this prompt:', placeholder: 'My Prompt' }); if (label === null) return;
+          getSettings().quickPrompts.push({ id: 'qp_'+Date.now(), label: label.trim() || 'Prompt', icon: '⚡', text: '' }); saveSettings(); renderList(); Promise.resolve().then(function () { return uiWidgets; }).then(m => m.renderQuickPromptsBar());
+      });
+      container.appendChild(list); container.appendChild(addBtn);
+  }
+
+  var uiSettings = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    _clearDirty: _clearDirty,
+    _markDirty: _markDirty,
+    _refreshActiveOverrideRows: _refreshActiveOverrideRows,
+    _syncBgToOverlay: _syncBgToOverlay,
+    _takeProfileSnapshot: _takeProfileSnapshot,
+    _updateDirtyDots: _updateDirtyDots,
+    autoLoadBoundProfile: autoLoadBoundProfile,
+    buildBackgroundSettingsUI: buildBackgroundSettingsUI,
+    buildQPSettingsUI: buildQPSettingsUI,
+    buildThemeEditor: buildThemeEditor,
+    closeSettingsPanel: closeSettingsPanel,
+    deleteProfile: deleteProfile,
+    isConfigProfileDirty: isConfigProfileDirty,
+    isThemeDirty: isThemeDirty,
+    loadProfile: loadProfile,
+    openSettingsPanel: openSettingsPanel,
+    refreshProfilesDropdown: refreshProfilesDropdown,
+    refreshSPProfilesDropdown: refreshSPProfilesDropdown,
+    saveProfile: saveProfile,
+    setupSettingsHandlers: setupSettingsHandlers,
+    setupSettingsPanelListeners: setupSettingsPanelListeners,
+    syncOverlayUI: syncOverlayUI,
+    syncSPFromSettings: syncSPFromSettings,
+    updateBindingSection: updateBindingSection,
+    updateProfilesList: updateProfilesList,
+    updateSPBindingSection: updateSPBindingSection,
+    updateSPConnProfileList: updateSPConnProfileList,
+    updateSPOverrideIndicators: updateSPOverrideIndicators,
+    updateSessionOverrideIndicator: updateSessionOverrideIndicator,
+    updateSettingsUI: updateSettingsUI
+  });
+
+  function renderLBHistoryContent(msg, contentEl) {
+      contentEl.innerHTML = '';
+      const lines = msg.appliedLines || [];
+      const accepted = lines.filter(l => l.includes('ACCEPTED')).length;
+      const rejected = lines.filter(l => l.includes('REJECTED')).length;
+      const dismissed = lines.filter(l => l.includes('DISMISSED')).length;
+
+      const summaryParts = [];
+      if (accepted) summaryParts.push(`${accepted} applied`);
+      if (rejected) summaryParts.push(`${rejected} rejected`);
+      if (dismissed) summaryParts.push(`${dismissed} dismissed`);
+      const summaryStr = summaryParts.length ? summaryParts.join(', ') : `${lines.length} change${lines.length !== 1 ? 's' : ''}`;
+
+      const summaryRow = document.createElement('div');
+      summaryRow.style.cssText = 'font-size:12px;font-weight:600;color:var(--scp-text);margin-bottom:4px';
+      summaryRow.textContent = `System Notification: ${summaryStr}`;
+      contentEl.appendChild(summaryRow);
+
+      if (lines.length) {
+          const details = document.createElement('details');
+          details.className = 'scp-hist-details';
+          const summary = document.createElement('summary');
+          summary.className = 'scp-hist-summary';
+          summary.textContent = 'Show details';
+          details.appendChild(summary);
+
+          const detailsBody = document.createElement('div');
+          detailsBody.className = 'scp-hist-body';
+          for (const line of lines) {
+              const stripped = line.replace(/\*\*/g, '').replace(/`/g, '');
+              const isAccepted = stripped.includes('ACCEPTED');
+              const isRejected = stripped.includes('REJECTED') && !stripped.includes('DISMISSED');
+              const dot = document.createElement('div');
+              dot.className = 'scp-hist-item';
+              dot.style.cssText = `display:flex;align-items:baseline;gap:6px;padding:2px 0;font-size:11px;color:${isAccepted ? 'var(--scp-success)' : isRejected ? 'var(--scp-danger)' : 'var(--scp-text-muted)'}`;
+              const marker = document.createElement('span');
+              marker.style.cssText = `width:5px;height:5px;border-radius:50%;background:currentColor;flex-shrink:0;margin-top:5px;display:inline-block`;
+              const text = document.createElement('span');
+              const m2 = stripped.match(/(?:ACCEPTED|REJECTED|DISMISSED[^:]*): (.+)/);
+              text.textContent = m2 ? m2[1] : stripped;
+              dot.appendChild(marker);
+              dot.appendChild(text);
+              detailsBody.appendChild(dot);
+          }
+          details.appendChild(detailsBody);
+          contentEl.appendChild(details);
+      }
+  }
+
+  function appendLBHistoryEl(msg, afterMsgId = null) {
+      const c = document.getElementById('scp-messages');
+      if (!c) return;
+      c.querySelector('.scp-empty-state')?.remove();
+
+      const wrap = document.createElement('div');
+      wrap.className = 'scp-msg scp-msg-lb-history';
+      wrap.dataset.id = msg.id;
+
+      const avatar = document.createElement('div');
+      avatar.className = 'scp-msg-avatar scp-msg-avatar-lb';
+      
+      if (msg.isCharEditHistory) {
+          avatar.innerHTML = '<i class="fa-solid fa-user-pen" style="font-size:14px; padding-left:1px;"></i>';
+      } else if (msg.isPersonaEditHistory) {
+          avatar.innerHTML = '<i class="fa-solid fa-id-card" style="font-size:14px; padding-left:1px;"></i>';
+      } else if (msg.isChatEditHistory) {
+          avatar.innerHTML = '<i class="fa-solid fa-comments" style="font-size:14px; padding-left:1px;"></i>';
+      } else {
+          avatar.innerHTML = I.book;
+      }
+
+      const body = document.createElement('div');
+      body.className = 'scp-msg-body';
+
+      const contentEl = document.createElement('div');
+      contentEl.className = 'scp-msg-content scp-lb-history-content';
+      renderLBHistoryContent(msg, contentEl);
+
+      const meta = document.createElement('div');
+      meta.className = 'scp-msg-meta';
+      meta.textContent = new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+      const closeBtn = document.createElement('button');
+      closeBtn.className = 'scp-msg-btn scp-lb-history-close';
+      closeBtn.innerHTML = I.x;
+      closeBtn.title = 'Dismiss notification';
+      closeBtn.addEventListener('click', () => {
+          const session = getCurrentSession();
+          deleteMsg(session, msg.id);
+          wrap.remove();
+          updateMsgCount(session);
+      });
+
+      body.appendChild(contentEl);
+      body.appendChild(closeBtn);
+      body.appendChild(meta);
+      wrap.appendChild(avatar); wrap.appendChild(body);
+      
+      const anchor = afterMsgId
+          ? (c.querySelector(`.scp-lb-proposal-card[data-for="${afterMsgId}"]`) || c.querySelector(`.scp-msg[data-id="${afterMsgId}"]`))
+          : null;
+      if (anchor) anchor.after(wrap);
+      else c.appendChild(wrap);
+      updateMsgCount(getCurrentSession());
+      if (!anchor) scrollToBottom();
+  }
+
+  function addHistoryToSwipe(msgId, newLines, charName = null) {
+      if (!msgId) return false;
+      const session = getCurrentSession();
+      const msg = session.messages.find(m => m.id === msgId);
+      if (!msg) return false;
+      if (!msg.swipes) msg.swipes = [{ content: msg.content, reasoning: msg.reasoning }];
+      const currentSwipe = msg.swipes[msg.swipeIndex || 0];
+      if (!currentSwipe.historyLines) currentSwipe.historyLines = [];
+      currentSwipe.historyLines.push(...newLines);
+      if (charName && !currentSwipe._charName) currentSwipe._charName = charName;
+      saveSessionsToMetadata();
+      
+      const msgEl = document.querySelector(`.scp-msg[data-id="${msgId}"]`);
+      if (msgEl) {
+          let body = msgEl.querySelector('.scp-msg-body');
+          if (body) {
+              let histWrap = body.querySelector('.scp-msg-hist-wrap');
+              if (!histWrap) {
+                  histWrap = document.createElement('div');
+                  histWrap.className = 'scp-msg-hist-wrap';
+                  body.appendChild(histWrap);
+              }
+              const dummyMsg = { appliedLines: currentSwipe.historyLines };
+              const contentEl = document.createElement('div');
+              contentEl.className = 'scp-msg-content scp-lb-history-content';
+              contentEl.style.marginTop = '10px';
+              contentEl.style.padding = '8px 12px';
+              contentEl.style.background = 'var(--scp-accent-bg)';
+              contentEl.style.border = '1px solid var(--scp-accent-dim)';
+              contentEl.style.borderRadius = '6px';
+              
+              renderLBHistoryContent(dummyMsg, contentEl);
+              histWrap.replaceChildren(contentEl);
+
+              const swipeBar = body.querySelector('.scp-swipe-bar');
+              if (swipeBar) body.insertBefore(histWrap, swipeBar);
+              else body.appendChild(histWrap);
+          }
+      }
+      return true;
+  }
+
+  function computeLCS(a, b) {
+      const m = a.length, n = b.length;
+      if (m === 0 || n === 0) return [];
+      const dp = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+      for (let i = 1; i <= m; i++)
+          for (let j = 1; j <= n; j++)
+              dp[i][j] = a[i-1] === b[j-1] ? dp[i-1][j-1] + 1 : Math.max(dp[i-1][j], dp[i][j-1]);
+      const result =[];
+      let i = m, j = n;
+      while (i > 0 && j > 0) {
+          if (a[i-1] === b[j-1]) { result.unshift([i-1, j-1]); i--; j--; }
+          else if (dp[i-1][j] > dp[i][j-1]) i--;
+          else j--;
+      }
+      return result;
+  }
+
+  function computeLineDiff(original, modified) {
+      const a = original ? original.replace(/\r\n/g, '\n').split('\n') : [];
+      const b = modified ? modified.replace(/\r\n/g, '\n').split('\n') : [];
+      const lcs = computeLCS(a, b);
+      const result =[];
+      let ai = 0, bi = 0, li = 0;
+      while (ai < a.length || bi < b.length) {
+          if (li < lcs.length) {
+              while (ai < lcs[li][0]) result.push({ type: 'removed', text: a[ai++] });
+              while (bi < lcs[li][1]) result.push({ type: 'added', text: b[bi++] });
+              result.push({ type: 'unchanged', text: a[ai++] });
+              bi++; li++;
+          } else {
+              while (ai < a.length) result.push({ type: 'removed', text: a[ai++] });
+              while (bi < b.length) result.push({ type: 'added', text: b[bi++] });
+          }
+      }
+      return result;
+  }
+
+  function highlightInlineDiff(oldLine, newLine) {
+      const tokenize = s => s.match(/[\w]+|[^\w\s]+|\s+/g) || [];
+      const a = tokenize(oldLine);
+      const b = tokenize(newLine);
+      const lcs = computeLCS(a, b);
+      let ai = 0, bi = 0, li = 0;
+      let oldHtml = '', newHtml = '';
+      
+      const wrapSegment = (text, type) => {
+          if (!text) return '';
+          return `<span class="scp-diff-word-${type}">${escHtml(text)}</span>`;
+      };
+
+      while (ai < a.length || bi < b.length) {
+          if (li < lcs.length) {
+              let r = '', ad = '';
+              while (ai < lcs[li][0]) r += a[ai++];
+              while (bi < lcs[li][1]) ad += b[bi++];
+              
+              oldHtml += wrapSegment(r, 'rem');
+              newHtml += wrapSegment(ad, 'add');
+              
+              const match = escHtml(a[ai]);
+              oldHtml += match; newHtml += match;
+              ai++; bi++; li++;
+          } else {
+              let r = '', ad = '';
+              while (ai < a.length) r += a[ai++];
+              while (bi < b.length) ad += b[bi++];
+              
+              oldHtml += wrapSegment(r, 'rem');
+              newHtml += wrapSegment(ad, 'add');
+          }
+      }
+      return { oldHtml, newHtml };
+  }
+
+  function processDiffLinesForInline(diffLines) {
+      const result =[];
+      let i = 0;
+      while (i < diffLines.length) {
+          if (diffLines[i].type === 'removed') {
+              let remStart = i;
+              while (i < diffLines.length && diffLines[i].type === 'removed') i++;
+              let remEnd = i;
+              
+              let addStart = i;
+              while (i < diffLines.length && diffLines[i].type === 'added') i++;
+              let addEnd = i;
+              
+              const remLines = diffLines.slice(remStart, remEnd);
+              const addLines = diffLines.slice(addStart, addEnd);
+              
+              let maxLen = Math.max(remLines.length, addLines.length);
+              for (let j = 0; j < maxLen; j++) {
+                  if (j < remLines.length && j < addLines.length) {
+                      const { oldHtml, newHtml } = highlightInlineDiff(remLines[j].text, addLines[j].text);
+                      result.push({ type: 'removed', html: oldHtml });
+                      result.push({ type: 'added', html: newHtml });
+                  } else if (j < remLines.length) {
+                      result.push({ type: 'removed', html: escHtml(remLines[j].text) });
+                  } else {
+                      result.push({ type: 'added', html: escHtml(addLines[j].text) });
+                  }
+              }
+          } else if (diffLines[i].type === 'added') {
+              result.push({ type: 'added', html: escHtml(diffLines[i].text) });
+              i++;
+          } else {
+              result.push({ type: 'unchanged', html: escHtml(diffLines[i].text) });
+              i++;
+          }
+      }
+      return result;
+  }
+
+  function renderDiffUnified(diffLines) {
+      if (!diffLines.length) return '<div style="padding:20px;color:var(--scp-text-muted);text-align:center">No changes to display</div>';
+      const processed = processDiffLinesForInline(diffLines);
+      return `<div class="scp-diff-unified">${processed.map(l => {
+        const cls = l.type === 'added' ? 'scp-diff-add' : l.type === 'removed' ? 'scp-diff-rem' : 'scp-diff-ctx';
+        const pfx = l.type === 'added' ? '+' : l.type === 'removed' ? '-' : ' ';
+        return `<div class="${cls}"><span class="scp-diff-pfx">${pfx}</span>${l.html}</div>`;
+    }).join('')}</div>`;
+  }
+
+  function renderDiffSplit(original, modified) {
+      const a = original ? original.replace(/\r\n/g, '\n').split('\n') : [];
+      const b = modified ? modified.replace(/\r\n/g, '\n').split('\n') : [];
+      const lcs = computeLCS(a, b);
+      const rows =[];
+      let ai = 0, bi = 0, li = 0;
+      
+      const processMismatch = (startA, endA, startB, endB) => {
+          const remLines = [], addLines =[];
+          let currAi = startA, currBi = startB;
+          while (currAi < endA) remLines.push(a[currAi++]);
+          while (currBi < endB) addLines.push(b[currBi++]);
+          
+          const maxLen = Math.max(remLines.length, addLines.length);
+          for (let j = 0; j < maxLen; j++) {
+              let htmlA = '', htmlB = '', clsA = '', clsB = '';
+              if (j < remLines.length && j < addLines.length) {
+                  const { oldHtml, newHtml } = highlightInlineDiff(remLines[j], addLines[j]);
+                  htmlA = oldHtml; htmlB = newHtml;
+                  clsA = 'scp-diff-rem'; clsB = 'scp-diff-add';
+              } else if (j < remLines.length) {
+                  htmlA = escHtml(remLines[j]); clsA = 'scp-diff-rem';
+              } else if (j < addLines.length) {
+                  htmlB = escHtml(addLines[j]); clsB = 'scp-diff-add';
+              }
+              rows.push(`<tr><td class="${clsA}">${htmlA}</td><td class="${clsB}">${htmlB}</td></tr>`);
+          }
+      };
+
+      while (ai < a.length || bi < b.length) {
+          if (li < lcs.length) {
+              processMismatch(ai, lcs[li][0], bi, lcs[li][1]);
+              ai = lcs[li][0]; bi = lcs[li][1];
+              rows.push(`<tr class="scp-diff-ctx"><td>${escHtml(a[ai++])}</td><td>${escHtml(b[bi++])}</td></tr>`);
+              li++;
+          } else {
+              processMismatch(ai, a.length, bi, b.length);
+              ai = a.length; bi = b.length;
+          }
+      }
+      return `<table class="scp-diff-split-table"><thead><tr><th>Original</th><th>Modified</th></tr></thead><tbody>${rows.join('')}</tbody></table>`;
+  }
+
+  function openTextDiffModal(title, originalText, newText) {
+      _dbgAdd('LB_DIFF_MODAL_TOGGLE', { title });
+
+      const modal = document.getElementById('scp-diff-modal');
+      if (!modal) return;
+      
+      const diffLines = computeLineDiff(originalText, newText);
+      const titleEl = modal.querySelector('.scp-diff-modal-title');
+      if (titleEl) titleEl.textContent = title;
+
+      const body = document.getElementById('scp-diff-body');
+      if (body) body.innerHTML = renderDiffSplit(originalText, newText);
+
+      modal.querySelectorAll('[data-diff-tab]').forEach(tab => {
+          tab.classList.toggle('active', tab.dataset.diffTab === 'split');
+          tab.onclick = () => {
+              modal.querySelectorAll('[data-diff-tab]').forEach(t => t.classList.remove('active'));
+              tab.classList.add('active');
+              if (body) {
+                  body.innerHTML = tab.dataset.diffTab === 'split' 
+                      ? renderDiffSplit(originalText, newText) 
+                      : renderDiffUnified(diffLines);
+              }
+          };
+      });
+      modal.style.display = 'flex';
+      Promise.resolve().then(function () { return uiWindow; }).then(m => m.bringWindowToFront());
+  }
+
+  // Shared grouped Proposal Card UI component.
+  // Used by Lorebook, Character Card, and Persona proposals so large batches (30+ items)
+  // stay fast, filterable, reviewable with diffs, and 1-click undoable.
+
+
+  /**
+   * Render a grouped, filterable, checkbox-selectable Proposal Card with lazy edit drawers,
+   * Diff Modal hooks, partial-failure retention, and 1-click Undo.
+   *
+   * @param {object} opts
+   * @param {string} opts.cardClass       Extra CSS class (e.g. 'scp-lb-proposal-card')
+   * @param {string} opts.msgId           Parent message ID for data-for attribute
+   * @param {string} opts.iconHtml        Header icon HTML
+   * @param {string} opts.title           Card title (e.g. 'Lorebook Changes')
+   * @param {HTMLElement|null} [opts.headerExtraEl] Optional element rendered in header (e.g. book picker)
+   * @param {string|null} [opts.warningText] Optional warning banner text
+   * @param {Array<object>} opts.items    Items to render. Each item:
+   *   {
+   *     id: string,
+   *     action: string,          // e.g. 'add' | 'edit' | 'delete' | 'set' | 'patch' | 'rename' | 'create'
+   *     actionLabel?: string,    // badge text (defaults to action.toUpperCase())
+   *     title: string,           // primary item title
+   *     subtitle?: string,       // optional meta (e.g. UID, keys, target field)
+   *     preview?: string,        // short summary/preview text
+   *     selected?: boolean,      // default true
+   *     hasDiff?: boolean,       // show Diff button
+   *     data?: any,              // domain payload
+   *   }
+   * @param {(item: object) => void} [opts.onDiff]           Open diff modal for an item
+   * @param {(item: object, container: HTMLElement) => void} [opts.renderEditPanel] Lazy edit panel builder
+   * @param {(selectedItems: Array<object>) => Promise<{
+   *   applied: Array<{ item: object, summary: string }>,
+   *   failed: Array<{ item: object, error: string }>,
+   *   backupId?: string | null,
+   *   historyLines?: string[],
+   * }>} opts.onApply
+   * @param {(backupId: string) => Promise<boolean>} [opts.onUndo]
+   * @param {() => void} [opts.onDismiss]
+   * @returns {HTMLElement}
+   */
+  function createGroupedProposalCard(opts) {
+      const {
+          cardClass = '',
+          msgId = '',
+          iconHtml = I.edit,
+          title = 'Proposed Changes',
+          headerExtraEl = null,
+          warningText = null,
+          items: initialItems = [],
+          onDiff = null,
+          renderEditPanel = null,
+          onApply,
+          onUndo = null,
+          undoLabel = 'Undo',
+          onDismiss = null,
+      } = opts;
+
+      let activeItems = initialItems.map((it, idx) => ({
+          ...it,
+          _key: it.id || `item_${idx}`,
+          _selected: it.selected !== false,
+          _error: null,
+      }));
+
+      let activeFilter = 'all';
+      let searchQuery = '';
+      let collapsed = false;
+      let applying = false;
+
+      const card = document.createElement('div');
+      card.className = `scp-prop-card ${cardClass}`.trim();
+      if (msgId) card.dataset.for = msgId;
+
+      // ── Header ──
+      const header = document.createElement('div');
+      header.className = 'scp-prop-header';
+
+      const titleWrap = document.createElement('div');
+      titleWrap.className = 'scp-prop-title-wrap';
+      titleWrap.innerHTML = `<span class="scp-prop-icon">${iconHtml}</span><span class="scp-prop-title">${escHtml(title)}</span>`;
+
+      const summaryBadge = document.createElement('span');
+      summaryBadge.className = 'scp-prop-summary';
+      titleWrap.appendChild(summaryBadge);
+
+      const collapseBtn = document.createElement('button');
+      collapseBtn.className = 'scp-prop-icon-btn';
+      collapseBtn.title = 'Collapse / Expand';
+      collapseBtn.textContent = '▾';
+
+      header.append(titleWrap);
+      if (headerExtraEl) {
+          const extraWrap = document.createElement('div');
+          extraWrap.className = 'scp-prop-header-extra';
+          extraWrap.appendChild(headerExtraEl);
+          header.appendChild(extraWrap);
+      }
+      header.appendChild(collapseBtn);
+      card.appendChild(header);
+
+      const bodyWrap = document.createElement('div');
+      bodyWrap.className = 'scp-prop-body';
+      card.appendChild(bodyWrap);
+
+      if (warningText) {
+          const warn = document.createElement('div');
+          warn.className = 'scp-prop-warning';
+          warn.textContent = warningText;
+          bodyWrap.appendChild(warn);
+      }
+
+      // ── Filter bar (auto-shown for >= 6 items) ──
+      const filterBar = document.createElement('div');
+      filterBar.className = 'scp-prop-filter-bar';
+      bodyWrap.appendChild(filterBar);
+
+      // ── Items container ──
+      const listEl = document.createElement('div');
+      listEl.className = 'scp-prop-list';
+      bodyWrap.appendChild(listEl);
+
+      // ── Footer ──
+      const footer = document.createElement('div');
+      footer.className = 'scp-prop-footer';
+
+      const selControls = document.createElement('div');
+      selControls.className = 'scp-prop-sel-controls';
+      const selAllBtn = document.createElement('button');
+      selAllBtn.className = 'scp-prop-link-btn';
+      selAllBtn.textContent = 'All';
+      const selNoneBtn = document.createElement('button');
+      selNoneBtn.className = 'scp-prop-link-btn';
+      selNoneBtn.textContent = 'None';
+      selControls.append(selAllBtn, selNoneBtn);
+
+      const actionBtns = document.createElement('div');
+      actionBtns.className = 'scp-prop-actions';
+
+      const dismissBtn = document.createElement('button');
+      dismissBtn.className = 'scp-prop-btn scp-prop-btn-ghost';
+      dismissBtn.textContent = 'Dismiss';
+
+      const applyBtn = document.createElement('button');
+      applyBtn.className = 'scp-prop-btn scp-prop-btn-primary';
+
+      actionBtns.append(dismissBtn, applyBtn);
+      footer.append(selControls, actionBtns);
+      bodyWrap.appendChild(footer);
+
+      // ── Result / Undo Banner ──
+      const resultBanner = document.createElement('div');
+      resultBanner.className = 'scp-prop-result';
+      resultBanner.style.display = 'none';
+      card.appendChild(resultBanner);
+
+      const _updateSummary = () => {
+          const counts = {};
+          for (const it of activeItems) {
+              const k = (it.action || 'edit').toLowerCase();
+              counts[k] = (counts[k] || 0) + 1;
+          }
+          const breakdown = Object.entries(counts).map(([k, n]) => `${n} ${k}`).join(', ');
+          summaryBadge.textContent = `${activeItems.length} item${activeItems.length === 1 ? '' : 's'}${breakdown ? ` · ${breakdown}` : ''}`;
+
+          const selectedCount = activeItems.filter(it => it._selected).length;
+          applyBtn.textContent = `Apply Selected (${selectedCount})`;
+          applyBtn.disabled = applying || selectedCount === 0;
+          selControls.style.display = activeItems.length > 1 ? 'flex' : 'none';
+      };
+
+      const _renderFilterBar = () => {
+          if (activeItems.length < 6) {
+              filterBar.style.display = 'none';
+              return;
+          }
+          filterBar.style.display = 'flex';
+          filterBar.innerHTML = '';
+
+          const actions = ['all', ...new Set(activeItems.map(it => (it.action || 'edit').toLowerCase()))];
+          const pillsWrap = document.createElement('div');
+          pillsWrap.className = 'scp-prop-pills';
+          for (const act of actions) {
+              const pill = document.createElement('button');
+              pill.className = `scp-prop-pill${activeFilter === act ? ' active' : ''}`;
+              const cnt = act === 'all' ? activeItems.length : activeItems.filter(i => (i.action || 'edit').toLowerCase() === act).length;
+              pill.textContent = `${act === 'all' ? 'All' : act.toUpperCase()} (${cnt})`;
+              pill.addEventListener('click', () => {
+                  activeFilter = act;
+                  _renderFilterBar();
+                  _renderList();
+              });
+              pillsWrap.appendChild(pill);
+          }
+
+          const searchInp = document.createElement('input');
+          searchInp.type = 'text';
+          searchInp.className = 'scp-prop-search';
+          searchInp.placeholder = 'Filter items…';
+          searchInp.value = searchQuery;
+          searchInp.addEventListener('input', () => {
+              searchQuery = searchInp.value;
+              _renderList();
+          });
+
+          filterBar.append(pillsWrap, searchInp);
+      };
+
+      const _getVisibleItems = () => {
+          const lq = searchQuery.trim().toLowerCase();
+          return activeItems.filter(it => {
+              if (activeFilter !== 'all' && (it.action || 'edit').toLowerCase() !== activeFilter) return false;
+              if (lq) {
+                  const hay = `${it.group || ''} ${it.title || ''} ${it.subtitle || ''} ${it.preview || ''}`.toLowerCase();
+                  if (!hay.includes(lq)) return false;
+              }
+              return true;
+          });
+      };
+
+      const _renderList = () => {
+          listEl.innerHTML = '';
+          const visible = _getVisibleItems();
+          if (!visible.length) {
+              const empty = document.createElement('div');
+              empty.className = 'scp-prop-empty';
+              empty.textContent = activeItems.length ? 'No items match this filter.' : 'All items processed.';
+              listEl.appendChild(empty);
+              _updateSummary();
+              return;
+          }
+
+          const frag = document.createDocumentFragment();
+          let lastGroup = null;
+          for (const it of visible) {
+              if (it.group && it.group !== lastGroup) {
+                  lastGroup = it.group;
+                  const grpEl = document.createElement('div');
+                  grpEl.className = 'scp-prop-group-hdr';
+                  grpEl.textContent = it.group;
+                  frag.appendChild(grpEl);
+              }
+              const row = document.createElement('div');
+              const actCls = (it.action || 'edit').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+              row.className = `scp-prop-item${it._error ? ' scp-prop-item-error' : ''}`;
+
+              const top = document.createElement('div');
+              top.className = 'scp-prop-item-top';
+
+              const cb = document.createElement('input');
+              cb.type = 'checkbox';
+              cb.className = 'scp-prop-cb';
+              cb.checked = it._selected;
+              cb.addEventListener('change', () => {
+                  it._selected = cb.checked;
+                  _updateSummary();
+              });
+
+              const badge = document.createElement('span');
+              badge.className = `scp-prop-badge scp-prop-badge-${actCls}`;
+              badge.textContent = it.actionLabel || (it.action || 'edit').toUpperCase();
+
+              const info = document.createElement('div');
+              info.className = 'scp-prop-item-info';
+              const tEl = document.createElement('div');
+              tEl.className = 'scp-prop-item-title';
+              tEl.textContent = it.title || '';
+              info.appendChild(tEl);
+              if (it.subtitle) {
+                  const subEl = document.createElement('div');
+                  subEl.className = 'scp-prop-item-sub';
+                  subEl.textContent = it.subtitle;
+                  info.appendChild(subEl);
+              }
+
+              const itemBtns = document.createElement('div');
+              itemBtns.className = 'scp-prop-item-btns';
+
+              if (onDiff && it.hasDiff !== false) {
+                  const diffBtn = document.createElement('button');
+                  diffBtn.className = 'scp-prop-mini-btn';
+                  diffBtn.textContent = 'Diff';
+                  diffBtn.title = 'Compare before & after';
+                  diffBtn.addEventListener('click', e => { e.stopPropagation(); onDiff(it); });
+                  itemBtns.appendChild(diffBtn);
+              }
+
+              let editDrawer = null;
+              if (renderEditPanel) {
+                  const editBtn = document.createElement('button');
+                  editBtn.className = 'scp-prop-mini-btn';
+                  editBtn.textContent = 'Edit';
+                  editBtn.title = 'Modify before applying';
+                  editBtn.addEventListener('click', e => {
+                      e.stopPropagation();
+                      if (!editDrawer) {
+                          editDrawer = document.createElement('div');
+                          editDrawer.className = 'scp-prop-edit-drawer';
+                          renderEditPanel(it, editDrawer);
+                          row.appendChild(editDrawer);
+                          editBtn.classList.add('active');
+                      } else {
+                          const hidden = editDrawer.style.display === 'none';
+                          editDrawer.style.display = hidden ? '' : 'none';
+                          editBtn.classList.toggle('active', hidden);
+                      }
+                  });
+                  itemBtns.appendChild(editBtn);
+              }
+
+              top.append(cb, badge, info, itemBtns);
+              row.appendChild(top);
+
+              if (it.preview) {
+                  const prev = document.createElement('div');
+                  prev.className = 'scp-prop-item-preview';
+                  prev.textContent = it.preview;
+                  row.appendChild(prev);
+              }
+
+              if (it._error) {
+                  const errEl = document.createElement('div');
+                  errEl.className = 'scp-prop-item-err-msg';
+                  errEl.textContent = `⚠ ${it._error}`;
+                  row.appendChild(errEl);
+              }
+
+              frag.appendChild(row);
+          }
+          listEl.appendChild(frag);
+          _updateSummary();
+      };
+
+      collapseBtn.addEventListener('click', () => {
+          collapsed = !collapsed;
+          bodyWrap.style.display = collapsed ? 'none' : '';
+          collapseBtn.textContent = collapsed ? '▸' : '▾';
+      });
+
+      selAllBtn.addEventListener('click', () => {
+          for (const it of _getVisibleItems()) it._selected = true;
+          _renderList();
+      });
+      selNoneBtn.addEventListener('click', () => {
+          for (const it of _getVisibleItems()) it._selected = false;
+          _renderList();
+      });
+
+      dismissBtn.addEventListener('click', () => {
+          if (onDismiss) onDismiss();
+          card.remove();
+      });
+
+      applyBtn.addEventListener('click', async () => {
+          if (applying) return;
+          const selected = activeItems.filter(it => it._selected);
+          if (!selected.length) return;
+          applying = true;
+          applyBtn.disabled = true;
+          applyBtn.textContent = 'Applying…';
+
+          try {
+              const res = await onApply(selected);
+              const appliedList = Array.isArray(res?.applied) ? res.applied : [];
+              const failedList = Array.isArray(res?.failed) ? res.failed : [];
+              const backupId = res?.backupId || null;
+
+              const appliedKeys = new Set(appliedList.map(a => a.item?._key));
+              const failedMap = new Map(failedList.map(f => [f.item?._key, f.error || 'Failed to apply']));
+
+              // Retain unselected items AND failed items (with error banners) so nothing is silently lost.
+              activeItems = activeItems
+                  .filter(it => !appliedKeys.has(it._key))
+                  .map(it => failedMap.has(it._key) ? { ...it, _error: failedMap.get(it._key), _selected: true } : it);
+
+              // Show result + 1-click Undo banner when anything was applied
+              if (appliedList.length > 0) {
+                  resultBanner.style.display = 'flex';
+                  resultBanner.innerHTML = '';
+                  const msgSpan = document.createElement('span');
+                  msgSpan.className = 'scp-prop-result-text';
+                  msgSpan.textContent = `✓ Applied ${appliedList.length} change${appliedList.length === 1 ? '' : 's'}${failedList.length ? ` (${failedList.length} failed — kept below)` : ''}.`;
+                  resultBanner.appendChild(msgSpan);
+
+                  if (backupId && onUndo) {
+                      const undoBtn = document.createElement('button');
+                      undoBtn.className = 'scp-prop-btn scp-prop-btn-undo';
+                      undoBtn.textContent = undoLabel;
+                      undoBtn.addEventListener('click', async () => {
+                          undoBtn.disabled = true;
+                          undoBtn.textContent = 'Undoing…';
+                          const ok = await onUndo(backupId);
+                          if (ok) {
+                              msgSpan.textContent = '↺ Changes undone and previous state restored.';
+                              undoBtn.remove();
+                          } else {
+                              undoBtn.disabled = false;
+                              undoBtn.textContent = 'Undo failed — retry';
+                          }
+                      });
+                      resultBanner.appendChild(undoBtn);
+                  }
+              }
+
+              if (activeItems.length === 0) {
+                  bodyWrap.style.display = 'none';
+                  collapseBtn.style.display = 'none';
+                  summaryBadge.textContent = 'Applied';
+              } else {
+                  _renderFilterBar();
+                  _renderList();
+              }
+          } catch (err) {
+              resultBanner.style.display = 'flex';
+              resultBanner.innerHTML = `<span class="scp-prop-result-text scp-prop-result-err">⚠ ${escHtml(err?.message || String(err))}</span>`;
+          } finally {
+              applying = false;
+              _updateSummary();
+          }
+      });
+
+      _renderFilterBar();
+      _renderList();
+      return card;
+  }
+
   const SM = { msg:0, regen:1, sess:2, tokIn:3, tokOut:4, qp:5, lb:6, edit:7 };
   const _STAT_N = 8;
   const _STAT_META = [
@@ -13492,113 +15984,6 @@ ${scopeHtml}
       openTextDiffModal(title, originalContent, newContent);
   }
 
-  function renderLBHistoryContent(msg, contentEl) {
-      contentEl.innerHTML = '';
-      const lines = msg.appliedLines || [];
-      const accepted = lines.filter(l => l.includes('ACCEPTED')).length;
-      const rejected = lines.filter(l => l.includes('REJECTED')).length;
-      const dismissed = lines.filter(l => l.includes('DISMISSED')).length;
-
-      const summaryParts = [];
-      if (accepted) summaryParts.push(`${accepted} applied`);
-      if (rejected) summaryParts.push(`${rejected} rejected`);
-      if (dismissed) summaryParts.push(`${dismissed} dismissed`);
-      const summaryStr = summaryParts.length ? summaryParts.join(', ') : `${lines.length} change${lines.length !== 1 ? 's' : ''}`;
-
-      const summaryRow = document.createElement('div');
-      summaryRow.style.cssText = 'font-size:12px;font-weight:600;color:var(--scp-text);margin-bottom:4px';
-      summaryRow.textContent = `System Notification: ${summaryStr}`;
-      contentEl.appendChild(summaryRow);
-
-      if (lines.length) {
-          const details = document.createElement('details');
-          details.className = 'scp-hist-details';
-          const summary = document.createElement('summary');
-          summary.className = 'scp-hist-summary';
-          summary.textContent = 'Show details';
-          details.appendChild(summary);
-
-          const detailsBody = document.createElement('div');
-          detailsBody.className = 'scp-hist-body';
-          for (const line of lines) {
-              const stripped = line.replace(/\*\*/g, '').replace(/`/g, '');
-              const isAccepted = stripped.includes('ACCEPTED');
-              const isRejected = stripped.includes('REJECTED') && !stripped.includes('DISMISSED');
-              const dot = document.createElement('div');
-              dot.className = 'scp-hist-item';
-              dot.style.cssText = `display:flex;align-items:baseline;gap:6px;padding:2px 0;font-size:11px;color:${isAccepted ? 'var(--scp-success)' : isRejected ? 'var(--scp-danger)' : 'var(--scp-text-muted)'}`;
-              const marker = document.createElement('span');
-              marker.style.cssText = `width:5px;height:5px;border-radius:50%;background:currentColor;flex-shrink:0;margin-top:5px;display:inline-block`;
-              const text = document.createElement('span');
-              const m2 = stripped.match(/(?:ACCEPTED|REJECTED|DISMISSED[^:]*): (.+)/);
-              text.textContent = m2 ? m2[1] : stripped;
-              dot.appendChild(marker);
-              dot.appendChild(text);
-              detailsBody.appendChild(dot);
-          }
-          details.appendChild(detailsBody);
-          contentEl.appendChild(details);
-      }
-  }
-
-  function appendLBHistoryEl(msg, afterMsgId = null) {
-      const c = document.getElementById('scp-messages');
-      if (!c) return;
-      c.querySelector('.scp-empty-state')?.remove();
-
-      const wrap = document.createElement('div');
-      wrap.className = 'scp-msg scp-msg-lb-history';
-      wrap.dataset.id = msg.id;
-
-      const avatar = document.createElement('div');
-      avatar.className = 'scp-msg-avatar scp-msg-avatar-lb';
-      
-      if (msg.isCharEditHistory) {
-          avatar.innerHTML = '<i class="fa-solid fa-user-pen" style="font-size:14px; padding-left:1px;"></i>';
-      } else if (msg.isPersonaEditHistory) {
-          avatar.innerHTML = '<i class="fa-solid fa-id-card" style="font-size:14px; padding-left:1px;"></i>';
-      } else if (msg.isChatEditHistory) {
-          avatar.innerHTML = '<i class="fa-solid fa-comments" style="font-size:14px; padding-left:1px;"></i>';
-      } else {
-          avatar.innerHTML = I.book;
-      }
-
-      const body = document.createElement('div');
-      body.className = 'scp-msg-body';
-
-      const contentEl = document.createElement('div');
-      contentEl.className = 'scp-msg-content scp-lb-history-content';
-      renderLBHistoryContent(msg, contentEl);
-
-      const meta = document.createElement('div');
-      meta.className = 'scp-msg-meta';
-      meta.textContent = new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
-      const closeBtn = document.createElement('button');
-      closeBtn.className = 'scp-msg-btn scp-lb-history-close';
-      closeBtn.innerHTML = I.x;
-      closeBtn.title = 'Dismiss notification';
-      closeBtn.addEventListener('click', () => {
-          const session = getCurrentSession();
-          deleteMsg(session, msg.id);
-          wrap.remove();
-          updateMsgCount(session);
-      });
-
-      body.appendChild(contentEl);
-      body.appendChild(closeBtn);
-      body.appendChild(meta);
-      wrap.appendChild(avatar); wrap.appendChild(body);
-      
-      const anchor = afterMsgId
-          ? (c.querySelector(`.scp-lb-proposal-card[data-for="${afterMsgId}"]`) || c.querySelector(`.scp-msg[data-id="${afterMsgId}"]`))
-          : null;
-      if (anchor) anchor.after(wrap);
-      else c.appendChild(wrap);
-      updateMsgCount(getCurrentSession());
-      if (!anchor) scrollToBottom();
-  }
-
   function logLBHistoryChanges(changes, statusStr, afterMsgId = null) {
       if (!changes || !changes.length) return;
       try {
@@ -14483,7 +16868,7 @@ ${scopeHtml}
           const s = getSettings();
           Object.values(wiCache[state.lbActiveBook].entries).forEach(e => { s.lorebookEntryOverrides[getEntryOverrideKey(state.lbActiveBook, e)] = true; });
           saveSettings(); renderEntryList(state.lbActiveBook, state.lbSearchQuery);
-          Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession()));
+          updateMsgCount(getCurrentSession());
       });
       
       document.getElementById('scp-lb-disable-all')?.addEventListener('click', () => {
@@ -14491,7 +16876,7 @@ ${scopeHtml}
           const s = getSettings();
           Object.values(wiCache[state.lbActiveBook].entries).forEach(e => { s.lorebookEntryOverrides[getEntryOverrideKey(state.lbActiveBook, e)] = false; });
           saveSettings(); renderEntryList(state.lbActiveBook, state.lbSearchQuery);
-          Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession()));
+          updateMsgCount(getCurrentSession());
       });
       
       document.getElementById('scp-lb-reset-overrides')?.addEventListener('click', async () => {
@@ -14501,7 +16886,7 @@ ${scopeHtml}
           const s = getSettings();
           if (wiCache[state.lbActiveBook]) Object.values(wiCache[state.lbActiveBook].entries).forEach(e => { delete s.lorebookEntryOverrides[getEntryOverrideKey(state.lbActiveBook, e)]; });
           saveSettings(); renderEntryList(state.lbActiveBook, state.lbSearchQuery);
-          Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession()));
+          updateMsgCount(getCurrentSession());
       });
 
       document.getElementById('scp-lb-add-entry')?.addEventListener('click', addNewEntry);
@@ -14534,7 +16919,7 @@ ${scopeHtml}
               ['scp-lb-inj-default', 'scp-lb-inj-force-on', 'scp-lb-inj-force-off'].forEach(bid => document.getElementById(bid)?.classList.remove('active'));
               document.getElementById(id)?.classList.add('active');
               showEntryDetail(state.lbEntryDetailEntry, state.lbEntryDetailBook);
-              Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession()));
+              updateMsgCount(getCurrentSession());
           });
       });
 
@@ -14555,7 +16940,6 @@ ${scopeHtml}
     __proto__: null,
     _applyLBBookCheckState: _applyLBBookCheckState,
     addNewEntry: addNewEntry,
-    appendLBHistoryEl: appendLBHistoryEl,
     applyLBChanges: applyLBChanges,
     closeLorebookManager: closeLorebookManager,
     cycleEntryOverride: cycleEntryOverride,
@@ -14566,7 +16950,6 @@ ${scopeHtml}
     reconstructLBChangesBlock: reconstructLBChangesBlock,
     refreshLorebookList: refreshLorebookList,
     renderEntryList: renderEntryList,
-    renderLBHistoryContent: renderLBHistoryContent,
     renderProposalCard: renderProposalCard,
     saveEntryDetail: saveEntryDetail,
     setupLorebookManagerListeners: setupLorebookManagerListeners,
@@ -14575,6 +16958,1283 @@ ${scopeHtml}
     updateLBFooterInfo: updateLBFooterInfo,
     viewLorebookEntries: viewLorebookEntries
   });
+
+  const FIELD_GROUPS = [
+      { title: 'Identity', fields: [
+          { key: 'name', label: 'Name' },
+          { key: 'tags', label: 'Tags' },
+          { key: 'description', label: 'Description', multiline: true },
+          { key: 'personality', label: 'Personality', multiline: true },
+      ]},
+      { title: 'Scene', fields: [
+          { key: 'scenario', label: 'Scenario', multiline: true },
+          { key: 'first_mes', label: 'First Message', multiline: true },
+          { key: 'mes_example', label: 'Example Dialogue', multiline: true },
+      ]},
+      { title: 'Advanced', fields: [
+          { key: 'system_prompt', label: 'Main Prompt Override', multiline: true },
+          { key: 'post_history_instructions', label: 'Post-History Instructions', multiline: true },
+          { key: 'creator_notes', label: 'Creator Notes', multiline: true },
+      ]},
+  ];
+
+  const OV_FIELDS = [
+      { key: 'tags', label: 'Tags' }, { key: 'description', label: 'Description' },
+      { key: 'personality', label: 'Personality' }, { key: 'scenario', label: 'Scenario' },
+      { key: 'first_mes', label: 'First Message' }, { key: 'mes_example', label: 'Example Dialogue' },
+      { key: 'authors_note', label: "Author's Note" }, { key: 'system_prompt', label: 'Main Prompt Override' },
+      { key: 'post_history_instructions', label: 'Post-History Instructions' },
+      { key: 'alternate_greetings', label: 'Alternate Greetings' },
+      { key: 'creator_notes', label: 'Creator Notes' },
+  ];
+
+  // ─── Module State ─────────────────────────────────────────────────────────────
+
+  let _selectedEntityId = null;
+  let _lastActiveTab = 'info';
+  let _lastScrollTop = 0;
+  let _currentIsDirty = false;
+  let _currentSaveFn = null;
+  let _charScope = 'session'; // 'session' | 'all'
+  let _charSearchQuery = '';
+
+  // ─── Helpers ──────────────────────────────────────────────────────────────────
+
+  function _showUnsavedDialog(onSave, onDiscard) {
+      const overlay = document.createElement('div');
+      overlay.className = 'scp-dialog-overlay';
+      overlay.style.zIndex = '2147483055';
+      overlay.innerHTML = `
+        <div class="scp-dialog-box">
+            <div class="scp-dialog-title">Unsaved Changes</div>
+            <div class="scp-dialog-msg">You have unsaved changes to character fields. What would you like to do?</div>
+            <div class="scp-dialog-btns">
+                <button class="scp-dialog-btn scp-dialog-cancel" id="_uc_cancel">Cancel</button>
+                <button class="scp-dialog-btn scp-dialog-cancel" id="_uc_discard" style="color:var(--scp-danger,#ff5c5c)">Discard</button>
+                <button class="scp-dialog-btn scp-dialog-ok" id="_uc_save">Save &amp; Exit</button>
+            </div>
+        </div>`;
+      document.body.appendChild(overlay);
+      requestAnimationFrame(() => overlay.classList.add('visible'));
+      const close = () => { overlay.classList.remove('visible'); setTimeout(() => overlay.remove(), 150); };
+      let _md = null;
+      overlay.addEventListener('mousedown', e => { _md = e.target; });
+      overlay.addEventListener('click', e => { if (e.target === overlay && _md === overlay) close(); });
+      overlay.querySelector('#_uc_cancel').addEventListener('click', () => close());
+      overlay.querySelector('#_uc_discard').addEventListener('click', () => { close(); onDiscard(); });
+      overlay.querySelector('#_uc_save').addEventListener('click', async () => { close(); await onSave(); });
+  }
+
+  function _getPersonaEntity() {
+      const ctx = SillyTavern.getContext();
+      const avatar = getActivePersonaId();
+      return { id: '__persona__', name: ctx.name1 || 'User', avatar: avatar || '', isPersona: true };
+  }
+
+  function _avatarUrl(entity) {
+      const ctx = SillyTavern.getContext();
+      try {
+          if (entity.isPersona) {
+              if (typeof ctx.getThumbnailUrl === 'function') return ctx.getThumbnailUrl('persona', entity.avatar);
+              return `/User Avatars/${entity.avatar}`;
+          }
+          if (typeof ctx.getThumbnailUrl === 'function') return ctx.getThumbnailUrl('avatar', entity.avatar);
+          return `/characters/${entity.avatar}`;
+      } catch (_) { return ''; }
+  }
+
+  async function _calcTotalTokens(entity) {
+      const apiMod = await Promise.resolve().then(function () { return api; });
+      let text = '';
+      if (entity.isPersona) {
+          text = getUserPersona();
+      } else {
+          const fields = ['description', 'personality', 'scenario', 'first_mes', 'mes_example', 'system_prompt', 'post_history_instructions'];
+          text = fields.map(f => String(getCharFieldValue(entity.char, f) || '')).join('\n');
+      }
+      return apiMod.estimateTokens(text);
+  }
+
+  // ─── List ─────────────────────────────────────────────────────────────────────
+
+  function _getCharWorkspaceMode(avatar) {
+      const ws = getEffectiveWorkspaceItems(getActiveSession(false));
+      const found = ws.find(it => it.type === 'character' && it.id === avatar);
+      return found ? found.mode : null;
+  }
+
+  function _buildCharListRow(entity, s) {
+      const row = document.createElement('div');
+      row.className = 'scp-char-row';
+      row.dataset.id = entity.id;
+
+      const avatarImg = document.createElement('img');
+      avatarImg.className = 'scp-char-row-avatar';
+      avatarImg.src = _avatarUrl(entity);
+      avatarImg.onerror = () => { avatarImg.style.visibility = 'hidden'; };
+
+      const name = document.createElement('span');
+      name.className = 'scp-char-row-name';
+      name.textContent = entity.name;
+
+      row.appendChild(avatarImg);
+      row.appendChild(name);
+
+      if (entity.isPersona) {
+          const lock = document.createElement('span');
+          lock.className = 'scp-char-row-lock';
+          lock.innerHTML = I.lock;
+          lock.title = 'Adding Persona to context is managed in global settings.';
+          row.appendChild(lock);
+      } else {
+          const wsMode = _getCharWorkspaceMode(entity.id);
+          const wsPill = document.createElement('button');
+          wsPill.type = 'button';
+          wsPill.className = `scp-mgr-ws-pill${wsMode ? ` scp-mgr-ws-pill--${wsMode}` : ''}`;
+          wsPill.textContent = wsMode === 'full' ? 'Full' : wsMode === 'index' ? 'Idx' : wsMode === 'muted' ? 'Mute' : '+ Sess';
+          wsPill.title = wsMode
+              ? `In session workspace (${wsMode}) — click to cycle Idx → Full → Remove`
+              : 'Add character to active session workspace (Index tier)';
+          wsPill.addEventListener('click', e => {
+              e.stopPropagation();
+              const sess = getCurrentSession();
+              const cur = _getCharWorkspaceMode(entity.id);
+              if (!cur) {
+                  attachWorkspaceItem(sess, { type: 'character', id: entity.id, label: entity.name, mode: 'index' });
+              } else if (cur === 'index') {
+                  setWorkspaceItemMode(sess, 'character', entity.id, 'full');
+              } else if (cur === 'full') {
+                  if (entity.isActiveChatChar) {
+                      setWorkspaceItemMode(sess, 'character', entity.id, 'index');
+                  } else {
+                      detachWorkspaceItem(sess, 'character', entity.id);
+                  }
+              } else {
+                  setWorkspaceItemMode(sess, 'character', entity.id, 'index');
+              }
+              renderContextPills();
+              _renderCharList();
+          });
+          row.appendChild(wsPill);
+      }
+
+      row.addEventListener('click', () => _selectEntity(entity));
+      return row;
+  }
+
+  function _selectEntity(entity) {
+      if (_selectedEntityId === entity.id) return;
+
+      const doSelect = () => {
+          _lastScrollTop = 0;
+          _selectedEntityId = entity.id;
+          document.querySelectorAll('#scp-char-list .scp-char-row').forEach(r => r.classList.toggle('selected', r.dataset.id === entity.id));
+          _renderCharDetail(entity);
+      };
+
+      if (_currentIsDirty && _currentSaveFn) {
+          _showUnsavedDialog(
+              async () => {
+                  const ok = await _currentSaveFn();
+                  if (ok !== false) doSelect();
+              },
+              () => doSelect()
+          );
+      } else {
+          doSelect();
+      }
+  }
+
+  function _renderCharList() {
+      const listEl = document.getElementById('scp-char-list');
+      if (!listEl) return;
+      listEl.innerHTML = '';
+      getSettings();
+      const personaEntity = _getPersonaEntity();
+
+      document.querySelectorAll('#scp-char-scope-tabs .scp-mgr-scope-btn').forEach(btn => {
+          btn.classList.toggle('active', btn.dataset.scope === _charScope);
+      });
+
+      const activeChatEnts = getActiveCharacterEntities();
+      const activeIds = new Set(activeChatEnts.map(e => e.id));
+      const allInstalled = getAllCharacters();
+      let charEntities = [];
+
+      if (_charScope === 'all') {
+          charEntities = allInstalled
+              .filter(c => c && c.avatar)
+              .map(c => ({
+                  id: c.avatar,
+                  name: c.name || c.avatar,
+                  avatar: c.avatar,
+                  char: c,
+                  isActiveChatChar: activeIds.has(c.avatar),
+              }));
+      } else {
+          const wsItems = getEffectiveWorkspaceItems(getActiveSession(false));
+          const seen = new Set();
+          for (const e of activeChatEnts) {
+              seen.add(e.id);
+              charEntities.push({ ...e, isActiveChatChar: true });
+          }
+          for (const it of wsItems) {
+              if (it.type !== 'character' || seen.has(it.id)) continue;
+              const ch = allInstalled.find(c => c?.avatar === it.id);
+              if (ch) {
+                  seen.add(it.id);
+                  charEntities.push({
+                      id: ch.avatar,
+                      name: ch.name || ch.avatar,
+                      avatar: ch.avatar,
+                      char: ch,
+                      isActiveChatChar: false,
+                  });
+              }
+          }
+      }
+
+      const q = _charSearchQuery.trim().toLowerCase();
+      const filteredChars = q
+          ? charEntities.filter(e => String(e.name || '').toLowerCase().includes(q) || String(e.id || '').toLowerCase().includes(q))
+          : charEntities;
+
+      const frag = document.createDocumentFragment();
+      if (!q || personaEntity.name.toLowerCase().includes(q)) {
+          frag.appendChild(_buildCharListRow(personaEntity));
+      }
+      filteredChars.forEach(ent => frag.appendChild(_buildCharListRow(ent)));
+      listEl.appendChild(frag);
+
+      if (!filteredChars.length) {
+          const empty = document.createElement('div');
+          empty.className = 'scp-char-list-empty';
+          empty.textContent = q
+              ? 'No characters match your filter.'
+              : (_charScope === 'session' ? 'No characters in session. Switch to "All Cards" to browse all installed cards.' : 'No installed characters found.');
+          listEl.appendChild(empty);
+      }
+
+      const allEntities = [personaEntity, ...filteredChars];
+      const lastEntity = _selectedEntityId ? allEntities.find(e => e.id === _selectedEntityId) : null;
+      if (lastEntity || allEntities[0]) {
+          const target = lastEntity || allEntities[0];
+          if (_selectedEntityId === target.id) {
+              document.querySelectorAll('#scp-char-list .scp-char-row').forEach(r => r.classList.toggle('selected', r.dataset.id === target.id));
+          } else {
+              _selectEntity(target);
+          }
+      }
+  }
+
+  // ─── Banner ───────────────────────────────────────────────────────────────────
+
+  function _buildBanner(entity) {
+      const banner = document.createElement('div');
+      banner.className = 'scp-char-banner';
+      banner.style.setProperty('--scp-char-banner-img', `url("${_avatarUrl(entity)}")`);
+
+      const avatar = document.createElement('img');
+      avatar.className = 'scp-char-banner-avatar';
+      avatar.src = _avatarUrl(entity);
+      avatar.onerror = () => { avatar.style.visibility = 'hidden'; };
+
+      const info = document.createElement('div');
+      info.className = 'scp-char-banner-info';
+      const nameEl = document.createElement('div');
+      nameEl.className = 'scp-char-banner-name';
+      nameEl.textContent = entity.name;
+      const tokenEl = document.createElement('div');
+      tokenEl.className = 'scp-char-banner-tokens';
+      tokenEl.textContent = '~… tkns total';
+      info.appendChild(nameEl);
+      info.appendChild(tokenEl);
+
+      banner.appendChild(avatar);
+      banner.appendChild(info);
+
+      _calcTotalTokens(entity).then(n => { if (tokenEl.isConnected) tokenEl.textContent = `~${n} tkns total`; });
+
+      return banner;
+  }
+
+  // ─── Field Row ────────────────────────────────────────────────────────────────
+
+  function _buildFieldRow(fieldDef, getValueFn, onDirtyFn) {
+      const row = document.createElement('div');
+      row.className = 'scp-char-field-row';
+
+      const labelRow = document.createElement('div');
+      labelRow.className = 'scp-char-field-label-row';
+      const label = document.createElement('span');
+      label.className = 'scp-char-field-label';
+      label.textContent = fieldDef.label;
+      const tokenSpan = document.createElement('span');
+      tokenSpan.className = 'scp-char-field-tokens';
+      labelRow.appendChild(label);
+      labelRow.appendChild(tokenSpan);
+      row.appendChild(labelRow);
+
+      const initialVal = String(getValueFn() || '');
+      const input = document.createElement(fieldDef.multiline ? 'textarea' : 'input');
+      if (fieldDef.multiline) { input.rows = 5; input.className = 'scp-char-field-textarea'; }
+      else { input.type = 'text'; input.className = 'scp-char-field-input'; }
+      input.value = initialVal;
+      row.appendChild(input);
+
+      const triggerExactCalc = async (text) => {
+          try {
+              const apiMod = await Promise.resolve().then(function () { return api; });
+              const n = await apiMod.estimateTokens(text);
+              if (tokenSpan.isConnected) tokenSpan.textContent = `[~${n} tkns]`;
+          } catch (e) {
+              if (tokenSpan.isConnected) tokenSpan.textContent = `[Error]`;
+          }
+      };
+
+      triggerExactCalc(initialVal);
+
+      let debounceId = null;
+      input.addEventListener('input', () => {
+          tokenSpan.textContent = `[...]`;
+          if (onDirtyFn) onDirtyFn(input.value, initialVal);
+          clearTimeout(debounceId);
+          debounceId = setTimeout(() => triggerExactCalc(input.value), 600);
+      });
+
+      return row;
+  }
+
+  // ─── Current Info Tab ─────────────────────────────────────────────────────────
+
+  function _buildCurrentInfoTab(entity, saveBtn, revertBtn) {
+      const pane = document.createElement('div');
+      pane.className = 'scp-char-pane scp-char-pane-info';
+
+      const groups = entity.isPersona
+          ? [{ title: 'Identity', fields: [{ key: 'user_persona', label: 'Persona Description', multiline: true }] }]
+          : FIELD_GROUPS;
+      const charRef = entity.isPersona ? null : entity.char;
+      const dirty = {};
+
+      const initialGreetings = !entity.isPersona && Array.isArray(charRef?.data?.alternate_greetings)
+          ? [...charRef.data.alternate_greetings]
+          : [];
+      let draftGreetings = [...initialGreetings];
+      let greetingsDirty = false;
+
+      const updateBtns = () => {
+          const has = Object.keys(dirty).length > 0 || greetingsDirty;
+          saveBtn.disabled = !has;
+          revertBtn.disabled = !has;
+          saveBtn.style.opacity = has ? '1' : '0.4';
+          revertBtn.style.opacity = has ? '1' : '0.4';
+          _currentIsDirty = has;
+      };
+
+      const personaNotesInfo = entity.isPersona ? getPersonaScenarioNotes(entity.avatar || null) : null;
+      const showScenarioNotesSection = entity.isPersona && (supportsPersonaScenarioNotes() || (personaNotesInfo?.notes?.length || 0) > 0);
+
+      groups.forEach(group => {
+          const section = document.createElement('div');
+          section.className = 'scp-char-section';
+          const h = document.createElement('div');
+          h.className = 'scp-char-section-title';
+          h.textContent = entity.isPersona && showScenarioNotesSection ? 'Base Persona' : group.title;
+          section.appendChild(h);
+          group.fields.forEach(f => {
+              const getFieldFn = () => {
+                  if (entity.isPersona && f.key === 'user_persona') {
+                      const info = getPersonaScenarioNotes(entity.avatar || null);
+                      if (info.baseDescription || info.notes.length > 0) return info.baseDescription;
+                      return getUserPersona();
+                  }
+                  return getCharFieldValue(charRef, f.key);
+              };
+              section.appendChild(_buildFieldRow(f, getFieldFn, (val, initialVal) => {
+                  if (val === initialVal) delete dirty[f.key];
+                  else dirty[f.key] = val;
+                  updateBtns();
+              }));
+          });
+          pane.appendChild(section);
+      });
+
+      if (showScenarioNotesSection) {
+          const snSection = document.createElement('div');
+          snSection.className = 'scp-char-section';
+          const snHeader = document.createElement('div');
+          snHeader.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;gap:8px;';
+          const snTitle = document.createElement('div');
+          snTitle.className = 'scp-char-section-title';
+          snTitle.style.marginBottom = '0';
+          const addNoteBtn = document.createElement('button');
+          addNoteBtn.type = 'button';
+          addNoteBtn.className = 'scp-action-btn';
+          addNoteBtn.innerHTML = `${I.plus}<span>Add Scenario Note</span>`;
+          snHeader.append(snTitle, addNoteBtn);
+          snSection.appendChild(snHeader);
+
+          const snHint = document.createElement('div');
+          snHint.style.cssText = 'font-size:11px;color:var(--scp-text-muted);margin-bottom:8px;';
+          snHint.textContent = `Check notes to activate them for the current character/group (${personaNotesInfo?.scopeKey || '__default__'}).`;
+          snSection.appendChild(snHint);
+
+          const snList = document.createElement('div');
+          snList.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
+          snSection.appendChild(snList);
+
+          const renderNotes = () => {
+              const fresh = getPersonaScenarioNotes(entity.avatar || null);
+              snTitle.textContent = `Scenario Notes (${fresh.activeNotes.length}/${fresh.notes.length} active)`;
+              snList.innerHTML = '';
+              if (!fresh.notes.length) {
+                  const empty = document.createElement('div');
+                  empty.style.cssText = 'font-size:11px;color:var(--scp-text-muted);font-style:italic;';
+                  empty.textContent = 'No Scenario Notes yet. Add one for route-, alternate-greeting-, or character-specific persona details.';
+                  snList.appendChild(empty);
+                  return;
+              }
+              for (const note of fresh.notes) {
+                  const cardRow = document.createElement('div');
+                  cardRow.className = 'scp-char-field-row';
+                  const top = document.createElement('div');
+                  top.className = 'scp-char-field-label-row';
+
+                  const leftWrap = document.createElement('label');
+                  leftWrap.style.cssText = 'display:flex;align-items:center;gap:6px;cursor:pointer;flex:1;min-width:0;';
+                  const toggleCb = document.createElement('input');
+                  toggleCb.type = 'checkbox';
+                  toggleCb.checked = !!note.isActive;
+                  toggleCb.title = 'Toggle active for current character/group';
+                  toggleCb.addEventListener('change', async () => {
+                      await editPersona(entity.avatar || null, [{ op: 'set_scenario_note_active', id: note.id, active: toggleCb.checked }]);
+                      renderNotes();
+                  });
+
+                  const nameInp = document.createElement('input');
+                  nameInp.type = 'text';
+                  nameInp.className = 'scp-char-field-input';
+                  nameInp.style.cssText = 'flex:1;min-width:0;padding:3px 7px;font-size:12px;';
+                  nameInp.value = note.name;
+                  leftWrap.append(toggleCb, nameInp);
+
+                  const ctrls = document.createElement('div');
+                  ctrls.style.cssText = 'display:flex;gap:4px;flex-shrink:0;';
+
+                  const saveNoteBtn = document.createElement('button');
+                  saveNoteBtn.type = 'button';
+                  saveNoteBtn.className = 'scp-prop-mini-btn';
+                  saveNoteBtn.textContent = 'Save';
+                  saveNoteBtn.title = 'Save Scenario Note changes';
+
+                  const delNoteBtn = document.createElement('button');
+                  delNoteBtn.type = 'button';
+                  delNoteBtn.className = 'scp-prop-mini-btn';
+                  delNoteBtn.textContent = '✕';
+                  delNoteBtn.title = 'Delete Scenario Note';
+                  delNoteBtn.addEventListener('click', async () => {
+                      await editPersona(entity.avatar || null, [{ op: 'delete_scenario_note', id: note.id }]);
+                      toastr.info(`Deleted Scenario Note "${note.name}".`, EXT_DISPLAY);
+                      renderNotes();
+                  });
+
+                  ctrls.append(saveNoteBtn, delNoteBtn);
+                  top.append(leftWrap, ctrls);
+
+                  const ta = document.createElement('textarea');
+                  ta.rows = 3;
+                  ta.className = 'scp-char-field-textarea';
+                  ta.value = note.description;
+
+                  saveNoteBtn.addEventListener('click', async () => {
+                      const nextName = nameInp.value.trim() || note.name;
+                      const res = await editPersona(entity.avatar || null, [{
+                          op: 'edit_scenario_note',
+                          id: note.id,
+                          new_name: nextName,
+                          description: ta.value,
+                      }]);
+                      if (res.failed.length) {
+                          toastr.error(res.failed[0].error || 'Failed to save Scenario Note', EXT_DISPLAY);
+                      } else {
+                          toastr.success(`Saved Scenario Note "${nextName}".`, EXT_DISPLAY);
+                          renderNotes();
+                      }
+                  });
+
+                  cardRow.append(top, ta);
+                  snList.appendChild(cardRow);
+              }
+          };
+
+          addNoteBtn.addEventListener('click', async () => {
+              const fresh = getPersonaScenarioNotes(entity.avatar || null);
+              const defaultName = `Scenario Note ${fresh.notes.length + 1}`;
+              const res = await editPersona(entity.avatar || null, [{
+                  op: 'add_scenario_note',
+                  name: defaultName,
+                  description: '',
+                  activate: true,
+              }]);
+              if (res.failed.length) {
+                  toastr.error(res.failed[0].error || 'Failed to add Scenario Note', EXT_DISPLAY);
+              } else {
+                  renderNotes();
+              }
+          });
+
+          renderNotes();
+          pane.appendChild(snSection);
+      }
+
+      // Dedicated Alternate Greetings list editor for character cards
+      if (!entity.isPersona) {
+          const agSection = document.createElement('div');
+          agSection.className = 'scp-char-section';
+          const agHeader = document.createElement('div');
+          agHeader.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;';
+          const agTitle = document.createElement('div');
+          agTitle.className = 'scp-char-section-title';
+          agTitle.style.marginBottom = '0';
+          const addBtn = document.createElement('button');
+          addBtn.type = 'button';
+          addBtn.className = 'scp-action-btn';
+          addBtn.innerHTML = `${I.plus}<span>Add Greeting</span>`;
+          agHeader.append(agTitle, addBtn);
+          agSection.appendChild(agHeader);
+
+          const agList = document.createElement('div');
+          agList.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
+          agSection.appendChild(agList);
+
+          const markGreetingsDirty = () => {
+              greetingsDirty = JSON.stringify(draftGreetings) !== JSON.stringify(initialGreetings);
+              updateBtns();
+          };
+
+          const renderGreetings = () => {
+              agTitle.textContent = `Alternate Greetings (${draftGreetings.length})`;
+              agList.innerHTML = '';
+              if (!draftGreetings.length) {
+                  const empty = document.createElement('div');
+                  empty.style.cssText = 'font-size:11px;color:var(--scp-text-muted);font-style:italic;';
+                  empty.textContent = 'No alternate greetings yet.';
+                  agList.appendChild(empty);
+                  return;
+              }
+              draftGreetings.forEach((text, idx) => {
+                  const cardRow = document.createElement('div');
+                  cardRow.className = 'scp-char-field-row';
+                  const top = document.createElement('div');
+                  top.className = 'scp-char-field-label-row';
+                  const lbl = document.createElement('span');
+                  lbl.className = 'scp-char-field-label';
+                  lbl.textContent = `Greeting #${idx + 1}`;
+                  const ctrls = document.createElement('div');
+                  ctrls.style.cssText = 'display:flex;gap:4px;';
+
+                  const mkMini = (txt, title, disabled, onClick) => {
+                      const b = document.createElement('button');
+                      b.type = 'button';
+                      b.className = 'scp-prop-mini-btn';
+                      b.textContent = txt;
+                      b.title = title;
+                      b.disabled = disabled;
+                      b.addEventListener('click', onClick);
+                      return b;
+                  };
+                  ctrls.append(
+                      mkMini('↑', 'Move up', idx === 0, () => {
+                          [draftGreetings[idx - 1], draftGreetings[idx]] = [draftGreetings[idx], draftGreetings[idx - 1]];
+                          markGreetingsDirty(); renderGreetings();
+                      }),
+                      mkMini('↓', 'Move down', idx === draftGreetings.length - 1, () => {
+                          [draftGreetings[idx + 1], draftGreetings[idx]] = [draftGreetings[idx], draftGreetings[idx + 1]];
+                          markGreetingsDirty(); renderGreetings();
+                      }),
+                      mkMini('✕', 'Remove greeting', false, () => {
+                          draftGreetings.splice(idx, 1);
+                          markGreetingsDirty(); renderGreetings();
+                      }),
+                  );
+                  top.append(lbl, ctrls);
+
+                  const ta = document.createElement('textarea');
+                  ta.rows = 3;
+                  ta.className = 'scp-char-field-textarea';
+                  ta.value = text;
+                  ta.addEventListener('input', () => {
+                      draftGreetings[idx] = ta.value;
+                      markGreetingsDirty();
+                  });
+
+                  cardRow.append(top, ta);
+                  agList.appendChild(cardRow);
+              });
+          };
+
+          addBtn.addEventListener('click', () => {
+              draftGreetings.push('');
+              markGreetingsDirty();
+              renderGreetings();
+          });
+          renderGreetings();
+          pane.appendChild(agSection);
+      }
+
+      // Expose save function at module level for close dialog
+      _currentSaveFn = async () => {
+          if (!Object.keys(dirty).length && !greetingsDirty) return true;
+          const origLabel = saveBtn.innerHTML;
+          saveBtn.disabled = true;
+          saveBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i><span>Saving…</span>`;
+          try {
+              if (entity.isPersona) {
+                  if (dirty.user_persona !== undefined) {
+                      const res = await editPersona(entity.avatar || null, [{ op: 'set_description', description: dirty.user_persona }]);
+                      if (res.failed.length) throw new Error(res.failed[0].error || 'Failed to save persona');
+                      delete dirty.user_persona;
+                  }
+              } else {
+                  const ops = [];
+                  for (const [key, val] of Object.entries(dirty)) {
+                      if (key === 'name') ops.push({ field: 'name', action: 'rename_character', value: val });
+                      else if (key === 'tags') ops.push({ field: 'tags', action: 'set_tags', tags: String(val || '').split(',').map(s => s.trim()).filter(Boolean) });
+                      else ops.push({ field: key, action: 'overwrite', value: val });
+                  }
+                  if (greetingsDirty) {
+                      ops.push({ field: 'alternate_greetings', action: 'set_all_greetings', value: [...draftGreetings] });
+                  }
+                  const res = await applyCardOpsEngine(charRef, ops);
+                  if (res.failed.length) {
+                      throw new Error(res.failed.map(f => f.error).join('; '));
+                  }
+                  for (const key of Object.keys(dirty)) delete dirty[key];
+                  greetingsDirty = false;
+              }
+              _currentIsDirty = false;
+              toastr.success('Saved.', EXT_DISPLAY);
+              _renderCharDetail(entity);
+              return true;
+          } catch (e) {
+              toastr.error(`Failed: ${e.message}`, EXT_DISPLAY);
+              saveBtn.innerHTML = origLabel;
+              updateBtns();
+              return false;
+          }
+      };
+
+      saveBtn.addEventListener('click', async () => {
+          if (saveBtn.disabled) return;
+          await _currentSaveFn();
+      });
+
+      revertBtn.addEventListener('click', () => {
+          for (const key of Object.keys(dirty)) delete dirty[key];
+          draftGreetings = [...initialGreetings];
+          greetingsDirty = false;
+          _currentIsDirty = false;
+          _renderCharDetail(entity);
+      });
+
+      return pane;
+  }
+
+  // ─── Overrides Tab ────────────────────────────────────────────────────────────
+
+  function _buildOverrideRow(entity, fieldDef) {
+      const row = document.createElement('div');
+      row.className = 'scp-char-ov-row';
+
+      const label = document.createElement('label');
+      label.className = 'scp-sp-check';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      const span = document.createElement('span');
+      span.textContent = fieldDef.label;
+      label.appendChild(cb);
+      label.appendChild(span);
+
+      const resetBtn = document.createElement('button');
+      resetBtn.className = 'scp-sp-ov-clear';
+      resetBtn.title = 'Clear override';
+      resetBtn.textContent = '↺';
+
+      const refresh = () => {
+          const s = getSettings();
+          let ov = getCharFieldOverride(s, entity.id, fieldDef.key);
+          const globalDefault = getEffectiveCharField(s, fieldDef.key);
+          
+          if (ov !== undefined && ov === globalDefault) {
+              setCharFieldOverride(s, entity.id, fieldDef.key, undefined);
+              saveSettings();
+              ov = undefined;
+          }
+          
+          const hasOv = ov !== undefined;
+          cb.checked = hasOv ? ov : globalDefault;
+          row.classList.toggle('scp-char-ov-row-active', hasOv);
+          resetBtn.disabled = !hasOv;
+          resetBtn.classList.toggle('active', hasOv);
+      };
+      refresh();
+      
+      row._refreshOverride = refresh;
+
+      cb.addEventListener('change', () => {
+          const s = getSettings();
+          const globalDefault = getEffectiveCharField(s, fieldDef.key);
+          if (cb.checked === globalDefault) {
+              setCharFieldOverride(s, entity.id, fieldDef.key, undefined);
+          } else {
+              setCharFieldOverride(s, entity.id, fieldDef.key, cb.checked);
+          }
+          saveSettings();
+          refresh();
+      });
+
+      resetBtn.addEventListener('click', () => {
+          setCharFieldOverride(getSettings(), entity.id, fieldDef.key, undefined);
+          saveSettings();
+          refresh();
+      });
+
+      row.appendChild(label);
+      row.appendChild(resetBtn);
+      return row;
+  }
+
+  function _buildOverridesTab(entity) {
+      const pane = document.createElement('div');
+      pane.className = 'scp-char-pane scp-char-pane-overrides';
+
+      const hint = document.createElement('div');
+      hint.className = 'scp-char-ov-hint';
+      hint.textContent = `Override which fields of ${entity.name} are sent to AI context. Unchecked falls back to global settings.`;
+      pane.appendChild(hint);
+
+      OV_FIELDS.forEach(f => pane.appendChild(_buildOverrideRow(entity, f)));
+      return pane;
+  }
+
+  // ─── Detail Panel ─────────────────────────────────────────────────────────────
+
+  function _renderCharDetail(entity) {
+      const main = document.getElementById('scp-char-main');
+      if (!main) return;
+      main.innerHTML = '';
+
+      // Reset dirty state for new entity render
+      _currentIsDirty = false;
+      _currentSaveFn = null;
+
+      const banner = _buildBanner(entity);
+      main.appendChild(banner);
+
+      // Action buttons in banner top-right
+      const bannerActions = document.createElement('div');
+      bannerActions.className = 'scp-char-banner-actions';
+
+      const saveBtn = document.createElement('button');
+      saveBtn.className = 'scp-action-btn scp-char-banner-save-btn';
+      saveBtn.innerHTML = `${I.check}<span>Save</span>`;
+      saveBtn.disabled = true;
+      saveBtn.style.opacity = '0.4';
+
+      const revertBtn = document.createElement('button');
+      revertBtn.className = 'scp-action-btn';
+      revertBtn.innerHTML = `${I.x}<span>Revert</span>`;
+      revertBtn.disabled = true;
+      revertBtn.style.opacity = '0.4';
+
+      bannerActions.appendChild(saveBtn);
+      bannerActions.appendChild(revertBtn);
+
+      const backupResourceKey = entity.isPersona
+          ? (entity.avatar ? `persona:${entity.avatar}` : null)
+          : (entity.char?.avatar ? `card:${entity.char.avatar}` : null);
+      if (backupResourceKey) {
+          const backups = listBackups(backupResourceKey);
+          if (backups.length) {
+              const bkSel = document.createElement('select');
+              bkSel.className = 'scp-sp-select';
+              bkSel.style.cssText = 'font-size:11px;max-width:130px;padding:3px 6px;';
+              bkSel.title = entity.isPersona ? 'Restore a pre-edit backup of this persona' : 'Restore a pre-edit backup of this character card';
+              const ph = document.createElement('option');
+              ph.value = '';
+              ph.textContent = `↺ Backups (${backups.length})`;
+              bkSel.appendChild(ph);
+              for (const b of backups) {
+                  const o = document.createElement('option');
+                  o.value = b.id;
+                  const ts = new Date(b.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                  o.textContent = `${ts} — ${b.label.slice(0, 32)}`;
+                  bkSel.appendChild(o);
+              }
+              bkSel.addEventListener('change', async () => {
+                  const bId = bkSel.value;
+                  if (!bId) return;
+                  bkSel.disabled = true;
+                  const ok = entity.isPersona
+                      ? await undoPersonaEdit(entity.avatar, bId)
+                      : await undoCardEdit(entity.char, bId);
+                  bkSel.disabled = false;
+                  bkSel.value = '';
+                  if (ok) {
+                      toastr.success(entity.isPersona ? 'Persona restored from backup.' : 'Character restored from backup.', EXT_DISPLAY);
+                      _renderCharDetail(entity);
+                  } else {
+                      toastr.error('Failed to restore backup.', EXT_DISPLAY);
+                  }
+              });
+              bannerActions.appendChild(bkSel);
+          }
+      }
+
+      banner.appendChild(bannerActions);
+
+      const tabs = document.createElement('div');
+      tabs.className = 'scp-char-tabs';
+      const tabInfo = document.createElement('button');
+      tabInfo.className = 'scp-char-tab active';
+      tabInfo.textContent = 'Current Info';
+      const tabOv = document.createElement('button');
+      tabOv.className = 'scp-char-tab';
+      tabOv.textContent = 'Overrides';
+      tabOv.disabled = entity.isPersona;
+      tabs.appendChild(tabInfo);
+      tabs.appendChild(tabOv);
+      main.appendChild(tabs);
+
+      const paneInfo = _buildCurrentInfoTab(entity, saveBtn, revertBtn);
+      const paneOv = entity.isPersona ? null : _buildOverridesTab(entity);
+      main.appendChild(paneInfo);
+      if (paneOv) { paneOv.style.display = 'none'; main.appendChild(paneOv); }
+
+      const showInfoTab = () => {
+          tabInfo.classList.add('active'); tabOv.classList.remove('active');
+          paneInfo.style.display = ''; if (paneOv) paneOv.style.display = 'none';
+          bannerActions.style.display = 'flex';
+          _lastActiveTab = 'info';
+      };
+      const showOvTab = () => {
+          if (entity.isPersona) return;
+          tabOv.classList.add('active'); tabInfo.classList.remove('active');
+          paneInfo.style.display = 'none'; paneOv.style.display = '';
+          bannerActions.style.display = 'none';
+          _lastActiveTab = 'overrides';
+      };
+
+      tabInfo.addEventListener('click', showInfoTab);
+      tabOv.addEventListener('click', showOvTab);
+
+      // Restore last active tab
+      if (_lastActiveTab === 'overrides' && !entity.isPersona) {
+          showOvTab();
+      }
+
+      // Restore scroll position after layout
+      requestAnimationFrame(() => { main.scrollTop = _lastScrollTop; });
+  }
+
+  // ─── Public API ───────────────────────────────────────────────────────────────
+
+  function openCharacterManager() {
+      const overlay = document.getElementById('scp-char-overlay');
+      if (!overlay) return;
+
+      // Move panel inside copilot window for inline display
+      const win = document.getElementById('scp-window');
+      if (win && overlay.parentElement !== win) {
+          win.appendChild(overlay);
+      }
+
+      applyCustomTheme(getSettings().customTheme || THEME_PRESETS.default);
+      _renderCharList();
+      overlay.style.display = 'flex';
+      bringWindowToFront();
+  }
+
+  async function closeCharacterManager() {
+      const overlay = document.getElementById('scp-char-overlay');
+      if (!overlay) return;
+
+      // Save scroll position before close
+      const mainEl = document.getElementById('scp-char-main');
+      if (mainEl) _lastScrollTop = mainEl.scrollTop;
+
+      if (_currentIsDirty && _currentSaveFn) {
+          _showUnsavedDialog(
+              async () => {
+                  const ok = await _currentSaveFn();
+                  if (ok !== false) {
+                      _currentIsDirty = false; _currentSaveFn = null;
+                      overlay.style.display = 'none';
+                  }
+              },
+              () => {
+                  _currentIsDirty = false; _currentSaveFn = null;
+                  overlay.style.display = 'none';
+              }
+          );
+          return;
+      }
+
+      _currentIsDirty = false;
+      _currentSaveFn = null;
+      overlay.style.display = 'none';
+  }
+
+  function resetCharManagerOnChatChange() {
+      if (_currentIsDirty) return;
+      _selectedEntityId = null;
+      _lastScrollTop = 0;
+      const overlay = document.getElementById('scp-char-overlay');
+      if (overlay && overlay.style.display !== 'none' && overlay.style.display !== '') {
+          _renderCharList();
+      }
+  }
+
+  function setupCharacterManagerListeners() {
+      const overlay = document.getElementById('scp-char-overlay');
+      if (!overlay) return;
+      let _mouseDownTarget = null;
+      overlay.addEventListener('mousedown', e => { _mouseDownTarget = e.target; });
+      overlay.addEventListener('click', e => { if (e.target === overlay && _mouseDownTarget === overlay) closeCharacterManager(); });
+      document.getElementById('scp-char-close')?.addEventListener('click', () => closeCharacterManager());
+
+      document.querySelectorAll('#scp-char-scope-tabs .scp-mgr-scope-btn').forEach(btn => {
+          btn.addEventListener('click', () => {
+              _charScope = btn.dataset.scope || 'session';
+              _renderCharList();
+          });
+      });
+
+      document.getElementById('scp-char-search')?.addEventListener('input', (e) => {
+          _charSearchQuery = e.target.value || '';
+          _renderCharList();
+      });
+  }
+
+  var featureCharacterManagerUi = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    closeCharacterManager: closeCharacterManager,
+    openCharacterManager: openCharacterManager,
+    resetCharManagerOnChatChange: resetCharManagerOnChatChange,
+    setupCharacterManagerListeners: setupCharacterManagerListeners
+  });
+
+  function renderMarkdown(text) {
+      const codeBlocks = [];
+      let out = text.replace(/```(\w*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+          if (lang && lang.toLowerCase() === 'html') {
+              const id = `scp-hb-${state.htmlBlockCounter++}`;
+              state.htmlBlockRegistry.set(id, code.trim());
+              return `\x00H${id}\x00`;
+          }
+          const i = codeBlocks.length;
+          const escaped = code.trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+          codeBlocks.push(`<pre class="scp-code-block${lang ? ` lang-${lang}` : ''}"><code>${escaped}</code></pre>`);
+          return `\x00B${i}\x00`;
+      });
+
+      out = out.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      out = out.replace(/`([^`\n]+)`/g, '<code class="scp-inline-code">$1</code>');
+
+      const applyInline = (s) => {
+          let res = s;
+          res = res.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
+          res = res.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+          res = res.replace(/~~(.+?)~~/g, '<del>$1</del>');
+          res = res.replace(/\*([^<>*\n]+)\*/g, '<em>$1</em>');
+          return res;
+      };
+
+      const lines = out.split('\n');
+
+      const getULIndent = (l) => { const m = l.match(/^(\s*)[*\-+]\s+\S/); return m ? m[1].length : -1; };
+      const getOLIndent = (l) => { const m = l.match(/^(\s*)\d+\.\s+\S/); return m ? m[1].length : -1; };
+      const isListLine = (l) => getULIndent(l) >= 0 || getOLIndent(l) >= 0;
+
+      const buildNestedList = (listLines) => {
+          const stack = [];
+          let r = '';
+          const closeUntil = (targetIndent, targetType) => {
+              while (stack.length) {
+                  const top = stack[stack.length - 1];
+                  if (top.indent > targetIndent || (top.indent === targetIndent && top.type !== targetType)) {
+                      r += `</li></${top.type}>`;
+                      stack.pop();
+                  } else {
+                      break;
+                  }
+              }
+          };
+          for (let line of listLines) {
+              if (!line.trim()) continue;
+              if (!isListLine(line)) {
+                  r += `<br>${applyInline(line.trim())}`;
+                  continue;
+              }
+              const ulI = getULIndent(line);
+              const olI = getOLIndent(line);
+              const indent = ulI >= 0 ? ulI : olI;
+              const type = ulI >= 0 ? 'ul' : 'ol';
+              const cls = `scp-list${type === 'ol' ? ' scp-list-ol' : ''}`;
+              
+              let content = type === 'ul'
+                  ? line.replace(/^\s*[*\-+]\s+/, '')
+                  : line.replace(/^\s*\d+\.\s+/, '');
+              
+              content = applyInline(content);
+              closeUntil(indent, type);
+              
+              if (stack.length && stack[stack.length - 1].indent === indent && stack[stack.length - 1].type === type) {
+                  r += `</li><li>${content}`;
+              } else {
+                  r += `<${type} class="${cls}"><li>${content}`;
+                  stack.push({ indent, type });
+              }
+          }
+          while (stack.length) r += `</li></${stack.pop().type}>`;
+          return r;
+      };
+
+      const segs = [];
+      const pushBlock = (h) => segs.push({ t: 'block', h });
+      const pushInline = (h) => segs.push({ t: 'inline', h });
+
+      let listBuf = [];
+      let tableRows = [];
+      let bqLines = [];
+
+      const flushList = () => {
+          if (!listBuf.length) return;
+          pushBlock(buildNestedList(listBuf));
+          listBuf = [];
+      };
+      const flushTable = () => {
+          if (!tableRows.length) return;
+          pushBlock(`<div class="scp-table-wrap"><table class="scp-table"><tbody>${tableRows.join('')}</tbody></table></div>`);
+          tableRows = [];
+      };
+      const flushBq = () => {
+          if (!bqLines.length) return;
+          pushBlock(`<blockquote class="scp-blockquote">${bqLines.join('<br>')}</blockquote>`);
+          bqLines = [];
+      };
+
+      for (let i = 0; i < lines.length; i++) {
+          const line = lines[i];
+          const trimLine = line.trim();
+
+          if (/^(---+|\*\*\*+|___+)$/.test(trimLine)) {
+              flushList(); flushTable(); flushBq();
+              pushBlock('<hr class="scp-hr">');
+              continue;
+          }
+
+          const hm = line.match(/^(#{1,6})\s+(.+)/);
+          if (hm) {
+              flushList(); flushTable(); flushBq();
+              pushBlock(`<span class="scp-h${hm[1].length}">${applyInline(hm[2])}</span>`);
+              continue;
+          }
+
+          const bq = line.match(/^&gt;\s*(.*)/);
+          if (bq) { flushList(); flushTable(); bqLines.push(applyInline(bq[1])); continue; }
+
+          const tm = trimLine.match(/^\|(.*)\|$/);
+          if (tm) {
+              flushList(); flushBq();
+              if (/^[|\s\-:]+$/.test(trimLine)) continue;
+              const cells = tm[1].split('|').map(c => applyInline(c.trim()));
+              const tag = tableRows.length === 0 ? 'th' : 'td';
+              tableRows.push(`<tr>${cells.map(c => `<${tag}>${c}</${tag}>`).join('')}</tr>`);
+              continue;
+          }
+
+          if (isListLine(line)) {
+              flushTable(); flushBq();
+              listBuf.push(line);
+              continue;
+          }
+
+          if (listBuf.length > 0 && trimLine && /^\s+/.test(line)) {
+              listBuf.push(line);
+              continue;
+          }
+
+          if (!trimLine) {
+              let nextNonEmpty = '';
+              for (let j = i + 1; j < lines.length; j++) {
+                  if (lines[j].trim()) { nextNonEmpty = lines[j]; break; }
+              }
+              if (nextNonEmpty && isListLine(nextNonEmpty)) {
+                  listBuf.push('');
+              } else {
+                  flushList(); flushTable(); flushBq();
+                  pushInline('');
+              }
+              continue;
+          }
+
+          flushList(); flushTable(); flushBq();
+          pushInline(applyInline(line));
+      }
+      flushList(); flushTable(); flushBq();
+
+      let result = '';
+      for (let i = 0; i < segs.length; i++) {
+          const seg = segs[i];
+          if (seg.t === 'inline' && i > 0 && segs[i - 1].t === 'inline') result += '<br>';
+          result += seg.h;
+      }
+      out = result;
+
+      out = out.replace(/\x00H(scp-hb-\d+)\x00/g, (_, id) => `<div class="scp-html-block-ph" data-hbid="${id}"></div>`);
+      out = out.replace(/\x00B(\d+)\x00/g, (_, i) => codeBlocks[+i]);
+      out = out.replace(/\x00TC_(\d+)\x00/g, (_, i) => `<div class="scp-tool-call-ph" data-tcid="${i}"></div>`);
+      out = out.replace(/(<div class="scp-tool-call-ph"[^>]*><\/div>)(?:<br>|\s)*/g, '$1');
+
+      return out;
+  }
+
+  function prepareHtmlForIframe(code) {
+      const cs = `<script>(function(){
+function isTransparent(c){return !c||c==='transparent'||c==='rgba(0, 0, 0, 0)'||c==='rgba(0,0,0,0)';}
+function hasVisualBg(el){
+if(!el) return false;
+var cs=window.getComputedStyle(el);
+if(!isTransparent(cs.backgroundColor)) return true;
+if(cs.backgroundImage&&cs.backgroundImage!=='none') return true;
+return false;
+}
+function applyFallbackTheme(){
+var b=document.body,d=document.documentElement;
+var hasBg=false;
+if(hasVisualBg(d)||hasVisualBg(b)) hasBg=true;
+if(!hasBg){
+    var styled=document.querySelectorAll('[style]');
+    for(var i=0;i<styled.length;i++){if(hasVisualBg(styled[i])){hasBg=true;break;}}
+}
+if(!hasBg){
+    var styleText='';
+    var styleEls=document.querySelectorAll('style');
+    for(var j=0;j<styleEls.length;j++) styleText+=styleEls[j].textContent;
+    if(/(?:body|html|:root)\\s*\\{[^}]*background/i.test(styleText)) hasBg=true;
+}
+if(!hasBg){
+    b.style.backgroundColor='#ffffff';
+    b.style.color='#1a1a1a';
+    window.parent.postMessage({type:'scp-iframe-bg',hasBg:false},'*');
+} else {
+    window.parent.postMessage({type:'scp-iframe-bg',hasBg:true},'*');
+}
+}
+function sh(){var b=document.body,d=document.documentElement;var h=Math.max(b?b.scrollHeight:0,b?b.offsetHeight:0,d.scrollHeight,d.offsetHeight);window.parent.postMessage({type:'scp-iframe-h',h:h},'*');}
+window.addEventListener('load',function(){
+applyFallbackTheme();
+sh();setTimeout(sh,150);setTimeout(sh,500);
+if(window.ResizeObserver&&document.body){new ResizeObserver(sh).observe(document.body);}
+else{var t;try{new MutationObserver(function(){clearTimeout(t);t=setTimeout(sh,80);}).observe(document.documentElement,{childList:true,subtree:true,attributes:true,characterData:true});}catch(e){}}
+});
+window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:String(m)},'*');return true;};
+})();</script>`;
+      const hasHtml = /<html[\s>]/i.test(code);
+      if (hasHtml) {
+          return /<\/body>/i.test(code) ? code.replace(/<\/body>/i, cs + '</body>') : code + cs;
+      }
+      return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box}html,body{margin:0;padding:8px;font-family:system-ui,sans-serif;background:transparent}</style></head><body>${code}${cs}</body></html>`;
+  }
+
+  function createHTMLBlockEl(code) {
+      const wrap = document.createElement('div');
+      wrap.className = 'scp-html-block';
+
+      const toolbar = document.createElement('div');
+      toolbar.className = 'scp-html-block-toolbar';
+      const label = document.createElement('span');
+      label.className = 'scp-html-block-label';
+      label.textContent = 'HTML';
+      const previewBtn = document.createElement('button');
+      previewBtn.className = 'scp-html-block-btn active';
+      previewBtn.textContent = 'Preview';
+      const codeBtn = document.createElement('button');
+      codeBtn.className = 'scp-html-block-btn';
+      codeBtn.textContent = 'Code';
+      const copyBtn = document.createElement('button');
+      copyBtn.className = 'scp-html-block-btn';
+      copyBtn.textContent = 'Copy';
+      copyBtn.addEventListener('click', e => { e.stopPropagation(); copyText(code); });
+      toolbar.append(label, previewBtn, codeBtn, copyBtn);
+
+      const errorEl = document.createElement('div');
+      errorEl.className = 'scp-html-block-error';
+      errorEl.style.display = 'none';
+
+      const iframe = document.createElement('iframe');
+      iframe.className = 'scp-html-block-iframe';
+      iframe.setAttribute('sandbox', 'allow-scripts allow-forms');
+      iframe.setAttribute('referrerpolicy', 'no-referrer');
+      iframe.srcdoc = prepareHtmlForIframe(code);
+
+      const codePre = document.createElement('pre');
+      codePre.className = 'scp-code-block scp-html-block-code';
+      codePre.style.display = 'none';
+      codePre.textContent = code;
+
+      previewBtn.addEventListener('click', () => {
+          iframe.style.display = '';
+          codePre.style.display = 'none';
+          previewBtn.classList.add('active');
+          codeBtn.classList.remove('active');
+      });
+      codeBtn.addEventListener('click', () => {
+          iframe.style.display = 'none';
+          codePre.style.display = '';
+          codeBtn.classList.add('active');
+          previewBtn.classList.remove('active');
+      });
+
+      wrap.append(toolbar, errorEl, iframe, codePre);
+      return wrap;
+  }
+
+  function postProcessHTMLBlocks(el) {
+      el.querySelectorAll('.scp-html-block-ph').forEach(ph => {
+          const code = state.htmlBlockRegistry.get(ph.dataset.hbid);
+          if (code !== undefined) ph.replaceWith(createHTMLBlockEl(code));
+      });
+  }
+
+  function extractToolCallPlaceholders(text, startIndex = 0) {
+      let tcIndex = startIndex;
+      let result = text;
+      
+      result = result.replace(/```tool_call\n?([\s\S]*?)```/gi, (match, inner) => {
+          const blockTcs = parseToolCallsFromText(`\`\`\`tool_call\n${inner}\n\`\`\``);
+          let phs = '';
+          const count = Math.max(1, blockTcs.length);
+          for (let i = 0; i < count; i++) {
+              phs += `\x00TC_${tcIndex++}\x00`;
+          }
+          return phs;
+      });
+      
+      result = result.replace(/```tool_call\n?([\s\S]*)$/gi, (match, inner) => {
+          const blockTcs = parseToolCallsFromText(`\`\`\`tool_call\n${inner}\n\`\`\``);
+          let phs = '';
+          const count = Math.max(1, blockTcs.length);
+          for (let i = 0; i < count; i++) {
+              phs += `\x00TC_${tcIndex++}\x00`;
+          }
+          return phs;
+      });
+      
+      return { text: result, nextIndex: tcIndex };
+  }
 
   function buildAltGreetingsPicker(container, isOverride = false) {
       if (!container) return;
@@ -15658,7 +19318,7 @@ ${scopeHtml}
       else msgEl.after(card);
   }
 
-  function renderPresetProposalCard(changes, msgEl) {
+  function renderPresetProposalCard(changes, msgEl, rerenderMessage) {
       if (!changes?.length) return;
       const msgId = msgEl.dataset.id;
       document.querySelector(`.scp-preset-proposal-card[data-for="${msgId}"]`)?.remove();
@@ -15804,7 +19464,7 @@ ${scopeHtml}
           logPresetEditHistory(lines, msgId);
           const msg = stripBlockFromMessage(msgId, { presetResult: { version: newVersion, fileName: current.fileName } });
           card.remove();
-          if (msg) _renderMsgBodyContent(msgEl, msg);
+          if (msg) rerenderMessage(msgEl, msg);
           toastr.success(`Preset updated to v${newVersion} and downloaded.`, EXT_DISPLAY);
       });
 
@@ -15865,7 +19525,11 @@ ${scopeHtml}
       } catch(_) {}
   }
 
-  function renderChatProposalCard(changes, msgEl) {
+  async function applyAndLog(changes, msgId) {
+      logChatEditHistory(await applyChatChanges(changes), 'Applied', msgId);
+  }
+
+  function renderChatProposalCard(changes, msgEl, rerenderMessage) {
       if (!changes?.length) return;
       document.querySelector(`.scp-chat-proposal-card[data-for="${msgEl.dataset.id}"]`)?.remove();
 
@@ -15908,7 +19572,7 @@ ${scopeHtml}
               stripAndSave(); 
               card.remove(); 
               const msg = getCurrentSession().messages.find(m => m.id === msgEl.dataset.id);
-              if (msg) _renderMsgBodyContent(msgEl, msg);
+              if (msg) rerenderMessage(msgEl, msg);
           } 
       };
 
@@ -16191,37 +19855,35 @@ ${scopeHtml}
               }
           };
 
-          Promise.resolve().then(function () { return featureChateditEngine; }).then(module => {
-              applyBtn.addEventListener('click', async e => {
-                  e.stopPropagation();
-                  if (itemStates[ci] !== 'pending' || applyBtn.disabled) return;
-                  
-                  applyBtn.disabled = true; 
-                  applyBtn.textContent = '…';
-                  
-                  itemStates[ci] = 'applied';
-                  item.classList.add('scp-lb-item-applied');
-                  btns.querySelectorAll('button').forEach(b => { b.disabled = true; });
+          applyBtn.addEventListener('click', async e => {
+              e.stopPropagation();
+              if (itemStates[ci] !== 'pending' || applyBtn.disabled) return;
+              
+              applyBtn.disabled = true; 
+              applyBtn.textContent = '…';
+              
+              itemStates[ci] = 'applied';
+              item.classList.add('scp-lb-item-applied');
+              btns.querySelectorAll('button').forEach(b => { b.disabled = true; });
+              countBadge.textContent = `${getPending()} pending`; 
+              updateFooterBtns(); 
+              syncBlockToMessage(); 
+
+              try {
+                  await applyAndLog([editableChanges[ci]], card.dataset.for);
+                  checkAllResolved();
+              } catch(err) {
+                  itemStates[ci] = 'pending';
+                  item.classList.remove('scp-lb-item-applied');
+                  btns.querySelectorAll('button').forEach(b => { b.disabled = false; });
                   countBadge.textContent = `${getPending()} pending`; 
                   updateFooterBtns(); 
                   syncBlockToMessage(); 
 
-                  try {
-                      await module.applyChatChanges([editableChanges[ci]], card.dataset.for);
-                      checkAllResolved();
-                  } catch(err) {
-                      itemStates[ci] = 'pending';
-                      item.classList.remove('scp-lb-item-applied');
-                      btns.querySelectorAll('button').forEach(b => { b.disabled = false; });
-                      countBadge.textContent = `${getPending()} pending`; 
-                      updateFooterBtns(); 
-                      syncBlockToMessage(); 
-
-                      toastr.error(`Failed: ${err.message}`, EXT_DISPLAY);
-                      applyBtn.disabled = false; 
-                      applyBtn.textContent = '✓';
-                  }
-              });
+                  toastr.error(`Failed: ${err.message}`, EXT_DISPLAY);
+                  applyBtn.disabled = false; 
+                  applyBtn.textContent = '✓';
+              }
           });
           const rejectBtn = document.createElement('button');
           rejectBtn.className = 'scp-lb-proposal-item-reject'; rejectBtn.title = 'Reject'; rejectBtn.textContent = '✕';
@@ -16463,41 +20125,39 @@ ${scopeHtml}
       };
       updateFooterBtns();
 
-      Promise.resolve().then(function () { return featureChateditEngine; }).then(module => {
-          applyAllBtn.addEventListener('click', async () => {
-              const pendingIndices = [];
-              editableChanges.forEach((_, i) => { if (itemStates[i] === 'pending') pendingIndices.push(i); });
-              const pending = pendingIndices.map(i => editableChanges[i]);
-              if (!pending.length) return;
-              applyAllBtn.disabled = true; applyAllBtn.textContent = 'Applying…';
-              
+      applyAllBtn.addEventListener('click', async () => {
+          const pendingIndices = [];
+          editableChanges.forEach((_, i) => { if (itemStates[i] === 'pending') pendingIndices.push(i); });
+          const pending = pendingIndices.map(i => editableChanges[i]);
+          if (!pending.length) return;
+          applyAllBtn.disabled = true; applyAllBtn.textContent = 'Applying…';
+          
+          pendingIndices.forEach(i => {
+              itemStates[i] = 'applied';
+              itemEls[i]?.classList.add('scp-lb-item-applied');
+              itemEls[i]?.querySelectorAll('button').forEach(b => { b.disabled = true; });
+          });
+          countBadge.textContent = `${getPending()} pending`; 
+          updateFooterBtns(); 
+          syncBlockToMessage(); 
+
+          try {
+              await applyAndLog(pending, card.dataset.for);
+              checkAllResolved();
+          } catch(e) {
               pendingIndices.forEach(i => {
-                  itemStates[i] = 'applied';
-                  itemEls[i]?.classList.add('scp-lb-item-applied');
-                  itemEls[i]?.querySelectorAll('button').forEach(b => { b.disabled = true; });
+                  itemStates[i] = 'pending';
+                  itemEls[i]?.classList.remove('scp-lb-item-applied');
+                  itemEls[i]?.querySelectorAll('button').forEach(b => { b.disabled = false; });
               });
               countBadge.textContent = `${getPending()} pending`; 
               updateFooterBtns(); 
               syncBlockToMessage(); 
-
-              try {
-                  await module.applyChatChanges(pending, card.dataset.for);
-                  checkAllResolved();
-              } catch(e) {
-                  pendingIndices.forEach(i => {
-                      itemStates[i] = 'pending';
-                      itemEls[i]?.classList.remove('scp-lb-item-applied');
-                      itemEls[i]?.querySelectorAll('button').forEach(b => { b.disabled = false; });
-                  });
-                  countBadge.textContent = `${getPending()} pending`; 
-                  updateFooterBtns(); 
-                  syncBlockToMessage(); 
-                  
-                  toastr.error(`Failed: ${e.message}`, EXT_DISPLAY);
-                  applyAllBtn.disabled = false; 
-                  applyAllBtn.textContent = 'Apply All';
-              }
-          });
+              
+              toastr.error(`Failed: ${e.message}`, EXT_DISPLAY);
+              applyAllBtn.disabled = false; 
+              applyAllBtn.textContent = 'Apply All';
+          }
       });
 
       rejectAllBtn.addEventListener('click', () => {
@@ -16684,6 +20344,255 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
     executeAskUser: executeAskUser,
     postProcessToolCalls: postProcessToolCalls,
     setupToolsSettingsUI: setupToolsSettingsUI
+  });
+
+  async function _getCaptionViaExtension(file) {
+      const ctx = SillyTavern.getContext();
+      try {
+          const dataUrl = await _fileToDataUrl(file);
+          const base64 = dataUrl.split(',')[1];
+          const res = await fetch('/api/extra/caption', {
+              method: 'POST',
+              headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
+              body: JSON.stringify({ image: base64 }),
+          });
+          if (res.ok) {
+              const data = await res.json();
+              return data.caption || '';
+          }
+      } catch (_) {}
+      return '';
+  }
+
+  function _attachmentId() { 
+      return `att_${Date.now()}_${Math.random().toString(36).slice(2,6)}`; 
+  }
+
+  async function _processAttachmentsBeforeSend(atts, isPreview = false) {
+      const s = getSettings();
+      const mode = s.imageAnalysisMode || 'direct';
+      const processed = [];
+      for (const a of atts) {
+          if (a.isImage && mode === 'caption') {
+              if (isPreview) {
+                  processed.push({ ...a, sendAsText: true, textContent: `[Image "${a.name}" (caption will be generated on send)]` });
+              } else {
+                  let cap = await _getCaptionViaExtension(a.file).catch((e)=>{
+                      console.warn("[ST-Copilot] Captioning error:", e);
+                      _dbgAdd('IMAGE_CAPTIONING_SERVICE_MISSING', { name: a.name });
+                      return '';
+                  });
+                  if (!cap) toastr.warning(`Captioning failed for ${a.name}`, EXT_DISPLAY);
+                  processed.push({
+                      ...a,
+                      sendAsText: true,
+                      textContent: cap ? `[Image "${a.name}" caption: ${cap}]` : `[Image "${a.name}" (captioning failed)]`
+                  });
+              }
+          } else if (!a.isImage) {
+              let text = a.textContent;
+              if (!text && a.file) {
+                  try { text = await a.file.text(); } catch(e) { text = '(binary data or read error)'; }
+              }
+              const preset = /\.json$/i.test(a.name || '') || /json/i.test(a.type || '') ? detectChatCompletionPreset(text) : null;
+              if (preset) {
+                  // The raw file is never sent. The model gets an outline of the session's working
+                  // copy in the system prompt and edits it through preset-changes operations.
+                  processed.push({
+                      ...a, isPreset: true, sendAsText: true,
+                      textContent: `[Attached SillyTavern Chat Completion preset "${a.name}". It is loaded as this session's working copy and outlined in <attached_preset>; edit it with a preset-changes block.]`,
+                      presetPayload: { fileName: a.name, data: preset.data, format: preset.format },
+                  });
+                  continue;
+              }
+              processed.push({ ...a, isTextFile: true, sendAsText: true, textContent: text });
+          } else {
+              processed.push({ ...a });
+          }
+      }
+      return processed;
+  }
+
+  function _renderAttachmentPreviews() {
+      let previewBar = document.getElementById('scp-attachment-bar');
+      const inputRow = document.querySelector('.scp-input-row');
+      if (!inputRow) return;
+
+      if (!state.pendingAttachments.length) {
+          previewBar?.remove();
+          return;
+      }
+
+      if (!previewBar) {
+          previewBar = document.createElement('div');
+          previewBar.id = 'scp-attachment-bar';
+          previewBar.className = 'scp-attachment-bar';
+          inputRow.parentNode.insertBefore(previewBar, inputRow);
+      }
+      previewBar.innerHTML = '';
+
+      for (const att of state.pendingAttachments) {
+          const item = document.createElement('div');
+          item.className = 'scp-att-item';
+          item.dataset.id = att.id;
+
+          if (att.isImage) {
+              const img = document.createElement('img');
+              img.src = att.dataUrl;
+              img.className = 'scp-att-thumb';
+              img.title = att.name;
+              img.addEventListener('click', () => _openImageLightbox(att));
+              item.appendChild(img);
+          } else {
+              const icon = document.createElement('div');
+              icon.className = 'scp-att-icon';
+              icon.innerHTML = `<i class="fa-solid fa-file"></i>`;
+              icon.title = att.name;
+              item.appendChild(icon);
+              const lbl = document.createElement('div');
+              lbl.className = 'scp-att-label';
+              lbl.textContent = att.name.length > 14 ? att.name.slice(0, 12) + '…' : att.name;
+              item.appendChild(lbl);
+              item.addEventListener('click', () => _openTextLightbox(att));
+          }
+
+          const removeBtn = document.createElement('button');
+          removeBtn.className = 'scp-att-remove';
+          removeBtn.innerHTML = '×';
+          removeBtn.title = 'Remove';
+          removeBtn.addEventListener('click', e => {
+              e.stopPropagation();
+              _dbgAdd('ATTACHMENT_REMOVE', { id: att.id });
+              state.pendingAttachments = state.pendingAttachments.filter(a => a.id !== att.id);
+              _renderAttachmentPreviews();
+              updateMsgCount(getCurrentSession());
+          });
+          item.appendChild(removeBtn);
+          previewBar.appendChild(item);
+      }
+  }
+
+  let _lightboxEl = null;
+  let _lightboxScale = 1;
+  let _lightboxEscHandler = null;
+
+  function _closeLightbox() {
+      if (_lightboxEl) { _lightboxEl.remove(); _lightboxEl = null; }
+      if (_lightboxEscHandler) {
+          document.removeEventListener('keydown', _lightboxEscHandler);
+          _lightboxEscHandler = null;
+      }
+  }
+
+  function _openImageLightbox(att) {
+      _dbgAdd('ATTACHMENT_LIGHTBOX_OPEN', { isImage: true });
+
+      _closeLightbox();
+      _lightboxScale = 1;
+
+      const overlay = document.createElement('div');
+      overlay.className = 'scp-lightbox';
+      _lightboxEl = overlay;
+
+      const img = document.createElement('img');
+      img.src = att.dataUrl;
+      img.className = 'scp-lightbox-img';
+      img.style.transform = `scale(1)`;
+      img.style.transformOrigin = '50% 50%';
+
+      overlay.appendChild(img);
+      document.body.appendChild(overlay);
+
+      img.addEventListener('click', e => {
+          if (_lightboxScale >= 3) { _lightboxScale = 1; }
+          else { _lightboxScale = Math.min(3, _lightboxScale + 1); }
+          const rect = img.getBoundingClientRect();
+          const ox = ((e.clientX - rect.left) / rect.width * 100).toFixed(1);
+          const oy = ((e.clientY - rect.top) / rect.height * 100).toFixed(1);
+          img.style.transformOrigin = `${ox}% ${oy}%`;
+          img.style.transform = `scale(${_lightboxScale})`;
+          img.style.cursor = _lightboxScale > 1 ? 'zoom-out' : 'zoom-in';
+      });
+      overlay.addEventListener('click', e => {
+          if (e.target === overlay) _closeLightbox();
+      });
+      _lightboxEscHandler = e => { if (e.key === 'Escape') _closeLightbox(); };
+      document.addEventListener('keydown', _lightboxEscHandler);
+  }
+
+  async function _openTextLightbox(att) {
+      _dbgAdd('ATTACHMENT_LIGHTBOX_OPEN', { isImage: false });
+
+      _closeLightbox();
+      const overlay = document.createElement('div');
+      overlay.className = 'scp-lightbox';
+      _lightboxEl = overlay;
+      const pre = document.createElement('pre');
+      pre.className = 'scp-lightbox-text';
+      
+      let text = att.textContent;
+      if (!text && att.file) {
+          try { text = await att.file.text(); att.textContent = text; } 
+          catch(e) { text = 'Error reading file.'; }
+      }
+      pre.textContent = text || 'Loading...';
+      
+      overlay.appendChild(pre);
+      document.body.appendChild(overlay);
+      overlay.addEventListener('click', e => { if (e.target === overlay) _closeLightbox(); });
+      _lightboxEscHandler = e => { if (e.key === 'Escape') _closeLightbox(); };
+      document.addEventListener('keydown', _lightboxEscHandler);
+  }
+
+  async function _addAttachments(files) {
+      for (const file of files) {
+          const isImage = file.type.startsWith('image/');
+          let dataUrl = null;
+          if (isImage) {
+              dataUrl = await _fileToDataUrl(file).catch(() => null);
+              if (!dataUrl) continue;
+          }
+          
+          state.pendingAttachments.push({
+              id: _attachmentId(),
+              name: file.name, type: file.type, mimeType: file.type,
+              dataUrl, isImage, file, textContent: null,
+          });
+
+          _dbgAdd('ATTACHMENT_ADD', { name: file.name, type: file.type, size: file.size });
+      }
+      _renderAttachmentPreviews();
+      updateMsgCount(getCurrentSession());
+  }
+
+  function _setupAttachButton() {
+      const btn = document.getElementById('scp-attach-btn');
+      if (!btn) return;
+      btn.addEventListener('click', () => {
+          const inp = document.createElement('input');
+          inp.type = 'file';
+          inp.multiple = true;
+          inp.accept = 'image/*,text/*,.pdf,.json,.txt,.md,.csv,.log,.js,.py,.html,.css';
+          inp.onchange = () => { 
+              if (inp.files?.length) {
+                  const file = inp.files[0];
+                  if (file.size > 25 * 1024 * 1024) _dbgAdd('ATTACHMENT_SIZE_EXCEEDED', { name: file.name, size: file.size });
+                  _addAttachments(Array.from(inp.files)); 
+              }
+          };
+          inp.click();
+      });
+  }
+
+  var featureAttachments = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    _addAttachments: _addAttachments,
+    _attachmentId: _attachmentId,
+    _openImageLightbox: _openImageLightbox,
+    _openTextLightbox: _openTextLightbox,
+    _processAttachmentsBeforeSend: _processAttachmentsBeforeSend,
+    _renderAttachmentPreviews: _renderAttachmentPreviews,
+    _setupAttachButton: _setupAttachButton
   });
 
   // Unified Multi-Entity Canon Changeset Executor (v3.0).
@@ -17286,6 +21195,1210 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
       return card;
   }
 
+  // ─── Quick Prompts ───────────────────────────────────────────────────────────
+
+  function renderQuickPromptsBar() {
+      const bar = document.getElementById('scp-qp-bar');
+      const toggleBtn = document.getElementById('scp-qp-toggle-btn');
+      if (!bar) return;
+      const s = getSettings();
+      const prompts = s.quickPrompts || [];
+      const visible = s.quickPromptsVisible && prompts.length > 0;
+
+      bar.innerHTML = '';
+      for (const qp of prompts) {
+          const btn = document.createElement('button');
+          btn.className = 'scp-qp-chip';
+          const truncTitle = qp.text.length > 100 ? qp.text.slice(0, 100) + '…' : qp.text;
+          btn.title = truncTitle;
+          btn.innerHTML = `<span class="scp-qp-icon">${escHtml(qp.icon || '⚡')}</span><span class="scp-qp-label">${escHtml(qp.label || '')}</span>`;
+          btn.addEventListener('click', () => {
+              const input = document.getElementById('scp-input');
+              if (!input) return;
+              const cur = (input.value || '').trim();
+              const isExistingQP = cur && prompts.some(p => (p?.text || '').trim() === cur);
+              if (cur && !isExistingQP && !cur.startsWith(qp.text.trim())) {
+                  input.value = `${qp.text}\n\n${cur}`;
+              } else {
+                  input.value = qp.text;
+              }
+              autoResize(input);
+              input.focus();
+              input.setSelectionRange(input.value.length, input.value.length);
+              recordStat(SM.qp);
+          });
+          bar.appendChild(btn);
+      }
+
+      if (visible) {
+          bar.classList.add('scp-qp-bar--open');
+      } else {
+          bar.classList.remove('scp-qp-bar--open');
+      }
+      if (toggleBtn) toggleBtn.classList.toggle('active', s.quickPromptsVisible);
+  }
+
+  let _qpIconPickerEl = null;
+
+  function showQPIconPicker(anchorEl, currentIcon, onSelect) {
+      if (_qpIconPickerEl && _qpIconPickerEl.__anchor === anchorEl) { 
+          _qpIconPickerEl.remove(); 
+          _qpIconPickerEl = null; 
+          return; 
+      }
+      if (_qpIconPickerEl) { _qpIconPickerEl.remove(); _qpIconPickerEl = null; }
+      
+      const pop = document.createElement('div');
+      pop.className = 'scp-qp-icon-picker';
+      pop.__anchor = anchorEl;
+
+      for (const emoji of QP_ICON_POOL) {
+          const btn = document.createElement('button');
+          btn.className = `scp-qp-icon-option${emoji === currentIcon ? ' active' : ''}`;
+          btn.textContent = emoji;
+          btn.addEventListener('click', () => { onSelect(emoji); pop.remove(); _qpIconPickerEl = null; });
+          pop.appendChild(btn);
+      }
+      document.body.appendChild(pop);
+      _qpIconPickerEl = pop;
+      const rect = anchorEl.getBoundingClientRect();
+      pop.style.cssText = `position:fixed;z-index:2147483060;top:${rect.bottom + 4}px;left:${rect.left}px`;
+      requestAnimationFrame(() => {
+          const pr = pop.getBoundingClientRect();
+          if (pr.right > window.innerWidth - 8) pop.style.left = `${window.innerWidth - pr.width - 8}px`;
+          if (pr.bottom > window.innerHeight - 8) pop.style.top = `${rect.top - pr.height - 6}px`;
+      });
+      const onOut = e => {
+          if (!pop.contains(e.target) && e.target !== anchorEl) {
+              pop.remove(); _qpIconPickerEl = null;
+              document.removeEventListener('mousedown', onOut, true);
+          }
+      };
+      setTimeout(() => document.addEventListener('mousedown', onOut, true), 0);
+  }
+
+  // ─── Preset Dropdown ───────────────────────────────────────────
+
+  let _activePresetPanel = null;
+
+  function openPresetDropdown(triggerEl, groups, onSelect, opts = {}) {
+      const { placeholder = 'Search…', width = 320, emptyText = 'Nothing here' } = opts;
+
+      if (_activePresetPanel) {
+          _activePresetPanel.remove();
+          _activePresetPanel = null;
+          triggerEl.classList.remove('open');
+          return;
+      }
+
+      triggerEl.classList.add('open');
+
+      const panel = document.createElement('div');
+      panel.className = 'scp-pdd-panel';
+      panel.style.width = `${width}px`;
+      _activePresetPanel = panel;
+
+      const allItems = groups.flatMap(g => g.items);
+
+      if (allItems.length > 6) {
+          const sw = document.createElement('div');
+          sw.className = 'scp-pdd-search-wrap';
+          const si = document.createElement('input');
+          si.type = 'text'; si.placeholder = placeholder;
+          si.className = 'scp-pdd-search';
+          si.addEventListener('input', () => renderContent(si.value.trim().toLowerCase()));
+          sw.appendChild(si);
+          panel.appendChild(sw);
+          setTimeout(() => si.focus(), 60);
+      }
+
+      const listEl = document.createElement('div');
+      listEl.className = 'scp-pdd-list';
+      panel.appendChild(listEl);
+
+      const renderContent = (q = '') => {
+          listEl.innerHTML = '';
+          let totalShown = 0;
+          groups.forEach(group => {
+              const filtered = q
+                  ? group.items.filter(it => it.name.toLowerCase().includes(q) || (it.preview || '').toLowerCase().includes(q))
+                  : group.items;
+              if (!filtered.length) return;
+              totalShown += filtered.length;
+              if (group.label) {
+                  const hdr = document.createElement('div');
+                  hdr.className = 'scp-pdd-group-label';
+                  hdr.textContent = group.label;
+                  listEl.appendChild(hdr);
+              }
+              filtered.forEach(item => {
+                  const row = document.createElement('div');
+                  row.className = 'scp-pdd-item';
+                  const top = document.createElement('div');
+                  top.className = 'scp-pdd-item-top';
+                  const name = document.createElement('span');
+                  name.className = 'scp-pdd-item-name';
+                  name.textContent = item.name;
+                  top.appendChild(name);
+                  if (item.badge) {
+                      const b = document.createElement('span');
+                      b.className = `scp-pdd-badge scp-pdd-badge--${item.badge}`;
+                      b.textContent = item.badge;
+                      top.appendChild(b);
+                  }
+                  row.appendChild(top);
+                  if (item.preview) {
+                      const prev = document.createElement('div');
+                      prev.className = 'scp-pdd-item-preview';
+                      prev.textContent = item.preview;
+                      row.appendChild(prev);
+                  }
+                  row.addEventListener('click', () => {
+                      onSelect(item.value, item.name, item);
+                      closePresetPanel();
+                  });
+                  listEl.appendChild(row);
+              });
+          });
+          if (!totalShown) {
+              const empty = document.createElement('div');
+              empty.className = 'scp-pdd-empty';
+              empty.textContent = q ? 'No results' : emptyText;
+              listEl.appendChild(empty);
+          }
+      };
+
+      renderContent();
+      document.body.appendChild(panel);
+
+      const rect = triggerEl.getBoundingClientRect();
+      panel.style.cssText += `;position:fixed;z-index:2147483060;top:${rect.bottom + 5}px;left:${rect.left}px;max-width:calc(100vw - 16px)`;
+      requestAnimationFrame(() => {
+          const pr = panel.getBoundingClientRect();
+          if (pr.right > window.innerWidth - 8) panel.style.left = `${window.innerWidth - pr.width - 8}px`;
+          if (pr.bottom > window.innerHeight - 8) panel.style.top = `${rect.top - pr.height - 5}px`;
+      });
+
+      setTimeout(() => {
+          const onOut = e => {
+              if (!panel.contains(e.target) && e.target !== triggerEl) {
+                  closePresetPanel();
+                  document.removeEventListener('mousedown', onOut, true);
+              }
+          };
+          document.addEventListener('mousedown', onOut, true);
+      }, 0);
+  }
+
+  function closePresetPanel() {
+      if (_activePresetPanel) { _activePresetPanel.remove(); _activePresetPanel = null; }
+      document.querySelectorAll('.scp-pdd-trigger.open, .scp-preset-mgr-trigger.open')
+          .forEach(el => el.classList.remove('open'));
+  }
+
+  function buildPromptPresetManager(containerEl, getTextFn, setTextFn, dictKey = 'promptPresets') {
+      if (!containerEl) return;
+      containerEl.innerHTML = '';
+      const s = getSettings();
+      if (!s[dictKey]) s[dictKey] = {};
+
+      let _activeName = '';
+      let _activeSource = '';
+
+      const bar = document.createElement('div');
+      bar.className = 'scp-preset-mgr-bar';
+
+      const trigger = document.createElement('button');
+      trigger.type = 'button';
+      trigger.className = 'scp-preset-mgr-trigger';
+      trigger.innerHTML = `<span class="scp-pmt-label">Select a preset…</span><svg class="scp-pmt-chevron" xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>`;
+
+      const labelEl = trigger.querySelector('.scp-pmt-label');
+
+      const setActive = (name, source) => {
+          _activeName = name;
+          _activeSource = source;
+          labelEl.textContent = name || 'Select a preset…';
+          trigger.classList.toggle('scp-pmt--has-value', !!name);
+          updateBtnStates();
+      };
+
+      const buildGroups = () => {
+          const groups = [];
+          const profileItems = Object.keys(s.profiles || {})
+              .filter(n => s.profiles[n].systemPrompt)
+              .map(n => ({
+                  name: n,
+                  value: s.profiles[n].systemPrompt,
+                  preview: (s.profiles[n].systemPrompt || '').replace(/\s+/g, ' ').slice(0, 80),
+                  badge: 'profile',
+                  _source: 'profile',
+              }));
+          if (profileItems.length) groups.push({ label: 'From Profiles', items: profileItems });
+
+          const customItems = Object.keys(s[dictKey])
+              .map(n => ({
+                  name: n,
+                  value: s[dictKey][n],
+                  preview: (s[dictKey][n] || '').replace(/\s+/g, ' ').slice(0, 80),
+                  badge: 'custom',
+                  _source: 'custom',
+              }));
+          if (customItems.length) groups.push({ label: 'Custom Presets', items: customItems });
+          return groups;
+      };
+
+      trigger.addEventListener('click', () => {
+          const groups = buildGroups();
+          openPresetDropdown(trigger, groups, (value, name, item) => {
+              setTextFn(value);
+              setActive(name, item._source || 'custom');
+          }, { placeholder: 'Search presets…', width: 360, emptyText: 'No presets saved yet' });
+      });
+
+      const mkBtn = (icon, title, cls, cb) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = `scp-preset-mgr-btn${cls ? ' ' + cls : ''}`;
+          b.title = title;
+          b.innerHTML = `<i class="fa-solid fa-${icon}"></i>`;
+          b.addEventListener('click', cb);
+          return b;
+      };
+
+      const saveBtn = mkBtn('floppy-disk', 'Save preset', '', async () => {
+          if (_activeName && _activeSource === 'custom') {
+              s[dictKey][_activeName] = getTextFn();
+              saveSettings();
+              toastr.success(`Saved preset "${escHtml(_activeName)}"`, EXT_DISPLAY);
+          } else {
+              const name = await showCustomDialog({ type: 'prompt', title: 'Save Prompt Preset', message: 'Preset name:', placeholder: 'My Preset' });
+              if (!name?.trim()) return;
+              s[dictKey][name.trim()] = getTextFn();
+              saveSettings();
+              setActive(name.trim(), 'custom');
+              toastr.success(`Saved preset "${escHtml(name.trim())}"`, EXT_DISPLAY);
+          }
+      });
+
+      const renameBtn = mkBtn('pen', 'Rename selected custom preset', '', async () => {
+          if (!_activeName || _activeSource !== 'custom') { toastr.info('Select a custom preset first.', EXT_DISPLAY); return; }
+          const newName = await showCustomDialog({ type: 'prompt', title: 'Rename Preset', message: 'New name:', defaultValue: _activeName });
+          if (!newName?.trim() || newName.trim() === _activeName) return;
+          s[dictKey][newName.trim()] = s[dictKey][_activeName];
+          delete s[dictKey][_activeName];
+          saveSettings();
+          setActive(newName.trim(), 'custom');
+      });
+
+      const deleteBtn = mkBtn('trash', 'Delete selected custom preset', 'danger', async () => {
+          if (!_activeName || _activeSource !== 'custom') { toastr.info('Only custom presets can be deleted.', EXT_DISPLAY); return; }
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Preset', message: `Delete "${_activeName}"?` });
+          if (!ok) return;
+          delete s[dictKey][_activeName];
+          saveSettings();
+          setActive('', '');
+      });
+
+      const updateBtnStates = () => {
+          const isCustom = !!_activeName && _activeSource === 'custom';
+          renameBtn.disabled = !isCustom;
+          deleteBtn.disabled = !isCustom;
+          renameBtn.style.opacity = isCustom ? '1' : '0.35';
+          deleteBtn.style.opacity = isCustom ? '1' : '0.35';
+      };
+      updateBtnStates();
+
+      bar.appendChild(trigger);
+      bar.appendChild(saveBtn);
+      bar.appendChild(renameBtn);
+      bar.appendChild(deleteBtn);
+      containerEl.appendChild(bar);
+  }
+
+  function buildQPSetManager(containerEl, onSetLoaded) {
+      if (!containerEl) return;
+      containerEl.innerHTML = '';
+      const s = getSettings();
+      if (!s.quickPromptSets) s.quickPromptSets = {};
+
+      let _activeName = s.activeQuickPromptSet || '';
+
+      const bar = document.createElement('div');
+      bar.className = 'scp-preset-mgr-bar';
+
+      const trigger = document.createElement('button');
+      trigger.type = 'button';
+      trigger.className = 'scp-preset-mgr-trigger';
+      const getLabel = name => {
+          if (!name) return 'Select a set…';
+          const count = (s.quickPromptSets[name] || []).length;
+          return `${name}  (${count})`;
+      };
+      trigger.innerHTML = `<span class="scp-pmt-label">${escHtml(getLabel(_activeName))}</span><svg class="scp-pmt-chevron" xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>`;
+
+      const labelEl = trigger.querySelector('.scp-pmt-label');
+
+      const setActive = name => {
+          _activeName = name;
+          labelEl.textContent = getLabel(name);
+          trigger.classList.toggle('scp-pmt--has-value', !!name);
+          updateBtnStates();
+      };
+
+      const buildGroups = () => {
+          const items = Object.keys(s.quickPromptSets).map(name => ({
+              name,
+              value: name,
+              preview: `${(s.quickPromptSets[name] || []).length} prompts: ` +
+                  (s.quickPromptSets[name] || []).map(q => `${q.icon || '⚡'} ${q.label}`).join(', ').slice(0, 80),
+              badge: name === s.activeQuickPromptSet ? 'active' : null,
+          }));
+          return [{ label: items.length ? 'Saved Sets' : null, items }];
+      };
+
+      trigger.addEventListener('click', () => {
+          openPresetDropdown(trigger, buildGroups(), (value) => {
+              if (!s.quickPromptSets[value]) return;
+              s.quickPrompts = JSON.parse(JSON.stringify(s.quickPromptSets[value]));
+              s.activeQuickPromptSet = value;
+              saveSettings();
+              setActive(value);
+              renderQuickPromptsBar();
+              if (onSetLoaded) onSetLoaded();
+              toastr.success(`Loaded set "${escHtml(value)}"`, EXT_DISPLAY);
+          }, { placeholder: 'Search sets…', width: 340, emptyText: 'No sets saved yet. Save one below.' });
+      });
+
+      const mkBtn = (icon, title, cls, cb) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = `scp-preset-mgr-btn${cls ? ' ' + cls : ''}`;
+          b.title = title;
+          b.innerHTML = `<i class="fa-solid fa-${icon}"></i>`;
+          b.addEventListener('click', cb);
+          return b;
+      };
+
+      const saveBtn = mkBtn('floppy-disk', 'Save current prompts to active set (or new)', '', async () => {
+          let name = _activeName;
+          if (!name) {
+              name = await showCustomDialog({ type: 'prompt', title: 'Save Prompt Set', message: 'Set name:', placeholder: 'My Set' });
+              if (!name?.trim()) return;
+              name = name.trim();
+          }
+          s.quickPromptSets[name] = JSON.parse(JSON.stringify(s.quickPrompts));
+          s.activeQuickPromptSet = name;
+          saveSettings();
+          setActive(name);
+          toastr.success(`Saved set "${escHtml(name)}"`, EXT_DISPLAY);
+      });
+
+      const saveAsBtn = mkBtn('plus', 'Save current prompts as a new set', '', async () => {
+          const name = await showCustomDialog({ type: 'prompt', title: 'New Prompt Set', message: 'Set name:', placeholder: 'My New Set' });
+          if (!name?.trim()) return;
+          const n = name.trim();
+          s.quickPromptSets[n] = JSON.parse(JSON.stringify(s.quickPrompts));
+          s.activeQuickPromptSet = n;
+          saveSettings();
+          setActive(n);
+          toastr.success(`Created set "${escHtml(n)}"`, EXT_DISPLAY);
+      });
+
+      const renameBtn = mkBtn('pen', 'Rename selected set', '', async () => {
+          if (!_activeName) { toastr.info('Select a set first.', EXT_DISPLAY); return; }
+          const newName = await showCustomDialog({ type: 'prompt', title: 'Rename Set', message: 'New name:', defaultValue: _activeName });
+          if (!newName?.trim() || newName.trim() === _activeName) return;
+          const n = newName.trim();
+          s.quickPromptSets[n] = s.quickPromptSets[_activeName];
+          delete s.quickPromptSets[_activeName];
+          if (s.activeQuickPromptSet === _activeName) s.activeQuickPromptSet = n;
+          saveSettings();
+          setActive(n);
+      });
+
+      const deleteBtn = mkBtn('trash', 'Delete selected set', 'danger', async () => {
+          if (!_activeName) { toastr.info('Select a set first.', EXT_DISPLAY); return; }
+          const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Set', message: `Delete set "${_activeName}"?` });
+          if (!ok) return;
+          delete s.quickPromptSets[_activeName];
+          if (s.activeQuickPromptSet === _activeName) s.activeQuickPromptSet = '';
+          saveSettings();
+          setActive('');
+      });
+
+      const updateBtnStates = () => {
+          const has = !!_activeName;
+          renameBtn.disabled = !has; renameBtn.style.opacity = has ? '1' : '0.35';
+          deleteBtn.disabled = !has; deleteBtn.style.opacity = has ? '1' : '0.35';
+      };
+      updateBtnStates();
+
+      bar.appendChild(trigger);
+      bar.appendChild(saveBtn);
+      bar.appendChild(saveAsBtn);
+      bar.appendChild(renameBtn);
+      bar.appendChild(deleteBtn);
+      containerEl.appendChild(bar);
+  }
+
+  // ─── Sounds ─────────────────────────────────────────────────────────────
+
+  const _SOUND_PRESETS = {
+      none:    { label: 'None' },
+      chime:   { label: 'Chime' },
+      bell:    { label: 'Bell' },
+      soft:    { label: 'Soft Ping' },
+      digital: { label: 'Digital Blip' },
+      pop:     { label: 'Pop' },
+  };
+
+  function _synthSound(type, volume = 80) {
+      try {
+          const ctx = new (window.AudioContext || window.webkitAudioContext)();
+          const masterGain = ctx.createGain();
+          masterGain.gain.value = Math.max(0, Math.min(1, volume / 100));
+          masterGain.connect(ctx.destination);
+          const now = ctx.currentTime;
+
+          if (type === 'chime') {
+              [523.25, 659.25, 783.99].forEach((freq, i) => {
+                  const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = freq;
+                  const og = ctx.createGain();
+                  o.connect(og); og.connect(masterGain);
+                  og.gain.setValueAtTime(0, now + i * 0.12);
+                  og.gain.linearRampToValueAtTime(0.18, now + i * 0.12 + 0.02);
+                  og.gain.exponentialRampToValueAtTime(0.001, now + i * 0.12 + 0.5);
+                  o.start(now + i * 0.12); o.stop(now + i * 0.12 + 0.5);
+              });
+          } else if (type === 'bell') {
+              const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = 880;
+              const og = ctx.createGain();
+              o.connect(og); og.connect(masterGain);
+              og.gain.setValueAtTime(0.25, now);
+              og.gain.exponentialRampToValueAtTime(0.001, now + 1.2);
+              o.start(now); o.stop(now + 1.2);
+          } else if (type === 'soft') {
+              const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = 660;
+              const og = ctx.createGain();
+              o.connect(og); og.connect(masterGain);
+              og.gain.setValueAtTime(0, now);
+              og.gain.linearRampToValueAtTime(0.15, now + 0.05);
+              og.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
+              o.start(now); o.stop(now + 0.4);
+          } else if (type === 'digital') {
+              [440, 880].forEach((freq, i) => {
+                  const o = ctx.createOscillator(); o.type = 'square'; o.frequency.value = freq;
+                  const og = ctx.createGain();
+                  o.connect(og); og.connect(masterGain);
+                  og.gain.setValueAtTime(0.08, now + i * 0.07);
+                  og.gain.exponentialRampToValueAtTime(0.001, now + i * 0.07 + 0.12);
+                  o.start(now + i * 0.07); o.stop(now + i * 0.07 + 0.12);
+              });
+          } else if (type === 'pop') {
+              const o = ctx.createOscillator(); o.type = 'sine';
+              o.frequency.setValueAtTime(600, now);
+              o.frequency.exponentialRampToValueAtTime(200, now + 0.1);
+              const og = ctx.createGain();
+              o.connect(og); og.connect(masterGain);
+              og.gain.setValueAtTime(0.22, now);
+              og.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+              o.start(now); o.stop(now + 0.15);
+          }
+          setTimeout(() => ctx.close(), 2000);
+      } catch (_) {}
+  }
+
+  function playCompletionSound(force = false) {
+      const s = getSettings();
+      const soundType = s.completionSound || 'none';
+      const vol = s.completionSoundVolume ?? 80;
+      if (soundType === 'none') return;
+      if (!force && s.completionSoundOnlyWhenUnfocused && document.hasFocus()) return;
+
+      if (soundType.startsWith('custom_') && s.customSounds && s.customSounds[soundType]) {
+          try {
+              const audio = new Audio(s.customSounds[soundType].data);
+              audio.volume = vol / 100;
+              audio.play().catch(() => {});
+          } catch (_) {}
+          return;
+      }
+
+      if (soundType === 'custom' && s.completionSoundData) {
+          try {
+              const audio = new Audio(s.completionSoundData);
+              audio.volume = vol / 100;
+              audio.play().catch(() => {});
+          } catch (_) {}
+          return;
+      }
+      
+      if (_SOUND_PRESETS[soundType] && soundType !== 'none') {
+          _synthSound(soundType, vol);
+      }
+  }
+
+  // ─── Changelog ───────────────────────────────────────────────────────────────
+
+  function buildChangelogHTML() {
+      const current = CHANGELOG[0];
+      const past = CHANGELOG.slice(1);
+
+      const notesHTML = current.notes
+          .map(n => `<li>${n}</li>`)
+          .join('');
+
+      let historyHTML = '';
+      if (past.length) {
+          historyHTML = `<div class="scp-cl-history">` +
+              past.map(entry => {
+                  const li = (entry.notes || []).map(n => `<li>${n}</li>`).join('');
+                  return `<details class="scp-cl-entry">
+                    <summary class="scp-cl-entry-summary">
+                        <span class="scp-cl-entry-ver">v${escHtml(entry.version)}</span>
+                        <span style="flex:1;opacity:.5">${escHtml(entry.date || '')}</span>
+                    </summary>
+                    <div class="scp-cl-entry-body"><ul>${li}</ul></div>
+                </details>`;
+              }).join('') +
+              `</div>`;
+      }
+
+      return `<div class="scp-cl-current">
+        <div class="scp-cl-version-badge">✦ Version ${escHtml(current.version)} ${current.date ? '· ' + escHtml(current.date) : ''}</div>
+        <div class="scp-cl-notes"><ul>${notesHTML}</ul></div>
+    </div>${historyHTML}`;
+  }
+
+  function openChangelog() {
+      const modal = document.getElementById('scp-changelog-modal');
+      if (!modal) return;
+      const body = document.getElementById('scp-changelog-body');
+      if (body) body.innerHTML = buildChangelogHTML();
+      modal.style.display = 'flex';
+      Promise.resolve().then(function () { return uiWindow; }).then(m => m.bringWindowToFront());
+  }
+
+  function closeChangelog() {
+      const modal = document.getElementById('scp-changelog-modal');
+      if (modal) modal.style.display = 'none';
+  }
+
+  function checkChangelogAutoShow() {
+      const s = getSettings();
+      const current = CHANGELOG[0];
+      const currentVersion = current?.version || '';
+      if (s.changelogAutoShow && current?.announce !== false && s.lastSeenVersion !== currentVersion) {
+          s.lastSeenVersion = currentVersion;
+          saveSettings();
+          setTimeout(openChangelog, 800);
+      } else if (s.lastSeenVersion !== currentVersion) {
+          s.lastSeenVersion = currentVersion;
+          saveSettings();
+      }
+  }
+
+  function setupChangelogListeners() {
+      const modal = document.getElementById('scp-changelog-modal');
+      if (!modal) return;
+      document.getElementById('scp-changelog-close')?.addEventListener('click', closeChangelog);
+      let _mdTarget = null;
+      modal.addEventListener('mousedown', e => { _mdTarget = e.target; });
+      modal.addEventListener('click', e => { if (e.target === modal && _mdTarget === modal) closeChangelog(); });
+  }
+
+  function renderFavoritesPanel() {
+      const listEl = document.getElementById('scp-fav-list');
+      const emptyEl = document.getElementById('scp-fav-empty');
+      if (!listEl) return;
+
+      const starredIds = getStarredMessages();
+      const session = getCurrentSession();
+      const starred = session.messages.filter(m => starredIds.includes(m.id));
+
+      listEl.querySelectorAll('.scp-fav-item').forEach(el => el.remove());
+
+      if (!starred.length) {
+          if (emptyEl) emptyEl.style.display = '';
+          return;
+      }
+      if (emptyEl) emptyEl.style.display = 'none';
+
+      const frag = document.createDocumentFragment();
+      starred.forEach(msg => {
+          const item = document.createElement('div');
+          item.className = 'scp-fav-item';
+          item.dataset.msgId = msg.id;
+
+          const raw = msg.content.replace(/```[\s\S]*?```/g, '[code]').replace(/<[^>]+>/g, '').trim();
+          const preview = raw.length > 140 ? raw.slice(0, 140) + '…' : raw;
+          const roleLabel = msg.role === 'user' ? 'User' : 'Copilot';
+          const time = new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+          item.innerHTML = `
+            <span class="scp-fav-item-icon">${I.starFill}</span>
+            <div class="scp-fav-item-body">
+                <div class="scp-fav-item-meta">
+                    <span class="scp-fav-item-role">${escHtml(roleLabel)}</span>
+                    <span>${escHtml(time)}</span>
+                </div>
+                <div class="scp-fav-item-text">${escHtml(preview)}</div>
+            </div>
+            <button class="scp-fav-item-remove" title="Remove from starred">✕</button>`;
+
+          item.addEventListener('click', e => {
+              if (e.target.classList.contains('scp-fav-item-remove')) return;
+              closeFavoritesPanel();
+              const msgEl = document.querySelector(`.scp-msg[data-id="${msg.id}"]`);
+              if (!msgEl) return;
+              msgEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              requestAnimationFrame(() => {
+                  msgEl.classList.remove('scp-msg-flash');
+                  void msgEl.offsetWidth;
+                  msgEl.classList.add('scp-msg-flash');
+                  msgEl.addEventListener('animationend', () => msgEl.classList.remove('scp-msg-flash'), { once: true });
+              });
+          });
+
+          item.querySelector('.scp-fav-item-remove').addEventListener('click', e => {
+              e.stopPropagation();
+              toggleStarMessage(msg.id);
+              const msgEl = document.querySelector(`.scp-msg[data-id="${msg.id}"]`);
+              if (msgEl) {
+                  msgEl.classList.remove('scp-msg-starred');
+                  const btn = msgEl.querySelector('.scp-msg-btn-star');
+                  if (btn) { btn.classList.remove('starred'); btn.title = 'Star message'; }
+              }
+              renderFavoritesPanel();
+          });
+
+          frag.appendChild(item);
+      });
+      listEl.appendChild(frag);
+  }
+
+  function openFavoritesPanel() {
+      const panel = document.getElementById('scp-fav-panel');
+      const btn = document.getElementById('scp-fav-btn');
+      if (!panel) return;
+      renderFavoritesPanel();
+      panel.style.display = 'flex';
+      btn?.classList.add('active');
+  }
+
+  function closeFavoritesPanel() {
+      const panel = document.getElementById('scp-fav-panel');
+      const btn = document.getElementById('scp-fav-btn');
+      if (panel) panel.style.display = 'none';
+      btn?.classList.remove('active');
+  }
+
+  // ─── Context Inspector ──────────────────────────────────────────────────────
+
+  function _highlightContextText(raw) {
+      const masterRe = /(```[\s\S]*?(?:```|$))|(`[^`\n]*`)|(<\/?([\w:{}_-]+)[^>]*>|<!--[\s\S]*?-->)|(\{\{[^}\n]+\}\})/gi;
+      
+      let m;
+      masterRe.lastIndex = 0;
+      let tempEvents = [];
+      while ((m = masterRe.exec(raw)) !== null) {
+          if (m[1] !== undefined) tempEvents.push({ start: m.index, end: masterRe.lastIndex, type: 'code_block', match: m[1] });
+          else if (m[2] !== undefined) tempEvents.push({ start: m.index, end: masterRe.lastIndex, type: 'inline_code', match: m[2] });
+          else if (m[3] !== undefined) tempEvents.push({ start: m.index, end: masterRe.lastIndex, type: 'tag', match: m[3], tagName: m[4] });
+          else if (m[5] !== undefined) tempEvents.push({ start: m.index, end: masterRe.lastIndex, type: 'macro', match: m[5] });
+      }
+
+      const openStacks = {};
+      const validTags = new Set();
+
+      for (let i = 0; i < tempEvents.length; i++) {
+          const ev = tempEvents[i];
+          if (ev.type === 'tag') {
+              const match = ev.match;
+              if (match.startsWith('<!--') || match.endsWith('/>')) {
+                  validTags.add(ev.start);
+              } else {
+                  const isClose = match.startsWith('</');
+                  const tagName = ev.tagName;
+                  if (!tagName) continue;
+
+                  if (isClose) {
+                      if (openStacks[tagName] && openStacks[tagName].length > 0) {
+                          const openEvIndex = openStacks[tagName].pop();
+                          validTags.add(tempEvents[openEvIndex].start);
+                          validTags.add(ev.start);
+                      }
+                  } else {
+                      if (!openStacks[tagName]) openStacks[tagName] = [];
+                      openStacks[tagName].push(i);
+                  }
+              }
+          }
+      }
+
+      const events = [];
+      for (const ev of tempEvents) {
+          if (ev.type === 'tag' && !validTags.has(ev.start)) continue;
+          events.push([ev.start, ev.end, ev.type, ev.match, ev.tagName]);
+      }
+
+      let html = '', last = 0;
+      const KNOWN = new Set(['system_prompt','character_information','characters','character','lorebook_context','st_system_prompt','persistent_memory','summary_context','lorebook_management','character_management','chat_messages_editing','roleplay_context','entity_definitions','persona_configuration','operational_guidelines','{{user}}_persona', 'tool_calls_system', 'memory_system']);
+      let currentDepth = 0;
+      let emittedAnchors = new Set();
+
+      for (const [start, end, type, match, tagName] of events) {
+          if (start < last) continue;
+          html += escHtml(raw.slice(last, start));
+          
+          if (type === 'tag') {
+              const isClose = match.startsWith('</');
+              const isSelfClose = match.endsWith('/>');
+              const isComment = match.startsWith('<!--');
+
+              let applyDepth;
+              if (isComment || isSelfClose) {
+                  applyDepth = currentDepth;
+              } else if (isClose) {
+                  currentDepth = Math.max(0, currentDepth - 1);
+                  applyDepth = currentDepth;
+              } else {
+                  applyDepth = currentDepth;
+                  currentDepth++;
+              }
+
+              if (!isClose && !isComment && !isSelfClose && tagName) {
+                  if (KNOWN.has(tagName) || tagName.endsWith('_persona')) {
+                      if (!emittedAnchors.has(tagName)) {
+                          emittedAnchors.add(tagName);
+                          html += `<span id="scp-ctx-sec-${tagName}" class="scp-ctx-anchor"></span>`;
+                      }
+                  }
+              }
+              
+              const depthClass = Math.min(applyDepth, 5);
+              html += `<span class="scp-ctx-hl-tag scp-ctx-hl-tag-d${depthClass}">${escHtml(match)}</span>`;
+          } else if (type === 'macro') {
+              html += `<span class="scp-ctx-hl-macro">${escHtml(match)}</span>`;
+          } else if (type === 'code_block' || type === 'inline_code') {
+              html += escHtml(match);
+          }
+          last = end;
+      }
+      html += escHtml(raw.slice(last));
+      return html;
+  }
+
+  function _buildContextInspectorHTML(messages) {
+      const SECTION_LABELS = {
+          'system_prompt': 'System Prompt', 
+          'persistent_memory': 'Persistent Memory',
+          'lorebook_context': 'Lorebook', 
+          'characters': 'Characters',
+          '{{user}}_persona': 'User Persona',
+          'memory_system': 'Memory Management',
+          'lorebook_management': 'Lorebook Management',
+          'character_management': 'Character Management',
+          'chat_messages_editing': 'Chat Management',
+          'tool_calls_system': 'Tool Calls'
+      };
+      const KNOWN_SECS = new Set(Object.keys(SECTION_LABELS));
+      const ALIASES = {
+          'character_information': 'characters',
+          'character': 'characters'
+      };
+      const DISPLAY_ORDER = [
+          'system_prompt',
+          'persistent_memory',
+          'lorebook_context',
+          'characters',
+          '{{user}}_persona',
+          'memory_system',
+          'lorebook_management',
+          'character_management',
+          'chat_messages_editing',
+          'tool_calls_system'
+      ];
+
+      let navHtml = '', bodyHtml = '';
+      let seenSections = new Set();
+      
+      messages.forEach((msg, idx) => {
+          let raw = Array.isArray(msg.content)
+              ? msg.content.map(p => p.type === 'text' ? p.text : '[Image]').join('\n')
+              : (msg.content || '');
+
+          let displayRole = msg.role;
+          if (msg.role === 'user' && raw.includes('"type": "system_notification"')) {
+              displayRole = 'system';
+          }
+
+          const LABELS = { system:'■ SYSTEM', user:'▶ USER', assistant:'◀ ASSISTANT' };
+          const label = (LABELS[displayRole] || displayRole) + (idx > 0 ? ` #${idx}` : '');
+          const blockId = `scp-ctx-b${idx}`;
+
+          navHtml += `<button class="scp-ctx-nav-btn scp-ctx-nav-${displayRole}" data-t="${blockId}">${escHtml(label)}</button>`;
+
+          if (msg.role === 'system') {
+              const tagRe = /<([\w:{}_-]+)[^>]*>/g;
+              let tm;
+              tagRe.lastIndex = 0;
+              let foundMain = [];
+              let foundModules = [];
+
+              while ((tm = tagRe.exec(raw)) !== null) {
+                  let rawTag = tm[1];
+                  let tag = ALIASES[rawTag] ? ALIASES[rawTag] : rawTag;
+                  
+                  const isUserPersona = tag === '{{user}}_persona' || tag.endsWith('_persona');
+                  const key = isUserPersona ? '{{user}}_persona' : tag;
+
+                  if ((KNOWN_SECS.has(key) || isUserPersona) && !seenSections.has(key)) {
+                      seenSections.add(key);
+                      const secLabel = SECTION_LABELS[key] || (isUserPersona ? 'User Persona' : key);
+                      const secId = `scp-ctx-sec-${rawTag}`;
+                      
+                      if (['memory_system','lorebook_management','character_management','chat_messages_editing', 'tool_calls_system'].includes(key)) {
+                          foundModules.push({ key, id: secId, label: secLabel });
+                      } else {
+                          foundMain.push({ key, id: secId, label: secLabel });
+                      }
+                  }
+              }
+
+              const sortFn = (a, b) => {
+                  let idxA = DISPLAY_ORDER.indexOf(a.key);
+                  let idxB = DISPLAY_ORDER.indexOf(b.key);
+                  if (idxA === -1) idxA = 999;
+                  if (idxB === -1) idxB = 999;
+                  return idxA - idxB;
+              };
+
+              foundMain.sort(sortFn);
+              foundModules.sort(sortFn);
+
+              foundMain.forEach(item => {
+                  navHtml += `<button class="scp-ctx-nav-btn scp-ctx-nav-sub" data-t="${item.id}">&nbsp;&nbsp;◦ ${escHtml(item.label)}</button>`;
+              });
+
+              let moduleNavs = '';
+              foundModules.forEach(item => {
+                  moduleNavs += `<button class="scp-ctx-nav-btn scp-ctx-nav-sub" data-t="${item.id}">&nbsp;&nbsp;◦ ${escHtml(item.label)}</button>`;
+              });
+
+              if (moduleNavs) {
+                   navHtml += `<details class="scp-ctx-nav-details" open><summary class="scp-ctx-nav-btn" style="color:var(--scp-text)">▼ Modules</summary>${moduleNavs}</details>`;
+              }
+          }
+
+          const highlighted = _highlightContextText(raw);
+          bodyHtml += `<div class="scp-ctx-block" id="${blockId}">`;
+          bodyHtml += `<div class="scp-ctx-block-header scp-ctx-role-${displayRole}">${escHtml(label)}</div>`;
+          bodyHtml += `<div class="scp-ctx-block-sep"></div>`;
+          bodyHtml += `<div class="scp-ctx-block-body"><pre class="scp-ctx-pre">${highlighted}</pre></div>`;
+          bodyHtml += `</div>`;
+      });
+
+      const styleHtml = `<style>
+        .scp-ctx-hl-tag-d0 { color: #eff6ff !important; }
+        .scp-ctx-hl-tag-d1 { color: #bfdbfe !important; }
+        .scp-ctx-hl-tag-d2 { color: #93c5fd !important; }
+        .scp-ctx-hl-tag-d3 { color: rgb(106, 165, 236) !important; }
+        .scp-ctx-hl-tag-d4 { color: rgb(100, 158, 253) !important; }
+        .scp-ctx-hl-tag-d5 { color: rgb(74, 120, 221) !important; }
+    </style>`;
+
+      return `<div class="scp-ctx-inspector">${styleHtml}<nav class="scp-ctx-nav">${navHtml}</nav><div class="scp-ctx-body" id="scp-ctx-body">${bodyHtml}</div></div>`;
+  }
+
+  let _lastInspectorMessages = [];
+
+  async function openInspector() {
+      const sess = getCurrentSession();
+      const { getEffectiveSettings } = await Promise.resolve().then(function () { return session; });
+      const settings = getEffectiveSettings();
+      const inputEl = document.getElementById('scp-input');
+      const pendingText = inputEl ? inputEl.value.trim() : '';
+      const processedAtts = await _processAttachmentsBeforeSend(state.pendingAttachments, true);
+      
+      const messages = await assembleMessages(sess, settings, pendingText, processedAtts);
+      _lastInspectorMessages = messages;
+
+      const fmtEl = document.getElementById('scp-ctx-formatted');
+      const jsonEl = document.getElementById('scp-ctx-json');
+      const modalEl = document.getElementById('scp-ctx-modal');
+      
+      const modal = modalEl.querySelector('.scp-modal');
+      if (modal) {
+          modal.style.height = '75vh';
+      }
+      
+      const modalBody = modalEl.querySelector('.scp-modal-body');
+      if (modalBody) {
+          modalBody.style.padding = '0';
+          modalBody.style.overflow = 'hidden';
+          modalBody.style.display = 'flex';
+          modalBody.style.flexDirection = 'column';
+          modalBody.style.height = '100%';
+      }
+
+      if (fmtEl) {
+          fmtEl.style.height = '100%';
+          fmtEl.style.flex = '1';
+          fmtEl.style.overflow = 'hidden';
+          fmtEl.style.padding = '0';
+          fmtEl.innerHTML = _buildContextInspectorHTML(messages);
+          
+          fmtEl.querySelectorAll('.scp-ctx-nav-btn[data-t]').forEach(btn => {
+              btn.addEventListener('click', () => {
+                  const t = document.getElementById(btn.dataset.t);
+                  const bodyContainer = document.getElementById('scp-ctx-body');
+                  if (t && bodyContainer) {
+                      const topPos = t.offsetTop;
+                      bodyContainer.scrollTo({ top: topPos, behavior: 'smooth' });
+                  }
+              });
+          });
+      }
+      if (jsonEl) jsonEl.textContent = JSON.stringify(messages, null, 2);
+      modalEl.style.display = 'flex';
+      Promise.resolve().then(function () { return uiWindow; }).then(m => m.bringWindowToFront());
+      
+      setTimeout(() => {
+          const isJsonActive = document.querySelector('.scp-modal-tab.active')?.dataset.tab === 'json';
+          const targetEl = isJsonActive ? jsonEl : document.getElementById('scp-ctx-body');
+          if (targetEl) {
+              const prevBehavior = targetEl.style.scrollBehavior;
+              targetEl.style.scrollBehavior = 'auto';
+              targetEl.scrollTop = targetEl.scrollHeight;
+              targetEl.style.scrollBehavior = prevBehavior;
+          }
+      }, 0);
+  }
+
+  function buildSoundSettingsUI(container) {
+      if (!container) return;
+      container.innerHTML = '';
+      const s = getSettings();
+      if (!s.customSounds) s.customSounds = {};
+
+      if (s.completionSoundData && !s.customSounds['custom_legacy']) {
+          s.customSounds['custom_legacy'] = {
+              name: s.completionSoundFileName || 'Legacy Custom Sound',
+              data: s.completionSoundData
+          };
+          if (s.completionSound === 'custom') {
+              s.completionSound = 'custom_legacy';
+          }
+          delete s.completionSoundData;
+          delete s.completionSoundFileName;
+          saveSettings();
+      }
+
+      const isSP = container.id === 'scp-sp-sound-settings';
+
+      const typeRow = document.createElement('div');
+      typeRow.className = isSP ? 'scp-sp-field' : '';
+      if (!isSP) typeRow.style.marginTop = '10px';
+      
+      const typeLbl = document.createElement(isSP ? 'label' : 'b');
+      typeLbl.className = isSP ? 'scp-sp-label' : '';
+      if (!isSP) typeLbl.style.fontSize = '12px';
+      typeLbl.textContent = 'Completion Sound';
+      
+      const typeWrap = document.createElement('div');
+      typeWrap.style.cssText = 'display:flex;gap:6px;align-items:center';
+      if (!isSP) typeWrap.style.marginTop = '6px';
+      
+      const typeSel = document.createElement('select');
+      typeSel.className = isSP ? 'scp-sp-select text_pole' : 'text_pole';
+      typeSel.style.flex = '1';
+      
+      const renderDropdown = () => {
+          typeSel.innerHTML = '';
+          
+          const groupPreset = document.createElement('optgroup');
+          groupPreset.label = 'Presets';
+          for (const [key, preset] of Object.entries(_SOUND_PRESETS)) {
+              const opt = document.createElement('option');
+              opt.value = key; opt.textContent = preset.label;
+              groupPreset.appendChild(opt);
+          }
+          typeSel.appendChild(groupPreset);
+          
+          if (Object.keys(s.customSounds).length > 0) {
+              const groupCustom = document.createElement('optgroup');
+              groupCustom.label = 'Custom Sounds';
+              for (const [key, snd] of Object.entries(s.customSounds)) {
+                  const opt = document.createElement('option');
+                  opt.value = key; opt.textContent = snd.name;
+                  groupCustom.appendChild(opt);
+              }
+              typeSel.appendChild(groupCustom);
+          }
+          
+          typeSel.value = s.completionSound || 'none';
+          if (!typeSel.value) {
+              typeSel.value = 'none';
+              s.completionSound = 'none';
+              saveSettings();
+          }
+      };
+      renderDropdown();
+
+      const testBtn = document.createElement('button');
+      testBtn.className = isSP ? 'scp-action-btn' : 'menu_button interactable';
+      testBtn.innerHTML = `<i class="fa-solid fa-play"></i><span>Test</span>`;
+      if (!isSP) testBtn.style.flex = '0 0 auto';
+      testBtn.addEventListener('click', () => playCompletionSound(true));
+      
+      typeWrap.appendChild(typeSel);
+      typeWrap.appendChild(testBtn);
+      typeRow.appendChild(typeLbl);
+      typeRow.appendChild(typeWrap);
+      container.appendChild(typeRow);
+
+      const customActionsWrap = document.createElement('div');
+      customActionsWrap.style.cssText = isSP ? 'display:flex;gap:6px;margin-top:6px' : 'display:flex;gap:6px;margin-top:6px;align-items:center';
+      
+      const uploadBtn = document.createElement('button');
+      uploadBtn.className = isSP ? 'scp-action-btn' : 'menu_button interactable';
+      uploadBtn.innerHTML = `<i class="fa-solid fa-upload"></i><span>Upload Custom</span>`;
+      if (!isSP) uploadBtn.style.flex = '1';
+
+      uploadBtn.addEventListener('click', () => {
+          const inp = document.createElement('input');
+          inp.type = 'file'; inp.accept = 'audio/*';
+          inp.onchange = async () => {
+              const file = inp.files?.[0]; if (!file) return;
+              if (file.size > 5 * 1024 * 1024) { toastr.warning('Audio file too large (>5MB).', EXT_DISPLAY); return; }
+              
+              const { _fileToDataUrl } = await Promise.resolve().then(function () { return utilDom; });
+              const dataUrl = await _fileToDataUrl(file).catch(() => null);
+              if (!dataUrl) { toastr.error('Failed to load audio', EXT_DISPLAY); return; }
+              
+              const s2 = getSettings();
+              const id = 'snd_' + Date.now();
+              s2.customSounds[id] = { name: file.name, data: dataUrl };
+              s2.completionSound = id;
+              saveSettings();
+              
+              const allContainers = [document.getElementById('scp-sound-settings'), document.getElementById('scp-sp-sound-settings')].filter(Boolean);
+              allContainers.forEach(c => buildSoundSettingsUI(c));
+          };
+          inp.click();
+      });
+
+      const deleteBtn = document.createElement('button');
+      deleteBtn.className = isSP ? 'scp-action-btn scp-sp-danger-btn' : 'menu_button interactable';
+      deleteBtn.innerHTML = `<i class="fa-solid fa-trash"></i><span>Delete</span>`;
+      if (!isSP) deleteBtn.style.flex = '1';
+
+      deleteBtn.addEventListener('click', async () => {
+          const val = typeSel.value;
+          if (val.startsWith('custom_')) {
+              const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Sound', message: 'Delete this custom sound?' });
+              if (!ok) return;
+              const s2 = getSettings();
+              delete s2.customSounds[val];
+              s2.completionSound = 'none';
+              saveSettings();
+              renderDropdown();
+              updateCustomActions();
+              
+              const otherContainers = [document.getElementById('scp-sound-settings'), document.getElementById('scp-sp-sound-settings')].filter(c => c && c !== container);
+              otherContainers.forEach(c => buildSoundSettingsUI(c));
+          }
+      });
+      
+      customActionsWrap.appendChild(uploadBtn);
+      customActionsWrap.appendChild(deleteBtn);
+      container.appendChild(customActionsWrap);
+
+      const updateCustomActions = () => {
+          deleteBtn.style.display = typeSel.value.startsWith('custom_') ? '' : 'none';
+      };
+      updateCustomActions();
+
+      typeSel.addEventListener('change', () => {
+          getSettings().completionSound = typeSel.value;
+          saveSettings();
+          updateCustomActions();
+          const otherContainers = [document.getElementById('scp-sound-settings'), document.getElementById('scp-sp-sound-settings')].filter(c => c && c !== container);
+          otherContainers.forEach(c => buildSoundSettingsUI(c));
+      });
+
+      const volRow = document.createElement('div');
+      volRow.className = isSP ? 'scp-sp-field' : '';
+      volRow.style.marginTop = isSP ? '6px' : '10px';
+
+      const volLbl = document.createElement(isSP ? 'label' : 'b');
+      volLbl.className = isSP ? 'scp-sp-label' : '';
+      if (!isSP) volLbl.style.fontSize = '12px';
+      volLbl.textContent = 'Volume';
+
+      const volWrap = document.createElement('div');
+      volWrap.className = isSP ? 'scp-sp-row' : '';
+      if (!isSP) {
+          volWrap.style.display = 'flex';
+          volWrap.style.alignItems = 'center';
+          volWrap.style.gap = '10px';
+          volWrap.style.marginTop = '6px';
+      }
+
+      const volSlider = document.createElement('input');
+      volSlider.type = 'range'; 
+      volSlider.className = isSP ? 'scp-slider scp-sp-vol-slider' : 'neo-range-slider scp-sp-vol-slider';
+      volSlider.style.flex = '1'; volSlider.min = '0'; volSlider.max = '100';
+      volSlider.value = s.completionSoundVolume ?? 80;
+
+      const volVal = document.createElement('span');
+      volVal.className = 'scp-sp-vol-val';
+      volVal.style.cssText = isSP 
+          ? 'min-width:32px;text-align:right;font-size:11px;color:var(--scp-accent)' 
+          : 'min-width:34px;text-align:right;font-size:12px;color:var(--SmartThemeQuoteColor,#a99bfb)';
+      volVal.textContent = `${volSlider.value}%`;
+      
+      volSlider.addEventListener('input', () => { volVal.textContent = `${volSlider.value}%`; });
+      volSlider.addEventListener('change', () => { 
+          getSettings().completionSoundVolume = parseInt(volSlider.value); 
+          saveSettings(); 
+          const otherContainers2 = [document.getElementById('scp-sound-settings'), document.getElementById('scp-sp-sound-settings')].filter(c => c && c !== container);
+          otherContainers2.forEach(c => buildSoundSettingsUI(c));
+      });
+      
+      volWrap.appendChild(volSlider); volWrap.appendChild(volVal);
+      volRow.appendChild(volLbl); volRow.appendChild(volWrap);
+      container.appendChild(volRow);
+  }
+
+  var uiWidgets = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    _SOUND_PRESETS: _SOUND_PRESETS,
+    _buildContextInspectorHTML: _buildContextInspectorHTML,
+    _highlightContextText: _highlightContextText,
+    get _lastInspectorMessages () { return _lastInspectorMessages; },
+    _synthSound: _synthSound,
+    buildChangelogHTML: buildChangelogHTML,
+    buildPromptPresetManager: buildPromptPresetManager,
+    buildQPSetManager: buildQPSetManager,
+    buildSoundSettingsUI: buildSoundSettingsUI,
+    checkChangelogAutoShow: checkChangelogAutoShow,
+    closeChangelog: closeChangelog,
+    closeFavoritesPanel: closeFavoritesPanel,
+    closePresetPanel: closePresetPanel,
+    openChangelog: openChangelog,
+    openFavoritesPanel: openFavoritesPanel,
+    openInspector: openInspector,
+    openPresetDropdown: openPresetDropdown,
+    playCompletionSound: playCompletionSound,
+    renderFavoritesPanel: renderFavoritesPanel,
+    renderQuickPromptsBar: renderQuickPromptsBar,
+    setupChangelogListeners: setupChangelogListeners,
+    showQPIconPicker: showQPIconPicker
+  });
+
   // Pure reasoning / thinking text extraction & timing label formatting.
   // Kept DOM-free so both UI modules and LLM orchestration can share it cleanly.
 
@@ -17324,329 +22437,9 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
       return roundsCount > 1 ? `Thoughts${stepSuffix}` : 'Thoughts';
   }
 
+  // The generation pipeline draws into this module, so it is loaded lazily to avoid an import cycle.
   let apiMod = null;
   Promise.resolve().then(function () { return api; }).then(m => apiMod = m);
-  let uiWinMod = null;
-  Promise.resolve().then(function () { return uiWindow; }).then(m => uiWinMod = m);
-  let uiWdgMod = null;
-  Promise.resolve().then(function () { return uiWidgets; }).then(m => uiWdgMod = m);
-  let uiSetMod = null;
-  Promise.resolve().then(function () { return uiSettings; }).then(m => uiSetMod = m);
-  let featCharUiMod = null;
-  Promise.resolve().then(function () { return featureCharacterUi; }).then(m => featCharUiMod = m);
-
-  // ─── Text Render and Markdown ────────────────────────────────────────────────
-
-  function renderMarkdown(text) {
-      const codeBlocks = [];
-      let out = text.replace(/```(\w*)\n?([\s\S]*?)```/g, (_, lang, code) => {
-          if (lang && lang.toLowerCase() === 'html') {
-              const id = `scp-hb-${state.htmlBlockCounter++}`;
-              state.htmlBlockRegistry.set(id, code.trim());
-              return `\x00H${id}\x00`;
-          }
-          const i = codeBlocks.length;
-          const escaped = code.trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-          codeBlocks.push(`<pre class="scp-code-block${lang ? ` lang-${lang}` : ''}"><code>${escaped}</code></pre>`);
-          return `\x00B${i}\x00`;
-      });
-
-      out = out.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-      out = out.replace(/`([^`\n]+)`/g, '<code class="scp-inline-code">$1</code>');
-
-      const applyInline = (s) => {
-          let res = s;
-          res = res.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
-          res = res.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
-          res = res.replace(/~~(.+?)~~/g, '<del>$1</del>');
-          res = res.replace(/\*([^<>*\n]+)\*/g, '<em>$1</em>');
-          return res;
-      };
-
-      const lines = out.split('\n');
-
-      const getULIndent = (l) => { const m = l.match(/^(\s*)[*\-+]\s+\S/); return m ? m[1].length : -1; };
-      const getOLIndent = (l) => { const m = l.match(/^(\s*)\d+\.\s+\S/); return m ? m[1].length : -1; };
-      const isListLine = (l) => getULIndent(l) >= 0 || getOLIndent(l) >= 0;
-
-      const buildNestedList = (listLines) => {
-          const stack = [];
-          let r = '';
-          const closeUntil = (targetIndent, targetType) => {
-              while (stack.length) {
-                  const top = stack[stack.length - 1];
-                  if (top.indent > targetIndent || (top.indent === targetIndent && top.type !== targetType)) {
-                      r += `</li></${top.type}>`;
-                      stack.pop();
-                  } else {
-                      break;
-                  }
-              }
-          };
-          for (let line of listLines) {
-              if (!line.trim()) continue;
-              if (!isListLine(line)) {
-                  r += `<br>${applyInline(line.trim())}`;
-                  continue;
-              }
-              const ulI = getULIndent(line);
-              const olI = getOLIndent(line);
-              const indent = ulI >= 0 ? ulI : olI;
-              const type = ulI >= 0 ? 'ul' : 'ol';
-              const cls = `scp-list${type === 'ol' ? ' scp-list-ol' : ''}`;
-              
-              let content = type === 'ul'
-                  ? line.replace(/^\s*[*\-+]\s+/, '')
-                  : line.replace(/^\s*\d+\.\s+/, '');
-              
-              content = applyInline(content);
-              closeUntil(indent, type);
-              
-              if (stack.length && stack[stack.length - 1].indent === indent && stack[stack.length - 1].type === type) {
-                  r += `</li><li>${content}`;
-              } else {
-                  r += `<${type} class="${cls}"><li>${content}`;
-                  stack.push({ indent, type });
-              }
-          }
-          while (stack.length) r += `</li></${stack.pop().type}>`;
-          return r;
-      };
-
-      const segs = [];
-      const pushBlock = (h) => segs.push({ t: 'block', h });
-      const pushInline = (h) => segs.push({ t: 'inline', h });
-
-      let listBuf = [];
-      let tableRows = [];
-      let bqLines = [];
-
-      const flushList = () => {
-          if (!listBuf.length) return;
-          pushBlock(buildNestedList(listBuf));
-          listBuf = [];
-      };
-      const flushTable = () => {
-          if (!tableRows.length) return;
-          pushBlock(`<div class="scp-table-wrap"><table class="scp-table"><tbody>${tableRows.join('')}</tbody></table></div>`);
-          tableRows = [];
-      };
-      const flushBq = () => {
-          if (!bqLines.length) return;
-          pushBlock(`<blockquote class="scp-blockquote">${bqLines.join('<br>')}</blockquote>`);
-          bqLines = [];
-      };
-
-      for (let i = 0; i < lines.length; i++) {
-          const line = lines[i];
-          const trimLine = line.trim();
-
-          if (/^(---+|\*\*\*+|___+)$/.test(trimLine)) {
-              flushList(); flushTable(); flushBq();
-              pushBlock('<hr class="scp-hr">');
-              continue;
-          }
-
-          const hm = line.match(/^(#{1,6})\s+(.+)/);
-          if (hm) {
-              flushList(); flushTable(); flushBq();
-              pushBlock(`<span class="scp-h${hm[1].length}">${applyInline(hm[2])}</span>`);
-              continue;
-          }
-
-          const bq = line.match(/^&gt;\s*(.*)/);
-          if (bq) { flushList(); flushTable(); bqLines.push(applyInline(bq[1])); continue; }
-
-          const tm = trimLine.match(/^\|(.*)\|$/);
-          if (tm) {
-              flushList(); flushBq();
-              if (/^[|\s\-:]+$/.test(trimLine)) continue;
-              const cells = tm[1].split('|').map(c => applyInline(c.trim()));
-              const tag = tableRows.length === 0 ? 'th' : 'td';
-              tableRows.push(`<tr>${cells.map(c => `<${tag}>${c}</${tag}>`).join('')}</tr>`);
-              continue;
-          }
-
-          if (isListLine(line)) {
-              flushTable(); flushBq();
-              listBuf.push(line);
-              continue;
-          }
-
-          if (listBuf.length > 0 && trimLine && /^\s+/.test(line)) {
-              listBuf.push(line);
-              continue;
-          }
-
-          if (!trimLine) {
-              let nextNonEmpty = '';
-              for (let j = i + 1; j < lines.length; j++) {
-                  if (lines[j].trim()) { nextNonEmpty = lines[j]; break; }
-              }
-              if (nextNonEmpty && isListLine(nextNonEmpty)) {
-                  listBuf.push('');
-              } else {
-                  flushList(); flushTable(); flushBq();
-                  pushInline('');
-              }
-              continue;
-          }
-
-          flushList(); flushTable(); flushBq();
-          pushInline(applyInline(line));
-      }
-      flushList(); flushTable(); flushBq();
-
-      let result = '';
-      for (let i = 0; i < segs.length; i++) {
-          const seg = segs[i];
-          if (seg.t === 'inline' && i > 0 && segs[i - 1].t === 'inline') result += '<br>';
-          result += seg.h;
-      }
-      out = result;
-
-      out = out.replace(/\x00H(scp-hb-\d+)\x00/g, (_, id) => `<div class="scp-html-block-ph" data-hbid="${id}"></div>`);
-      out = out.replace(/\x00B(\d+)\x00/g, (_, i) => codeBlocks[+i]);
-      out = out.replace(/\x00TC_(\d+)\x00/g, (_, i) => `<div class="scp-tool-call-ph" data-tcid="${i}"></div>`);
-      out = out.replace(/(<div class="scp-tool-call-ph"[^>]*><\/div>)(?:<br>|\s)*/g, '$1');
-
-      return out;
-  }
-
-  function prepareHtmlForIframe(code) {
-      const cs = `<script>(function(){
-function isTransparent(c){return !c||c==='transparent'||c==='rgba(0, 0, 0, 0)'||c==='rgba(0,0,0,0)';}
-function hasVisualBg(el){
-if(!el) return false;
-var cs=window.getComputedStyle(el);
-if(!isTransparent(cs.backgroundColor)) return true;
-if(cs.backgroundImage&&cs.backgroundImage!=='none') return true;
-return false;
-}
-function applyFallbackTheme(){
-var b=document.body,d=document.documentElement;
-var hasBg=false;
-if(hasVisualBg(d)||hasVisualBg(b)) hasBg=true;
-if(!hasBg){
-    var styled=document.querySelectorAll('[style]');
-    for(var i=0;i<styled.length;i++){if(hasVisualBg(styled[i])){hasBg=true;break;}}
-}
-if(!hasBg){
-    var styleText='';
-    var styleEls=document.querySelectorAll('style');
-    for(var j=0;j<styleEls.length;j++) styleText+=styleEls[j].textContent;
-    if(/(?:body|html|:root)\\s*\\{[^}]*background/i.test(styleText)) hasBg=true;
-}
-if(!hasBg){
-    b.style.backgroundColor='#ffffff';
-    b.style.color='#1a1a1a';
-    window.parent.postMessage({type:'scp-iframe-bg',hasBg:false},'*');
-} else {
-    window.parent.postMessage({type:'scp-iframe-bg',hasBg:true},'*');
-}
-}
-function sh(){var b=document.body,d=document.documentElement;var h=Math.max(b?b.scrollHeight:0,b?b.offsetHeight:0,d.scrollHeight,d.offsetHeight);window.parent.postMessage({type:'scp-iframe-h',h:h},'*');}
-window.addEventListener('load',function(){
-applyFallbackTheme();
-sh();setTimeout(sh,150);setTimeout(sh,500);
-if(window.ResizeObserver&&document.body){new ResizeObserver(sh).observe(document.body);}
-else{var t;try{new MutationObserver(function(){clearTimeout(t);t=setTimeout(sh,80);}).observe(document.documentElement,{childList:true,subtree:true,attributes:true,characterData:true});}catch(e){}}
-});
-window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:String(m)},'*');return true;};
-})();</script>`;
-      const hasHtml = /<html[\s>]/i.test(code);
-      if (hasHtml) {
-          return /<\/body>/i.test(code) ? code.replace(/<\/body>/i, cs + '</body>') : code + cs;
-      }
-      return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box}html,body{margin:0;padding:8px;font-family:system-ui,sans-serif;background:transparent}</style></head><body>${code}${cs}</body></html>`;
-  }
-
-  function createHTMLBlockEl(code) {
-      const wrap = document.createElement('div');
-      wrap.className = 'scp-html-block';
-
-      const toolbar = document.createElement('div');
-      toolbar.className = 'scp-html-block-toolbar';
-      const label = document.createElement('span');
-      label.className = 'scp-html-block-label';
-      label.textContent = 'HTML';
-      const previewBtn = document.createElement('button');
-      previewBtn.className = 'scp-html-block-btn active';
-      previewBtn.textContent = 'Preview';
-      const codeBtn = document.createElement('button');
-      codeBtn.className = 'scp-html-block-btn';
-      codeBtn.textContent = 'Code';
-      const copyBtn = document.createElement('button');
-      copyBtn.className = 'scp-html-block-btn';
-      copyBtn.textContent = 'Copy';
-      copyBtn.addEventListener('click', e => { e.stopPropagation(); copyText(code); });
-      toolbar.append(label, previewBtn, codeBtn, copyBtn);
-
-      const errorEl = document.createElement('div');
-      errorEl.className = 'scp-html-block-error';
-      errorEl.style.display = 'none';
-
-      const iframe = document.createElement('iframe');
-      iframe.className = 'scp-html-block-iframe';
-      iframe.setAttribute('sandbox', 'allow-scripts allow-forms');
-      iframe.setAttribute('referrerpolicy', 'no-referrer');
-      iframe.srcdoc = prepareHtmlForIframe(code);
-
-      const codePre = document.createElement('pre');
-      codePre.className = 'scp-code-block scp-html-block-code';
-      codePre.style.display = 'none';
-      codePre.textContent = code;
-
-      previewBtn.addEventListener('click', () => {
-          iframe.style.display = '';
-          codePre.style.display = 'none';
-          previewBtn.classList.add('active');
-          codeBtn.classList.remove('active');
-      });
-      codeBtn.addEventListener('click', () => {
-          iframe.style.display = 'none';
-          codePre.style.display = '';
-          codeBtn.classList.add('active');
-          previewBtn.classList.remove('active');
-      });
-
-      wrap.append(toolbar, errorEl, iframe, codePre);
-      return wrap;
-  }
-
-  function postProcessHTMLBlocks(el) {
-      el.querySelectorAll('.scp-html-block-ph').forEach(ph => {
-          const code = state.htmlBlockRegistry.get(ph.dataset.hbid);
-          if (code !== undefined) ph.replaceWith(createHTMLBlockEl(code));
-      });
-  }
-
-  function extractToolCallPlaceholders(text, startIndex = 0) {
-      let tcIndex = startIndex;
-      let result = text;
-      
-      result = result.replace(/```tool_call\n?([\s\S]*?)```/gi, (match, inner) => {
-          const blockTcs = parseToolCallsFromText(`\`\`\`tool_call\n${inner}\n\`\`\``);
-          let phs = '';
-          const count = Math.max(1, blockTcs.length);
-          for (let i = 0; i < count; i++) {
-              phs += `\x00TC_${tcIndex++}\x00`;
-          }
-          return phs;
-      });
-      
-      result = result.replace(/```tool_call\n?([\s\S]*)$/gi, (match, inner) => {
-          const blockTcs = parseToolCallsFromText(`\`\`\`tool_call\n${inner}\n\`\`\``);
-          let phs = '';
-          const count = Math.max(1, blockTcs.length);
-          for (let i = 0; i < count; i++) {
-              phs += `\x00TC_${tcIndex++}\x00`;
-          }
-          return phs;
-      });
-      
-      return { text: result, nextIndex: tcIndex };
-  }
 
   // ─── Rendering messages ──────────────────────────────────────────────────────
 
@@ -17797,8 +22590,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
                   if (personaChanges?.length) renderPersonaProposalCard(personaChanges, msgEl);
               }
               if (charCreation) renderCharCreationCard(charCreation, msgEl);
-              if (chatChanges?.length) renderChatProposalCard(chatChanges, msgEl);
-              if (presetChanges?.length) renderPresetProposalCard(presetChanges, msgEl);
+              if (chatChanges?.length) renderChatProposalCard(chatChanges, msgEl, _renderMsgBodyContent);
+              if (presetChanges?.length) renderPresetProposalCard(presetChanges, msgEl, _renderMsgBodyContent);
           } else {
               contentEl.innerHTML = renderMarkdown(getDisplayContent(displayText, settings).content);
               postProcessHTMLBlocks(contentEl);
@@ -17816,7 +22609,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           cEl.className = 'scp-msg-content scp-lb-history-content';
           cEl.style.cssText = 'margin-top:10px; padding:8px 12px; background:var(--scp-accent-bg); border:1px solid var(--scp-accent-dim); border-radius:6px;';
           
-          Promise.resolve().then(function () { return featureLorebookUi; }).then(m => m.renderLBHistoryContent({ appliedLines: currentSwipe.historyLines }, cEl));
+          renderLBHistoryContent({ appliedLines: currentSwipe.historyLines }, cEl);
 
           hw.appendChild(cEl);
           
@@ -17952,8 +22745,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           starBtn.title = nowStarred ? 'Unstar' : 'Star message';
           starBtn.classList.toggle('starred', nowStarred);
           wrap.classList.toggle('scp-msg-starred', nowStarred);
-          if (document.getElementById('scp-fav-panel')?.style.display !== 'none' && uiWdgMod) {
-              uiWdgMod.renderFavoritesPanel();
+          if (document.getElementById('scp-fav-panel')?.style.display !== 'none') {
+              renderFavoritesPanel();
           }
       });
       actions.appendChild(starBtn);
@@ -18327,7 +23120,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           if (tokensOut > 0) recordStat(SM.tokOut, tokensOut);
           recordStat(SM.regen);
           updateMsgCount(session);
-          if (uiWdgMod) uiWdgMod.playCompletionSound();
+          playCompletionSound();
 
       } catch(err) {
           cleanupCursor();
@@ -18375,54 +23168,6 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
   // ─── Scroll ──────────────────────────────────────────────────────────────────
 
-  function scrollToBottom() {
-      const c = document.getElementById('scp-messages');
-      if (!c) return;
-      state.userScrolledUp = false;
-      
-      // Делаем несколько попыток скролла, если окно еще не отрендерилось (например, при загрузке страницы)
-      const tryScroll = (attempts = 0) => {
-          if (c.offsetHeight > 0) {
-              c.scrollTop = c.scrollHeight;
-          } else if (attempts < 5) {
-              setTimeout(() => tryScroll(attempts + 1), 50);
-          }
-      };
-      tryScroll();
-  }
-
-  function saveScrollPosition() {
-      const c = document.getElementById('scp-messages');
-      // Сохраняем позицию ТОЛЬКО если окно сейчас открыто и отрендерено
-      if (c && c.offsetHeight > 0) {
-          state.savedScrollTop = c.scrollTop;
-      }
-  }
-
-  function restoreScrollPosition() {
-      const c = document.getElementById('scp-messages');
-      if (!c) return;
-      
-      const tryRestore = (attempts = 0) => {
-          if (c.offsetHeight > 0) {
-              if (state.userScrolledUp && state.savedScrollTop !== undefined) {
-                  c.scrollTop = state.savedScrollTop;
-              } else {
-                  c.scrollTop = c.scrollHeight;
-              }
-          } else if (attempts < 5) {
-              setTimeout(() => tryRestore(attempts + 1), 50);
-          }
-      };
-      tryRestore();
-  }
-
-  function smartScrollToBottom() {
-      if (state.userScrolledUp) return;
-      const c = document.getElementById('scp-messages');
-      if (c) c.scrollTop = c.scrollHeight;
-  }
-
   function setupMessagesScrollTracking() {
       const c = document.getElementById('scp-messages');
       if (!c) return;
@@ -18432,51 +23177,6 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
   }
 
   // ─── Message List and Handlers ──────────────────────────────────────────
-
-  function addHistoryToSwipe(msgId, newLines, charName = null) {
-      if (!msgId) return false;
-      const session = getCurrentSession();
-      const msg = session.messages.find(m => m.id === msgId);
-      if (!msg) return false;
-      if (!msg.swipes) msg.swipes = [{ content: msg.content, reasoning: msg.reasoning }];
-      const currentSwipe = msg.swipes[msg.swipeIndex || 0];
-      if (!currentSwipe.historyLines) currentSwipe.historyLines = [];
-      currentSwipe.historyLines.push(...newLines);
-      if (charName && !currentSwipe._charName) currentSwipe._charName = charName;
-      saveSessionsToMetadata();
-      
-      const msgEl = document.querySelector(`.scp-msg[data-id="${msgId}"]`);
-      if (msgEl) {
-          let body = msgEl.querySelector('.scp-msg-body');
-          if (body) {
-              let histWrap = body.querySelector('.scp-msg-hist-wrap');
-              if (!histWrap) {
-                  histWrap = document.createElement('div');
-                  histWrap.className = 'scp-msg-hist-wrap';
-                  body.appendChild(histWrap);
-              }
-              const dummyMsg = { appliedLines: currentSwipe.historyLines };
-              const contentEl = document.createElement('div');
-              contentEl.className = 'scp-msg-content scp-lb-history-content';
-              contentEl.style.marginTop = '10px';
-              contentEl.style.padding = '8px 12px';
-              contentEl.style.background = 'var(--scp-accent-bg)';
-              contentEl.style.border = '1px solid var(--scp-accent-dim)';
-              contentEl.style.borderRadius = '6px';
-              
-              Promise.resolve().then(function () { return featureLorebookUi; }).then(m => {
-                  m.renderLBHistoryContent(dummyMsg, contentEl);
-                  histWrap.innerHTML = '';
-                  histWrap.appendChild(contentEl);
-              });
-
-              const swipeBar = body.querySelector('.scp-swipe-bar');
-              if (swipeBar) body.insertBefore(histWrap, swipeBar);
-              else body.appendChild(histWrap);
-          }
-      }
-      return true;
-  }
 
   function handleCopy(msg) { copyText(msg.content); }
 
@@ -18801,94 +23501,6 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       _refreshSwipeBars(getCurrentSession());
   }
 
-  let _tokenCalcTid = null;
-  let _isTokenCalculating = false;
-  let _pendingTokenCalc = false;
-
-  function updateMsgCount(session) {
-      const msgs = Array.isArray(session?.messages) ? session.messages : [];
-      const el = document.getElementById('scp-msg-count');
-      if (el) el.textContent = `${msgs.length} msgs`;
-
-      const tel = document.getElementById('scp-token-count');
-      if (!tel) return;
-
-      clearTimeout(_tokenCalcTid);
-      _tokenCalcTid = setTimeout(() => {
-          if (_isTokenCalculating) { _pendingTokenCalc = true; return; }
-
-          const runCalc = async () => {
-              _isTokenCalculating = true;
-              try {
-                  const settings = getEffectiveSettings();
-                  const currentInput = document.getElementById('scp-input')?.value || '';
-                  
-                  if (apiMod && apiMod.assembleMessages && apiMod.estimateTokens) {
-                      try {
-                          const tempSess = session ? { ...session, messages: [...msgs] } : { id: 'empty', messages: [] };
-                          if (currentInput.trim() || state.pendingAttachments?.length) {
-                              tempSess.messages.push({ 
-                                  id: 'tmp', 
-                                  role: 'user', 
-                                  content: currentInput, 
-                                  timestamp: Date.now(),
-                                  attachments: state.pendingAttachments || []
-                              });
-                          }
-                          const builtMsgs = await apiMod.assembleMessages(tempSess, settings, null);
-                          const fullText = builtMsgs.map(m => m.content).join('\n');
-                          const tokens = await apiMod.estimateTokens(fullText);
-                          const node = document.getElementById('scp-token-count');
-                          if (node) node.textContent = `~${tokens} tkns`;
-                          return;
-                      } catch (e) {
-                          console.warn('ST-Copilot: Exact token calculation failed, falling back', e);
-                      }
-                  }
-
-                  const ctx = SillyTavern.getContext();
-                  const incHidden = !!settings.includeHiddenMessages;
-
-                  let totalChars = (settings.systemPrompt || '').length;
-
-                  const depth = Math.max(0, parseInt(settings.contextDepth) || 0);
-                  const chat = ctx.chat || [];
-                  let chatSlice = [];
-                  try {
-                      const sess = getActiveSession(false);
-                      const picked = sess?.pickedChatIndices;
-                      if (picked && picked.length > 0) {
-                          chatSlice = picked.filter(i => i >= 0 && i < chat.length).map(i => chat[i]);
-                      } else if (depth > 0) {
-                          chatSlice = chat.slice(-depth);
-                      }
-                  } catch(_) {
-                      if (depth > 0) chatSlice = chat.slice(-depth);
-                  }
-
-                  for (const m of chatSlice) {
-                      if (!incHidden && (m.is_system || m.is_hidden || m.extra?.is_hidden || m.extra?.sc_ghosted)) continue;
-                      totalChars += (m.mes || '').length;
-                  }
-
-                  const limit = Math.max(1, parseInt(settings.localHistoryLimit) || 50);
-                  for (const m of msgs.slice(-limit)) {
-                      totalChars += (m.content || '').length;
-                  }
-
-                  totalChars += currentInput.length;
-                  const count = Math.ceil(totalChars / 3.5);
-                  const node = document.getElementById('scp-token-count');
-                  if (node) node.textContent = `~${count} tkns`;
-              } finally {
-                  _isTokenCalculating = false;
-                  if (_pendingTokenCalc) { _pendingTokenCalc = false; runCalc(); }
-              }
-          };
-          runCalc();
-      }, 400);
-  }
-
   function updateDepthSlidersMax() {
       const ctx = SillyTavern.getContext();
       const chat = ctx.chat ||[];
@@ -19134,11 +23746,11 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       const overlay = document.getElementById('scp-picker-overlay');
       if (!overlay) return;
       _dbgAdd('PICKER_OPEN');
-      if (uiWinMod) uiWinMod.applyCustomTheme(getSettings().customTheme || THEME_PRESETS.default);
+      applyCustomTheme(getSettings().customTheme || THEME_PRESETS.default);
       _pickerLastIdx = -1;
       renderPickerMessages();
       overlay.style.display = 'flex';
-      if (uiWinMod) uiWinMod.bringWindowToFront();
+      bringWindowToFront();
   }
 
   function closeChatPicker() {
@@ -19404,7 +24016,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       state.lastChatLen = -1;
       
       // clean cache
-      if (uiWdgMod) uiWdgMod.closeFavoritesPanel();
+      closeFavoritesPanel();
       
       const badge = document.getElementById('scp-char-badge');
       if (badge) {
@@ -19415,16 +24027,10 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       
       await initChatBucket();
       
-      if (uiSetMod) {
-          uiSetMod.autoLoadBoundProfile();
-          uiSetMod.updateSessionOverrideIndicator();
-      }
-      if (featCharUiMod) {
-          featCharUiMod.refreshAltGreetingsPickers();
-      }
-      if (uiWdgMod) {
-          uiWdgMod.renderQuickPromptsBar();
-      }
+      autoLoadBoundProfile();
+      updateSessionOverrideIndicator();
+      refreshAltGreetingsPickers();
+      renderQuickPromptsBar();
       
       updateDepthSlidersMax();
       updatePickBtnState();
@@ -19529,14 +24135,11 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
     _runSwipeRegen: _runSwipeRegen,
     _updateMsgTokenCount: _updateMsgTokenCount,
     _updatePickerCountEl: _updatePickerCountEl,
-    addHistoryToSwipe: addHistoryToSwipe,
     appendMsgEl: appendMsgEl,
     clearSearchHighlights: clearSearchHighlights,
     closeChatPicker: closeChatPicker,
     closeSearch: closeSearch,
-    createHTMLBlockEl: createHTMLBlockEl,
     createMsgEl: createMsgEl,
-    extractToolCallPlaceholders: extractToolCallPlaceholders,
     formatReasoningLabel: formatReasoningLabel,
     getDisplayContent: getDisplayContent,
     getLastAssistantMsgId: getLastAssistantMsgId,
@@ -19552,17 +24155,11 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
     openChatPicker: openChatPicker,
     openSearch: openSearch,
     performSearch: performSearch,
-    postProcessHTMLBlocks: postProcessHTMLBlocks,
-    prepareHtmlForIframe: prepareHtmlForIframe,
     removeMsgEl: removeMsgEl,
     removeMsgElAfter: removeMsgElAfter,
     removeMsgElAndBelow: removeMsgElAndBelow,
-    renderMarkdown: renderMarkdown,
     renderPickerMessages: renderPickerMessages,
     renderSession: renderSession,
-    restoreScrollPosition: restoreScrollPosition,
-    saveScrollPosition: saveScrollPosition,
-    scrollToBottom: scrollToBottom,
     setGeneratingState: setGeneratingState,
     setPickedChatIndices: setPickedChatIndices,
     setupChatPickerListeners: setupChatPickerListeners,
@@ -19570,3554 +24167,42 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
     setupMessagesScrollTracking: setupMessagesScrollTracking,
     setupSearchHotkey: setupSearchHotkey,
     showGenerationError: showGenerationError,
-    smartScrollToBottom: smartScrollToBottom,
     toggleSearchWholeWord: toggleSearchWholeWord,
     updateDepthSlidersMax: updateDepthSlidersMax,
-    updateMsgCount: updateMsgCount,
     updatePickBtnState: updatePickBtnState,
     updateSearchCount: updateSearchCount,
     updateSwipeBar: updateSwipeBar
   });
 
-  const SCP_TOP_Z_INDEX = 2147483000;
-  const WIN_POS_STORAGE_KEY = 'scp-win-pos';
+  /** Where the host serves this extension from, and the version its manifest declares. */
+  let extVersion = '?';
+  let __extPath = 'third-party/ST-Copilot';
 
-  function bringWindowToFront() {
-      const targets = Array.from(document.body.children).filter(el =>
-          el.id?.startsWith('scp-') || el.classList?.contains('scp-dialog-overlay')
-      );
-      
-      const getLayer = (el) => {
-          if (el.classList?.contains('scp-dialog-overlay')) return 50;
-          if (el.id?.endsWith('-modal')) return 40;
-          if (el.id?.endsWith('-overlay')) return 30;
-          if (el.id === 'scp-dock-icon') return 20;
-          return 10;
-      };
-
-      for (const el of targets) {
-          el.style.zIndex = String(SCP_TOP_Z_INDEX + getLayer(el));
-      }
-  }
-
-  function makeDraggable(handle, target) {
-      let active = false, ox = 0, oy = 0, sl = 0, st = 0;
-      let _rafId = null;
-      let _anchorX = 0, _anchorY = 0;
-
-      let tx = 0, ty = 0;
-      let cx = 0, cy = 0;
-      let vx = 0, vy = 0;
-
-      let rotX = 0, rotY = 0, rotZ = 0, skewX = 0, skewY = 0;
-      let vRotX = 0, vRotY = 0, vRotZ = 0, vSkewX = 0, vSkewY = 0;
-
-      let isWobbly = true;
-
-      const tick = () => {
-          if (!active && 
-              Math.abs(vx) < 0.1 && Math.abs(vy) < 0.1 &&
-              Math.abs(vRotX) < 0.1 && Math.abs(vRotY) < 0.1 && Math.abs(vRotZ) < 0.1 &&
-              Math.abs(rotX) < 0.1 && Math.abs(rotY) < 0.1 && Math.abs(rotZ) < 0.1 &&
-              Math.abs(tx - cx) < 0.5 && Math.abs(ty - cy) < 0.5) {
-              
-              target.style.transform = '';
-              target.style.transformOrigin = '';
-              target.style.left = `${Math.max(0, tx)}px`;
-              target.style.top = `${Math.max(0, ty)}px`;
-              _rafId = null;
-              
-              vx = vy = 0;
-              rotX = rotY = rotZ = skewX = skewY = 0;
-              vRotX = vRotY = vRotZ = vSkewX = vSkewY = 0;
-              
-              saveWindowState(target);
-              return;
-          }
-
-          if (isWobbly) {
-              const tension = 0.28;   
-              const friction = 0.62;  
-              const aTension = 0.18;  
-              const aFriction = 0.72; 
-
-              const dx = tx - cx;
-              const dy = ty - cy;
-              
-              vx = (vx + dx * tension) * friction;
-              vy = (vy + dy * tension) * friction;
-              cx += vx;
-              cy += vy;
-
-              const targetRotY = dx * 0.12 + vx * 0.02; 
-              const targetRotX = -(dy * 0.12 + vy * 0.02);
-              const targetRotZ = (-dx * _anchorY + dy * _anchorX) * 0.05;
-              const targetSkewX = -vx * 0.03;
-              const targetSkewY = -vy * 0.03;
-
-              vRotX = (vRotX + (targetRotX - rotX) * aTension) * aFriction;
-              vRotY = (vRotY + (targetRotY - rotY) * aTension) * aFriction;
-              vRotZ = (vRotZ + (targetRotZ - rotZ) * aTension) * aFriction;
-              vSkewX = (vSkewX + (targetSkewX - skewX) * aTension) * aFriction;
-              vSkewY = (vSkewY + (targetSkewY - skewY) * aTension) * aFriction;
-
-              rotX += vRotX;
-              rotY += vRotY;
-              rotZ += vRotZ;
-              skewX += vSkewX;
-              skewY += vSkewY;
-
-              const clamp = (val, max) => Math.max(-max, Math.min(max, val));
-              const cRotX = clamp(rotX, 15);
-              const cRotY = clamp(rotY, 15);
-              const cRotZ = clamp(rotZ, 8);
-              const cSkewX = clamp(skewX, 5);
-              const cSkewY = clamp(skewY, 5);
-
-              const speed = Math.sqrt(vx*vx + vy*vy);
-              const scaleStr = Math.max(0.98, 1 - speed * 0.0004);
-
-              target.style.left = `${cx}px`;
-              target.style.top = `${cy}px`;
-              
-              target.style.transformOrigin = `${(_anchorX * 50 + 50)}% ${(_anchorY * 50 + 50)}%`;
-              target.style.transform = `perspective(1200px) scale(${scaleStr}) rotateX(${cRotX}deg) rotateY(${cRotY}deg) rotateZ(${cRotZ}deg) skew(${cSkewX}deg, ${cSkewY}deg)`;
-          } else {
-              cx = tx; cy = ty;
-              vx = vy = 0;
-              rotX = rotY = rotZ = skewX = skewY = 0;
-              vRotX = vRotY = vRotZ = vSkewX = vSkewY = 0;
-
-              target.style.transform = '';
-              target.style.left = `${Math.max(0, cx)}px`;
-              target.style.top = `${Math.max(0, cy)}px`;
-          }
-
-          _rafId = requestAnimationFrame(tick);
-      };
-
-      handle.addEventListener('pointerdown', e => {
-          if (target.classList.contains('scp-window--docked')) return;
-          if (e.target.closest('.scp-hbtn,.scp-tbtn,select,input,button,.scp-opacity-wrap,.scp-rh,.scp-sess-dropdown,.scp-sess-wrap')) return;
-          
-          isWobbly = getSettings().wobbleWindow !== false && !getSettings().performanceMode;
-
-          if (_rafId && isWobbly) {
-              sl = cx; 
-              st = cy;
-              const w = target.offsetWidth;
-              const h = target.offsetHeight;
-              _anchorX = (e.clientX - (sl + w/2)) / (w/2);
-              _anchorY = (e.clientY - (st + h/2)) / (h/2);
-          } else {
-              const r = target.getBoundingClientRect();
-              sl = r.left; 
-              st = r.top;
-              _anchorX = (e.clientX - (r.left + r.width/2)) / (r.width/2);
-              _anchorY = (e.clientY - (r.top + r.height/2)) / (r.height/2);
-              
-              cx = sl; cy = st;
-              vx = vy = 0;
-              rotX = rotY = rotZ = skewX = skewY = 0;
-              vRotX = vRotY = vRotZ = vSkewX = vSkewY = 0;
-          }
-
-          ox = e.clientX; oy = e.clientY; 
-          tx = sl; ty = st;
-
-          active = true;
-          handle.setPointerCapture(e.pointerId);
-          target.classList.add('scp-dragging');
-          e.preventDefault();
-          
-          if (!_rafId) _rafId = requestAnimationFrame(tick);
-      });
-
-      handle.addEventListener('pointermove', e => {
-          if (!active) return;
-          tx = Math.max(0, sl + (e.clientX - ox));
-          ty = Math.max(0, st + (e.clientY - oy));
-      });
-
-      const onEnd = () => {
-          if (!active) return;
-          active = false;
-          target.classList.remove('scp-dragging');
-          if (!isWobbly) saveWindowState(target);
-      };
-
-      handle.addEventListener('pointerup', onEnd);
-      handle.addEventListener('pointercancel', onEnd);
-      handle.style.touchAction = 'none';
-  }
-
-  function makeResizable(target) {
-      const MIN_W = 320, MIN_H = 300;
-      target.querySelectorAll('.scp-rh').forEach(h => {
-          const dir = [...h.classList].find(c => /^scp-rh-\w/.test(c))?.replace('scp-rh-', '') || '';
-          let active = false, sw, sh, sl, st, sx, sy, _rafId = null, _s = {};
-
-          const flush = () => {
-              if (target.classList.contains('scp-window--docked')) {
-                  if (_s.w !== undefined) {
-                      const clamped = Math.max(340, Math.min(720, Math.round(_s.w)));
-                      target.style.width = `${clamped}px`;
-                      document.documentElement.style.setProperty('--scp-dock-w', `${clamped}px`);
-                      syncDockedLayout();
-                  }
-                  _rafId = null;
-                  return;
-              }
-              if (_s.w !== undefined) target.style.width = `${_s.w}px`;
-              if (_s.h !== undefined) target.style.height = `${_s.h}px`;
-              if (_s.l !== undefined) { target.style.left = `${_s.l}px`; target.style.right = 'auto'; }
-              if (_s.t !== undefined) target.style.top = `${_s.t}px`;
-              _rafId = null;
-          };
-
-          h.addEventListener('pointerdown', e => {
-              if (target.classList.contains('scp-window--docked') && dir !== 'w') return;
-              e.preventDefault(); e.stopPropagation();
-              active = true; _s = {};
-              const r = target.getBoundingClientRect();
-              sx = e.clientX; sy = e.clientY; sw = r.width; sh = r.height; sl = r.left; st = r.top;
-              h.setPointerCapture(e.pointerId);
-              target.classList.add('scp-resizing');
-          });
-
-          h.addEventListener('pointermove', e => {
-              if (!active) return;
-              const dx = e.clientX - sx, dy = e.clientY - sy;
-              _s = {};
-              if (target.classList.contains('scp-window--docked')) {
-                  _s.w = Math.max(340, Math.min(720, sw - dx));
-              } else {
-                  if (dir.includes('e')) _s.w = Math.max(MIN_W, sw + dx);
-                  if (dir.includes('s')) _s.h = Math.max(MIN_H, sh + dy);
-                  if (dir.includes('w')) { const nw = Math.max(MIN_W, sw - dx); _s.w = nw; _s.l = sl + (sw - nw); }
-                  if (dir.includes('n')) { const nh = Math.max(MIN_H, sh - dy); _s.h = nh; _s.t = st + (sh - nh); }
-              }
-              if (!_rafId) _rafId = requestAnimationFrame(flush);
-          });
-
-          h.addEventListener('pointerup', e => {
-              if (!active) return;
-              active = false;
-              if (_rafId) { cancelAnimationFrame(_rafId); _rafId = null; flush(); }
-              target.classList.remove('scp-resizing');
-              if (target.classList.contains('scp-window--docked')) {
-                  const w = Math.max(340, Math.min(720, Math.round(target.getBoundingClientRect().width)));
-                  getSettings().dockedWidth = w;
-                  saveSettings();
-                  syncDockedLayout();
-              } else {
-                  saveWindowState(target);
-              }
-          });
-
-          h.addEventListener('pointercancel', () => {
-              active = false;
-              if (_rafId) { cancelAnimationFrame(_rafId); _rafId = null; }
-              target.classList.remove('scp-resizing');
-          });
-
-          h.style.touchAction = 'none';
-      });
-  }
-
-  function makeIconDraggable(iconTarget) {
-      let dragging = false;
-      let active = false;
-      let offsetX = 0, offsetY = 0;
-      let startX = 0, startY = 0;
-      let _rafId = null;
-
-      let tx = 0, ty = 0;
-      let cx = 0, cy = 0;
-      let vx = 0, vy = 0;
-
-      let stretch = 0;
-      let vStretch = 0;
-      let angle = 0;
-
-      const tick = () => {
-          const isWobbly = getSettings().wobbleWindow !== false && !getSettings().performanceMode;
-
-          if (!active && !dragging &&
-              Math.abs(vx) < 0.05 && Math.abs(vy) < 0.05 &&
-              Math.abs(tx - cx) < 0.5 && Math.abs(ty - cy) < 0.5 &&
-              Math.abs(stretch) < 0.005 && Math.abs(vStretch) < 0.005) {
-              
-              iconTarget.style.transform = '';
-              iconTarget.style.left = `${tx}px`;
-              iconTarget.style.top = `${ty}px`;
-              _rafId = null;
-              vx = vy = stretch = vStretch = 0;
-              
-              localStorage.setItem(ICON_STORAGE_KEY, JSON.stringify({
-                  left: iconTarget.style.left,
-                  top: iconTarget.style.top,
-              }));
-              return;
-          }
-
-          if (isWobbly) {
-              const tension = 0.28;   
-              const friction = 0.62;  
-
-              const dx = tx - cx;
-              const dy = ty - cy;
-
-              vx = (vx + dx * tension) * friction;
-              vy = (vy + dy * tension) * friction;
-              cx += vx;
-              cy += vy;
-
-              const speed = Math.sqrt(vx * vx + vy * vy);
-              const targetStretch = Math.min(0.35, speed * 0.015);
-              
-              const sTension = 0.22;
-              const sFriction = 0.68;
-              const dStretch = targetStretch - stretch;
-              vStretch = (vStretch + dStretch * sTension) * sFriction;
-              stretch += vStretch;
-
-              if (speed > 0.5) {
-                  angle = Math.atan2(vy, vx) * (180 / Math.PI);
-              }
-
-              iconTarget.style.left = `${cx}px`;
-              iconTarget.style.top = `${cy}px`;
-              iconTarget.style.transform = `rotate(${angle}deg) scale(${1 + stretch}, ${1 - stretch}) rotate(${-angle}deg)`;
-          } else {
-              cx = tx; cy = ty;
-              vx = vy = stretch = vStretch = 0;
-              iconTarget.style.transform = '';
-              iconTarget.style.left = `${tx}px`;
-              iconTarget.style.top = `${ty}px`;
-          }
-
-          _rafId = requestAnimationFrame(tick);
-      };
-
-      iconTarget.addEventListener('pointerdown', e => {
-          if (e.pointerType === 'mouse' && e.button !== 0) return;
-          
-          dragging = false;
-          active = true;
-          
-          const r = iconTarget.getBoundingClientRect();
-          offsetX = e.clientX - r.left;
-          offsetY = e.clientY - r.top;
-          
-          startX = r.left;
-          startY = r.top;
-          
-          cx = r.left;
-          cy = r.top;
-          tx = cx;
-          ty = cy;
-          vx = vy = stretch = vStretch = 0;
-
-          iconTarget.setPointerCapture(e.pointerId);
-          e.preventDefault();
-      });
-
-      iconTarget.addEventListener('pointermove', e => {
-          if (!iconTarget.hasPointerCapture(e.pointerId)) return;
-          
-          const rawX = e.clientX - offsetX;
-          const rawY = e.clientY - offsetY;
-          
-          const viewportWidth = window.innerWidth;
-          const viewportHeight = window.innerHeight;
-          
-          tx = Math.max(0, Math.min(viewportWidth - 46, rawX));
-          ty = Math.max(0, Math.min(viewportHeight - 46, rawY));
-          
-          const moveDist = Math.sqrt((tx - startX) * (tx - startX) + (ty - startY) * (ty - startY));
-          if (!dragging && moveDist > 6) {
-              dragging = true;
-              iconTarget.classList.add('scp-icon-dragging');
-          }
-
-          if (!_rafId) _rafId = requestAnimationFrame(tick);
-      });
-
-      iconTarget.addEventListener('pointerup', e => {
-          if (iconTarget.hasPointerCapture(e.pointerId)) {
-              iconTarget.releasePointerCapture(e.pointerId);
-          }
-          active = false;
-          iconTarget.classList.remove('scp-icon-dragging');
-          
-          if (dragging) {
-              dragging = false;
-          } else {
-              toggleVisibility();
-          }
-      });
-
-      iconTarget.addEventListener('pointercancel', e => {
-          if (iconTarget.hasPointerCapture(e.pointerId)) {
-              iconTarget.releasePointerCapture(e.pointerId);
-          }
-          dragging = false;
-          active = false;
-          iconTarget.classList.remove('scp-icon-dragging');
-      });
-
-      iconTarget.style.touchAction = 'none';
-  }
-
-  function saveWindowState(windowEl) {
-      if (!windowEl) return;
-      const r = windowEl.getBoundingClientRect();
-      try { 
-          localStorage.setItem(WIN_POS_STORAGE_KEY, JSON.stringify({ 
-              x: r.left, y: r.top, w: r.width, h: r.height 
-          })); 
-      } catch(_) {}
-  }
-
-  function applyCustomTheme(theme) {
-      if (!theme) return;
-      
-      // Lazy get elements just to be safe
-      const windowEl = document.getElementById(WIN_ID);
-      const iconEl = document.getElementById('scp-dock-icon');
-      const targets = [
-          windowEl, 
-          iconEl, 
-          document.getElementById('scp-lb-overlay'), 
-          document.getElementById('scp-char-overlay'),
-          document.getElementById('scp-diff-modal'), 
-          document.getElementById('scp-settings-overlay'), 
-          document.getElementById('scp-picker-overlay')
-      ].filter(Boolean);
-      const s = getSettings();
-      
-      for (const [key, cssVar] of Object.entries(THEME_CSS_MAP)) {
-          if (key === 'font' || key === 'fontSize') continue;
-          if (theme[key] !== undefined && theme[key] !== '') {
-              let val = theme[key];
-              
-              if (s.performanceMode) {
-                  if (key === 'blur') val = 'none';
-                  if (key === 'shadow') val = '0 8px 24px rgba(0,0,0,0.85)';
-                  if (key === 'bg' && val.includes('rgba')) {
-                      val = val.replace(/,\s*0\.[0-8]\d*\)/, ', 0.96)');
-                  }
-              }
-
-              targets.forEach(t => t.style.setProperty(cssVar, val));
+  if (document.currentScript && document.currentScript.src) {
+      const match = new URL(document.currentScript.src).pathname.match(/\/scripts\/extensions\/(.+)\/[^/]+\.js$/);
+      if (match) __extPath = match[1];
+  } else {
+      for (let s of document.getElementsByTagName('script')) {
+          if (s.src && s.src.includes('index.js') && s.src.toLowerCase().includes('copilot')) {
+              const match = new URL(s.src).pathname.match(/\/scripts\/extensions\/(.+)\/[^/]+\.js$/);
+              if (match) { __extPath = match[1]; break; }
           }
       }
-      const fontVal = (theme.font || '').trim();
-      targets.forEach(t => fontVal
-          ? t.style.setProperty('--scp-font', fontVal)
-          : t.style.removeProperty('--scp-font'));
-          
-      let fontSizeVal = (theme.fontSize || '').trim();
-      if (/^\d+$/.test(fontSizeVal)) fontSizeVal += 'px';
-      
-      targets.forEach(t => {
-          if (fontSizeVal) {
-              t.style.setProperty('--scp-font-size', fontSizeVal);
-              t.style.fontSize = fontSizeVal;
-          } else {
-              t.style.removeProperty('--scp-font-size');
-              t.style.fontSize = '';
-          }
-      });
   }
 
-  function applyWindowBackground() {
-      const windowEl = document.getElementById(WIN_ID);
-      if (!windowEl) return;
-      const s = getSettings();
-      const bgId = s.windowBg || 'none';
-      const dim = (s.windowBgDim ?? 50) / 100;
-
-      windowEl.style.removeProperty('--scp-bg-image');
-      windowEl.classList.remove('scp-has-bg');
-      
-      let mediaEl = document.getElementById('scp-bg-media');
-
-      if (bgId === 'none' || !s.customBackgrounds || !s.customBackgrounds[bgId]) {
-          if (mediaEl) mediaEl.remove();
-          return;
-      }
-
-      const bg = s.customBackgrounds[bgId];
-      const fit = bg.fit || 'cover';
-
-      const isVideo = bg.isVideo;
-      if (mediaEl) {
-          const isVideoTag = mediaEl.tagName.toLowerCase() === 'video';
-          if (isVideo !== isVideoTag) {
-              mediaEl.remove();
-              mediaEl = null;
-          }
-      }
-
-      if (!mediaEl) {
-          mediaEl = document.createElement(isVideo ? 'video' : 'img');
-          mediaEl.id = 'scp-bg-media';
-          if (isVideo) {
-              mediaEl.autoplay = true; 
-              mediaEl.loop = true; 
-              mediaEl.muted = true; 
-              mediaEl.playsInline = true;
-          }
-          windowEl.insertBefore(mediaEl, windowEl.firstChild);
-      }
-
-      mediaEl.className = `scp-bg-media bg-${fit}`;
-      const srcUrl = bg.fileUrl || bg.dataUrl || '';
-      if (srcUrl && mediaEl.src !== srcUrl) mediaEl.src = srcUrl;
-      
-      windowEl.style.setProperty('--scp-bg-dim', dim);
-      windowEl.classList.add('scp-has-bg');
-  }
-
-  function restoreWindowState(windowEl, iconEl) {
-      const s = getSettings(); if (!windowEl) return;
-      const isMobile = window.innerWidth <= 900 || ('ontouchstart' in window && window.innerWidth <= 1366);
-
-      let w = 440;
-      let h = 600;
-      let posRestored = false;
-
+  async function loadManifestVersion() {
       try {
-          const saved = localStorage.getItem(WIN_POS_STORAGE_KEY);
-          if (saved) {
-              const { x, y, w: savedW, h: savedH } = JSON.parse(saved);
-              if (savedW) w = savedW;
-              if (savedH) h = savedH;
-
-              if (x != null && y != null) {
-                  const maxLeft = Math.max(0, window.innerWidth - (isMobile ? window.innerWidth * 0.94 : w));
-                  windowEl.style.left = `${Math.max(0, Math.min(x, maxLeft))}px`;
-                  windowEl.style.top = `${Math.max(0, Math.min(y, window.innerHeight - 100))}px`;
-                  windowEl.style.right = 'auto';
-                  posRestored = true;
-              }
-          }
-      } catch(_) {}
-
-      if (!posRestored) {
-          if (s.windowW) w = s.windowW;
-          if (s.windowH) h = s.windowH;
-
-          if (s.windowX !== null && s.windowX !== undefined) {
-              const maxLeft = Math.max(0, window.innerWidth - (isMobile ? window.innerWidth * 0.94 : w));
-              windowEl.style.left = `${Math.max(0, Math.min(s.windowX, maxLeft))}px`;
-              windowEl.style.top = `${Math.max(0, Math.min(s.windowY ?? 80, window.innerHeight - 100))}px`;
-              windowEl.style.right = 'auto';
-              try { localStorage.setItem(WIN_POS_STORAGE_KEY, JSON.stringify({ x: s.windowX, y: s.windowY, w, h })); } catch(_) {}
-          } else if (isMobile) {
-              windowEl.style.left = '3vw';
-              windowEl.style.top = '8vh';
-              windowEl.style.right = 'auto';
-          }
-      }
-      
-      if (iconEl) {
-          const savedIconPos = localStorage.getItem(ICON_STORAGE_KEY);
-          let posValid = false;
-          const vw = window.innerWidth;
-          const vh = window.innerHeight;
-          const iconSize = 46;
-
-          if (savedIconPos) {
-              try {
-                  const pos = JSON.parse(savedIconPos);
-                  const left = parseFloat(pos.left);
-                  const top = parseFloat(pos.top);
-                  if (!isNaN(left) && !isNaN(top) && left >= 0 && top >= 0 && left + iconSize <= vw && top + iconSize <= vh) {
-                      iconEl.style.left = `${left}px`;
-                      iconEl.style.top = `${top}px`;
-                      iconEl.style.bottom = 'auto';
-                      iconEl.style.right = 'auto';
-                      posValid = true;
-                  }
-              } catch {
-                  localStorage.removeItem(ICON_STORAGE_KEY);
-              }
-          }
-          
-          if (!posValid) {
-              const defaultRight = isMobile ? 16 : 20;
-              const defaultBottom = isMobile ? 120 : 80;
-              iconEl.style.left = `${Math.max(0, vw - iconSize - defaultRight)}px`;
-              iconEl.style.top = `${Math.max(0, vh - iconSize - defaultBottom)}px`;
-              iconEl.style.bottom = 'auto';
-              iconEl.style.right = 'auto';
-          }
-      }
-      
-      if (isMobile) {
-          windowEl.style.width = `${Math.min(w, Math.floor(window.innerWidth * 0.94), 560)}px`;
-          windowEl.style.height = `${Math.min(h, Math.floor(window.innerHeight * 0.82), 700)}px`;
-      } else {
-          windowEl.style.width = `${w}px`;
-          windowEl.style.height = `${h}px`;
-      }
-      windowEl.style.opacity = ((s.opacity || 95) / 100).toString();
-      applyCustomTheme(s.customTheme || THEME_PRESETS.default);
-      applyWindowBackground();
-      applyWindowMode(s.windowMode || 'floating', { persist: false });
-  }
-
-  function syncDockedLayout() {
-      const windowEl = document.getElementById(WIN_ID);
-      const root = document.documentElement;
-      if (!windowEl || !root) return;
-      const isDocked = windowEl.classList.contains('scp-window--docked');
-      const isVisible = windowEl.style.display !== 'none';
-      const isMovingUI = document.body?.classList?.contains('movingUI');
-      const wideEnough = window.innerWidth >= 1200;
-
-      if (isDocked && isVisible) {
-          const w = Math.max(340, Math.min(720, parseInt(getSettings().dockedWidth || 420, 10) || 420));
-          root.style.setProperty('--scp-dock-w', `${w}px`);
-          if (wideEnough && !isMovingUI) {
-              root.style.setProperty('--scp-dock-offset', `${w}px`);
-              root.classList.add('scp-docked-push');
+          const res = await fetch(`/scripts/extensions/${__extPath}/manifest.json`);
+          if (res.ok) {
+              const manifest = await res.json();
+              extVersion = manifest.version || CHANGELOG[0]?.version || '?';
           } else {
-              root.classList.remove('scp-docked-push');
-              root.style.removeProperty('--scp-dock-offset');
+              extVersion = CHANGELOG[0]?.version || '?';
           }
-      } else {
-          root.classList.remove('scp-docked-push');
-          root.style.removeProperty('--scp-dock-offset');
+      } catch (_) {
+          extVersion = CHANGELOG[0]?.version || '?';
       }
   }
-
-  function applyWindowMode(mode = 'floating', { persist = true } = {}) {
-      const windowEl = document.getElementById(WIN_ID);
-      const s = getSettings();
-      const normMode = mode === 'docked' ? 'docked' : 'floating';
-      if (persist) {
-          s.windowMode = normMode;
-          saveSettings();
-      }
-
-      const dockBtn = document.getElementById('scp-dock-mode-btn');
-      if (dockBtn) {
-          dockBtn.innerHTML = normMode === 'docked' ? I.floatWin : I.dockRight;
-          dockBtn.title = normMode === 'docked' ? 'Switch to Floating Window mode' : 'Dock to Right Sidebar';
-          dockBtn.classList.toggle('active', normMode === 'docked');
-      }
-
-      if (!windowEl) return;
-
-      if (normMode === 'docked') {
-          const w = Math.max(340, Math.min(720, parseInt(s.dockedWidth || 420, 10) || 420));
-          windowEl.classList.add('scp-window--docked');
-          windowEl.style.left = 'auto';
-          windowEl.style.right = '0';
-          windowEl.style.top = 'var(--topBarBlockSize, 0px)';
-          windowEl.style.height = 'calc(100dvh - var(--topBarBlockSize, 0px))';
-          windowEl.style.width = `${Math.min(w, window.innerWidth)}px`;
-          windowEl.style.transform = '';
-      } else {
-          windowEl.classList.remove('scp-window--docked');
-          // Restore floating dimensions from localStorage or defaults
-          let w = s.windowW || 440, h = s.windowH || 600, x = null, y = null;
-          try {
-              const saved = localStorage.getItem(WIN_POS_STORAGE_KEY);
-              if (saved) {
-                  const p = JSON.parse(saved);
-                  if (p.w) w = p.w;
-                  if (p.h) h = p.h;
-                  if (p.x != null) x = p.x;
-                  if (p.y != null) y = p.y;
-              }
-          } catch (_) {}
-          windowEl.style.width = `${Math.min(w, Math.max(320, window.innerWidth - 20))}px`;
-          windowEl.style.height = `${Math.min(h, Math.max(300, window.innerHeight - 20))}px`;
-          if (x != null && y != null) {
-              windowEl.style.left = `${Math.max(0, Math.min(x, Math.max(0, window.innerWidth - w)))}px`;
-              windowEl.style.top = `${Math.max(0, Math.min(y, Math.max(0, window.innerHeight - 100)))}px`;
-              windowEl.style.right = 'auto';
-          } else {
-              windowEl.style.left = `${Math.max(12, window.innerWidth - w - 24)}px`;
-              windowEl.style.top = '64px';
-              windowEl.style.right = 'auto';
-          }
-      }
-      syncDockedLayout();
-  }
-
-  function toggleWindowMode() {
-      const next = (getSettings().windowMode || 'floating') === 'docked' ? 'floating' : 'docked';
-      applyWindowMode(next, { persist: true });
-      return next;
-  }
-
-  function updateIconVisibility(iconEl) {
-      if (!iconEl) return;
-      const s = getSettings();
-      
-      if (!s.enabled) {
-          iconEl.style.setProperty('display', 'none', 'important');
-          return;
-      }
-      
-      if (s.minimized || s.floatingIconPersistent) {
-          iconEl.style.setProperty('display', 'flex', 'important');
-      } else {
-          iconEl.style.setProperty('display', 'none', 'important');
-      }
-  }
-
-  function setGhostMode(enabled) {
-      const windowEl = document.getElementById(WIN_ID);
-      state.ghostModeActive = enabled;
-      if (!windowEl) return;
-      const s = getSettings();
-      const ghostBtn = document.getElementById('scp-ghost-btn');
-
-      if (enabled) {
-          const opacity = Math.max(15, Math.min(50, s.ghostModeOpacity ?? 15)) / 100;
-          windowEl.classList.add('scp-ghost-mode');
-          windowEl.style.opacity = opacity.toString();
-          ghostBtn?.classList.add('active');
-      } else {
-          windowEl.classList.remove('scp-ghost-mode');
-          windowEl.style.opacity = ((s.opacity ?? 95) / 100).toString();
-          ghostBtn?.classList.remove('active');
-      }
-  }
-
-  function toggleGhostMode() {
-      const windowEl = document.getElementById(WIN_ID);
-      if (!windowEl || windowEl.style.display === 'none') return;
-      setGhostMode(!state.ghostModeActive);
-  }
-
-  let _hotkeyHandler = null;
-  function setupHotkey() {
-      if (_hotkeyHandler) document.removeEventListener('keydown', _hotkeyHandler);
-      _hotkeyHandler = null;
-      const s = getSettings();
-      if (!s.enabled || !s.hotkeyEnabled || !s.hotkey) return;
-      const parts = s.hotkey.toLowerCase().split('+').map(p => p.trim());
-      const key = parts[parts.length - 1];
-      const needAlt = parts.includes('alt'), needCtrl = parts.includes('ctrl') || parts.includes('control');
-      const needShift = parts.includes('shift'), needMeta = parts.includes('meta') || parts.includes('cmd');
-      _hotkeyHandler = e => {
-          if (e.key.toLowerCase() !== key) return;
-          if (needAlt !== e.altKey || needCtrl !== e.ctrlKey || needShift !== e.shiftKey || needMeta !== e.metaKey) return;
-          const active = document.activeElement;
-          if (active && active !== document.getElementById('scp-input') && (active.tagName === 'TEXTAREA' || active.tagName === 'INPUT')) return;
-          e.preventDefault(); toggleVisibility();
-      };
-      document.addEventListener('keydown', _hotkeyHandler);
-  }
-
-  let _ghostHotkeyHandler = null;
-  function setupGhostHotkey() {
-      if (_ghostHotkeyHandler) document.removeEventListener('keydown', _ghostHotkeyHandler);
-      _ghostHotkeyHandler = null;
-      const s = getSettings();
-      if (!s.ghostModeHotkeyEnabled || !s.ghostModeHotkey) return;
-      const parts = s.ghostModeHotkey.toLowerCase().split('+').map(p => p.trim());
-      const key = parts[parts.length - 1];
-      const needAlt = parts.includes('alt');
-      const needCtrl = parts.includes('ctrl') || parts.includes('control');
-      const needShift = parts.includes('shift');
-      const needMeta = parts.includes('meta') || parts.includes('cmd');
-      _ghostHotkeyHandler = e => {
-          if (e.key.toLowerCase() !== key) return;
-          if (needAlt !== e.altKey || needCtrl !== e.ctrlKey || needShift !== e.shiftKey || needMeta !== e.metaKey) return;
-          e.preventDefault();
-          toggleGhostMode();
-      };
-      document.addEventListener('keydown', _ghostHotkeyHandler);
-  }
-
-  function minimize() { 
-      saveScrollPosition();
-      const windowEl = document.getElementById(WIN_ID);
-      const iconEl = document.getElementById('scp-dock-icon');
-      setGhostMode(false); 
-      const s = getSettings(); 
-      s.minimized = true; 
-      if(windowEl) windowEl.style.display = 'none'; 
-      state.copilotActive = false;
-      saveSettings(); 
-      updateIconVisibility(iconEl);
-      syncDockedLayout();
-  }
-
-
-
-  function hideWindow() { 
-      saveScrollPosition();
-      const windowEl = document.getElementById(WIN_ID);
-      const iconEl = document.getElementById('scp-dock-icon');
-      setGhostMode(false); 
-      const s = getSettings(); 
-      s.windowVisible = false; 
-      s.minimized = false; 
-      if(windowEl) windowEl.style.display = 'none'; 
-      state.copilotActive = false;
-      saveSettings(); 
-      updateIconVisibility(iconEl);
-      syncDockedLayout();
-  }
-
-  function showWindow() {
-      const windowEl = document.getElementById(WIN_ID);
-      const iconEl = document.getElementById('scp-dock-icon');
-      const s = getSettings(); 
-      if (!s.enabled) { toastr.warning('ST-Copilot is disabled.', EXT_DISPLAY); return; }
-      s.windowVisible = true; 
-      s.minimized = false;
-      if(windowEl) windowEl.style.display = 'flex';
-      state.copilotActive = true;
-      saveSettings(); 
-      updateIconVisibility(iconEl);
-      syncDockedLayout();
-      restoreScrollPosition();
-      bringWindowToFront();
-  }
-
-  function toggleVisibility() {
-      const s = getSettings();
-      if (!s.windowVisible || s.minimized) { showWindow(); return; }
-      if (s.floatingIconPersistent) { hideWindow(); } else { minimize(); }
-  }
-
-  async function _uploadBgToST(file) {
-      const formData = new FormData();
-      formData.append('avatar', file);
-      const ctx = SillyTavern.getContext();
-      const headers = ctx.getRequestHeaders();
-      delete headers['Content-Type'];
-      const res = await fetch('/api/backgrounds/upload', {
-          method: 'POST',
-          headers,
-          body: formData
-      });
-      if (res.ok) {
-          const text = await res.text();
-          let filename = text;
-          try { const j = JSON.parse(text); if (j.path) filename = j.path; } catch(e){}
-          if (!filename.startsWith('/')) filename = `/backgrounds/${filename}`;
-          return filename;
-      }
-      throw new Error('Background upload failed');
-  }
-
-  function _setupBgUpload(btnId, inputId, onUploadSuccess) {
-      const btn = document.getElementById(btnId);
-      if (!btn || btn.dataset.scpBound) return;
-      btn.dataset.scpBound = '1';
-      btn.addEventListener('click', () => {
-          const inp = document.createElement('input');
-          inp.type = 'file';
-          inp.accept = 'image/*,video/mp4,video/webm';
-          inp.onchange = async () => {
-              const file = inp.files[0];
-              if (!file) return;
-              if (file.size > 25 * 1024 * 1024) { toastr.warning('File is too large (>25MB). Use URL instead.', 'ST-Copilot'); return; }
-              const url = await _uploadBgToST(file).catch(() => null);
-              if (url) {
-                  getSettings().windowBgUrl = url;
-                  saveSettings();
-                  const urlInput = document.getElementById(inputId);
-                  if (urlInput) urlInput.value = url;
-                  applyWindowBackground();
-                  if (onUploadSuccess) onUploadSuccess();
-              } else {
-                  toastr.error('Failed to upload background.', 'ST-Copilot');
-              }
-          };
-          inp.click();
-      });
-  }
-
-  var uiWindow = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    _setupBgUpload: _setupBgUpload,
-    _uploadBgToST: _uploadBgToST,
-    applyCustomTheme: applyCustomTheme,
-    applyWindowBackground: applyWindowBackground,
-    applyWindowMode: applyWindowMode,
-    bringWindowToFront: bringWindowToFront,
-    hideWindow: hideWindow,
-    makeDraggable: makeDraggable,
-    makeIconDraggable: makeIconDraggable,
-    makeResizable: makeResizable,
-    minimize: minimize,
-    restoreWindowState: restoreWindowState,
-    saveWindowState: saveWindowState,
-    setGhostMode: setGhostMode,
-    setupGhostHotkey: setupGhostHotkey,
-    setupHotkey: setupHotkey,
-    showWindow: showWindow,
-    syncDockedLayout: syncDockedLayout,
-    toggleGhostMode: toggleGhostMode,
-    toggleVisibility: toggleVisibility,
-    toggleWindowMode: toggleWindowMode,
-    updateIconVisibility: updateIconVisibility
-  });
-
-  function _parseRgba(str) {
-      if (!str) return null;
-      const m = str.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/);
-      if (m) return { r: +m[1], g: +m[2], b: +m[3], a: m[4] !== undefined ? +m[4] : 1 };
-      const h = str.match(/^#([0-9a-f]{3,8})$/i);
-      if (h) {
-          let hex = h[1];
-          if (hex.length === 3) hex = hex.split('').map(c => c+c).join('');
-          if (hex.length < 6) return null;
-          return { r: parseInt(hex.slice(0,2),16), g: parseInt(hex.slice(2,4),16), b: parseInt(hex.slice(4,6),16), a: hex.length === 8 ? parseInt(hex.slice(6,8),16)/255 : 1 };
-      }
-      return null;
-  }
-
-  function _rgbToHex(r, g, b) {
-      return '#' + [r,g,b].map(v => Math.round(Math.max(0,Math.min(255,v))).toString(16).padStart(2,'0')).join('');
-  }
-
-  function _toRgbaStr(r, g, b, a) {
-      const ri = Math.round(Math.max(0,Math.min(255,r)));
-      const gi = Math.round(Math.max(0,Math.min(255,g)));
-      const bi = Math.round(Math.max(0,Math.min(255,b)));
-      const ai = Math.round(Math.max(0,Math.min(1,a))*100)/100;
-      return ai >= 1 ? `rgb(${ri},${gi},${bi})` : `rgba(${ri},${gi},${bi},${ai})`;
-  }
-
-  let _activeColorPop = null;
-
-  function showColorPicker(anchorEl, initialVal, onChange) {
-      if (_activeColorPop) { _activeColorPop.remove(); _activeColorPop = null; }
-      const parsed = _parseRgba(initialVal);
-      const hexVal = parsed ? _rgbToHex(parsed.r, parsed.g, parsed.b) : '#7c6dfa';
-      const alphaVal = parsed ? Math.round(parsed.a * 100) : 100;
-
-      const settingsOverlay = anchorEl.closest('#scp-settings-overlay');
-      if (settingsOverlay) {
-          settingsOverlay.style.opacity = '0';
-          settingsOverlay.style.pointerEvents = 'none';
-      }
-
-      const pop = document.createElement('div');
-      pop.className = 'scp-color-pop';
-      pop.innerHTML = `
-        <div class="scp-color-pop-row">
-            <input type="color" class="scp-color-pop-wheel" value="${hexVal}">
-            <div class="scp-color-pop-alpha-col">
-                <span class="scp-color-pop-alpha-label">Alpha</span>
-                <input type="range" class="scp-slider scp-color-pop-alpha" min="0" max="100" value="${alphaVal}">
-                <span class="scp-color-pop-alpha-val">${alphaVal}%</span>
-            </div>
-        </div>
-        <input type="text" class="scp-color-pop-text text_pole" value="${escHtml(initialVal)}">
-    `;
-      document.body.appendChild(pop);
-      _activeColorPop = pop;
-
-      const rect = anchorEl.getBoundingClientRect();
-      pop.style.cssText += `position:fixed;z-index:2147483060;left:${rect.left}px;top:${rect.bottom + 6}px`;
-      requestAnimationFrame(() => {
-          const pr = pop.getBoundingClientRect();
-          if (pr.right > window.innerWidth - 8) pop.style.left = `${window.innerWidth - pr.width - 8}px`;
-          if (pr.bottom > window.innerHeight - 8) pop.style.top = `${rect.top - pr.height - 6}px`;
-      });
-
-      const wheel = pop.querySelector('.scp-color-pop-wheel');
-      const alpha = pop.querySelector('.scp-color-pop-alpha');
-      const alphaValEl = pop.querySelector('.scp-color-pop-alpha-val');
-      const textEl = pop.querySelector('.scp-color-pop-text');
-
-      let _emitPending = false;
-      const buildVal = () => {
-          const hex = wheel.value;
-          const a = parseInt(alpha.value) / 100;
-          return _toRgbaStr(parseInt(hex.slice(1,3),16), parseInt(hex.slice(3,5),16), parseInt(hex.slice(5,7),16), a);
-      };
-      const emit = () => {
-          if (_emitPending) return;
-          _emitPending = true;
-          requestAnimationFrame(() => {
-              _emitPending = false;
-              const val = buildVal();
-              textEl.value = val;
-              onChange(val);
-          });
-      };
-
-      wheel.addEventListener('input', emit);
-      alpha.addEventListener('input', () => { alphaValEl.textContent = `${alpha.value}%`; emit(); });
-      textEl.addEventListener('input', () => {
-          const p = _parseRgba(textEl.value);
-          if (p) {
-              wheel.value = _rgbToHex(p.r, p.g, p.b);
-              alpha.value = Math.round(p.a * 100);
-              alphaValEl.textContent = `${alpha.value}%`;
-              onChange(textEl.value);
-          }
-      });
-
-      const onOutside = e => {
-          if (!pop.contains(e.target) && e.target !== anchorEl) {
-              pop.remove(); _activeColorPop = null;
-              if (settingsOverlay) {
-                  settingsOverlay.style.opacity = '';
-                  settingsOverlay.style.pointerEvents = '';
-              }
-              document.removeEventListener('mousedown', onOutside, true);
-          }
-      };
-      setTimeout(() => document.addEventListener('mousedown', onOutside, true), 0);
-  }
-
-  // ─── Settings Registry ────────────────────────────────────────────────────────
-  //
-  // FIELDS:
-  //   key             — key in the settings object
-  //   stId            — element id in the ST-drawer (null if none)
-  //   spId            — element id in the overlay (null if none)
-  //   type            — 'checkbox' | 'input' | 'textarea' | 'select' | 'slider'
-  //   toVal           — transforms el.value before saving (optional)
-  //   fromSetting     — s => val, how to read from settings for display (optional)
-  //   stValId/spValId — ID of the display span for sliders
-  //   valFmt          — v => string, formatting for slider values
-  //   onChange        — (val) => void, side effect after saving
-  //   updCtx          — update token counter
-  //   profileKey      — include in configuration profiles
-
-  const _SETTINGS_DEF = [
-      // ── General ──────────────────────────────────────────────────────────────
-      { key: 'enabled', stId: 'scp-enabled', spId: 'scp-sp-enabled', type: 'checkbox',
-        onChange: val => {
-            const btn = document.getElementById('scp-wand-btn');
-            if (btn) btn.style.display = val ? '' : 'none';
-            if (!val) Promise.resolve().then(function () { return uiWindow; }).then(m => m.hideWindow());
-            Promise.resolve().then(function () { return uiWindow; }).then(m => {
-                m.updateIconVisibility(document.getElementById('scp-dock-icon'));
-                m.setupHotkey();
-            });
-        }
-      },
-      { key: 'hotkeyEnabled',        stId: 'scp-hotkey-enabled',        spId: 'scp-sp-hotkey-enabled',        type: 'checkbox' },
-      { key: 'hotkey',               stId: 'scp-hotkey',                spId: 'scp-sp-hotkey',                type: 'input',
-        onChange: () => Promise.resolve().then(function () { return uiWindow; }).then(m => m.setupHotkey()) },
-      { key: 'searchHotkeyEnabled',  stId: 'scp-search-hotkey-enabled', spId: 'scp-sp-search-hotkey-enabled', type: 'checkbox',
-        onChange: () => Promise.resolve().then(function () { return uiChat; }).then(m => m.setupSearchHotkey()) },
-      { key: 'searchHotkey',         stId: 'scp-search-hotkey',         spId: 'scp-sp-search-hotkey',         type: 'input',
-        onChange: () => Promise.resolve().then(function () { return uiChat; }).then(m => m.setupSearchHotkey()) },
-      { key: 'floatingIconPersistent', stId: 'scp-icon-persistent', spId: 'scp-sp-icon-persistent', type: 'checkbox',
-        onChange: () => Promise.resolve().then(function () { return uiWindow; }).then(m => m.updateIconVisibility(document.getElementById('scp-dock-icon'))) },
-      { key: 'wobbleWindow',   stId: 'scp-wobble-window',  spId: 'scp-sp-wobble-window', type: 'checkbox', fromSetting: s => s.wobbleWindow !== false },
-      { key: 'performanceMode', stId: 'scp-perf-mode', spId: 'scp-sp-perf-mode', type: 'checkbox',
-        onChange: () => Promise.resolve().then(function () { return uiWindow; }).then(m => m.applyCustomTheme(getSettings().customTheme || THEME_PRESETS.default)) },
-      { key: 'ghostModeHotkeyEnabled', stId: 'scp-ghost-hotkey-enabled', spId: 'scp-sp-ghost-hotkey-enabled', type: 'checkbox',
-        onChange: () => Promise.resolve().then(function () { return uiWindow; }).then(m => m.setupGhostHotkey()) },
-      { key: 'ghostModeHotkey', stId: 'scp-ghost-hotkey', spId: 'scp-sp-ghost-hotkey', type: 'input',
-        onChange: () => Promise.resolve().then(function () { return uiWindow; }).then(m => m.setupGhostHotkey()) },
-      { key: 'windowMode', stId: null, spId: 'scp-sp-window-mode', type: 'select',
-        fromSetting: s => s.windowMode || 'floating',
-        onChange: val => Promise.resolve().then(function () { return uiWindow; }).then(m => m.applyWindowMode(val, { persist: false })) },
-      { key: 'chatMessageActionMode', stId: null, spId: 'scp-sp-chat-msg-action-mode', type: 'select',
-        fromSetting: s => s.chatMessageActionMode || 'bar',
-        onChange: () => Promise.resolve().then(function () { return featureMessageActions; }).then(m => m.syncChatMessageActionButtons()) },
-      { key: 'changelogAutoShow',    stId: null, spId: 'scp-sp-changelog-auto', type: 'checkbox' },
-      { key: 'includeSummaryception', stId: 'scp-include-summaryception', spId: 'scp-sp-include-summaryception', type: 'checkbox', fromSetting: s => s.includeSummaryception !== false },
-      { key: 'useAspectEvolutia',    stId: 'scp-use-aspect-evolutia',    spId: 'scp-sp-use-aspect-evolutia',    type: 'checkbox', fromSetting: s => s.useAspectEvolutia !== false },
-      { key: 'autoExpandMacros',     stId: 'scp-auto-expand-macros',     spId: 'scp-sp-auto-expand-macros',     type: 'checkbox' },
-      { key: 'includeHiddenMessages', stId: 'scp-include-hidden-msgs',   spId: 'scp-sp-include-hidden-msgs',    type: 'checkbox', updCtx: true },
-      { key: 'completionSoundOnlyWhenUnfocused', stId: 'scp-sound-unfocused', spId: 'scp-sp-sound-unfocused',  type: 'checkbox' },
-
-      // ── Sliders ───────────────────────────────────────────────────────────────
-      { key: 'opacity', stId: 'scp-opacity-slider', spId: 'scp-sp-opacity-slider', type: 'slider', toVal: Number,
-        stValId: 'scp-opacity-val', spValId: 'scp-sp-opacity-val', valFmt: v => `${v}%`,
-        onChange: val => { const w = document.getElementById('scp-window'); if (w && !state.ghostModeActive) w.style.opacity = (val / 100).toString(); } },
-      { key: 'ghostModeOpacity', stId: 'scp-ghost-opacity', spId: 'scp-sp-ghost-opacity', type: 'slider', toVal: Number,
-        stValId: 'scp-ghost-opacity-val', spValId: 'scp-sp-ghost-opacity-val', valFmt: v => `${v}%`,
-        onChange: val => { const w = document.getElementById('scp-window'); if (w && state.ghostModeActive) w.style.opacity = (val / 100).toString(); } },
-
-      // ── Connection ────────────────────────────────────────────────────────────
-      { key: 'connectionSource',  stId: 'scp-conn-source',  spId: 'scp-sp-conn-source',  type: 'select', profileKey: true, onChange: _applyConnectionSourceVisibility },
-      { key: 'connectionProfileId', stId: 'scp-conn-profile', spId: 'scp-sp-conn-profile', type: 'select', profileKey: true },
-      { key: 'customUrl',   stId: 'scp-custom-url',   spId: 'scp-sp-custom-url',   type: 'input', profileKey: true },
-      { key: 'customKey',   stId: 'scp-custom-key',   spId: 'scp-sp-custom-key',   type: 'input', profileKey: true },
-      { key: 'customModel', stId: 'scp-custom-model', spId: 'scp-sp-custom-model', type: 'input', profileKey: true },
-      { key: 'maxTokens',   stId: 'scp-max-tokens',   spId: 'scp-sp-max-tokens',   type: 'input', toVal: Number, profileKey: true },
-      { key: 'reasoningEffort', stId: 'scp-reasoning-effort', spId: 'scp-sp-reasoning-effort', type: 'select', profileKey: true,
-        fromSetting: s => s.reasoningEffort || 'follow_st',
-        onChange: () => { _syncReasoningQuickSelector(); } },
-      { key: 'reasoningBudgetTokens', stId: 'scp-reasoning-budget', spId: 'scp-sp-reasoning-budget', type: 'input',
-        toVal: v => Math.max(0, parseInt(v) || 0), profileKey: true },
-
-      // ── Context ───────────────────────────────────────────────────────────────
-      { key: 'contextDepth', stId: 'scp-depth-slider', spId: 'scp-sp-depth-slider', type: 'slider', toVal: Number,
-        stValId: 'scp-depth-val', spValId: 'scp-sp-depth-val', updCtx: true, profileKey: true },
-      { key: 'localHistoryLimit',   stId: 'scp-history-limit',    spId: 'scp-sp-history-limit',    type: 'input',    toVal: Number, updCtx: true, profileKey: true },
-      { key: 'includeSystemPrompt', stId: 'scp-include-sysprompt', spId: 'scp-sp-include-sysprompt', type: 'checkbox', updCtx: true, profileKey: true },
-      { key: 'includeUserPersonality', stId: 'scp-include-persona', spId: 'scp-sp-include-persona', type: 'checkbox', updCtx: true, profileKey: true },
-      { key: 'includeAlternateSwipes', stId: 'scp-include-alt-swipes', spId: 'scp-sp-include-alt-swipes', type: 'checkbox', updCtx: true, profileKey: true },
-      { key: 'includeActivePreset', stId: 'scp-include-active-preset', spId: 'scp-sp-include-active-preset', type: 'checkbox', updCtx: true, profileKey: true },
-      { key: 'applyRegexToContext', stId: 'scp-apply-regex', spId: 'scp-sp-apply-regex', type: 'checkbox', updCtx: true, profileKey: true },
-      { key: 'reasoningTrimStrings', stId: 'scp-reasoning-trim', spId: 'scp-sp-reasoning-trim', type: 'textarea', profileKey: true },
-
-      // ── Prompts ───────────────────────────────────────────────────────────────
-      { key: 'systemPrompt', stId: 'scp-sysprompt', spId: 'scp-sp-sysprompt', type: 'textarea', updCtx: true, profileKey: true,
-        fromSetting: s => s.systemPrompt || DEFAULT_SYSTEM_PROMPT,
-        toVal: v => v.trim() === DEFAULT_SYSTEM_PROMPT.trim() ? '' : v },
-
-      // ── Character & Persona Edit ──────────────────────────────────────────────
-      { key: 'charEditAIEnabled', stId: 'scp-char-edit-enabled', spId: 'scp-sp-char-edit-enabled', type: 'checkbox', updCtx: true, profileKey: true },
-      { key: 'personaEditAIEnabled', stId: 'scp-persona-edit-enabled', spId: 'scp-sp-persona-edit-enabled', type: 'checkbox', updCtx: true, profileKey: true },
-      { key: 'charEditPrompt', stId: 'scp-char-edit-prompt', spId: 'scp-sp-char-edit-prompt', type: 'textarea', updCtx: true, profileKey: true,
-        fromSetting: s => s.charEditPrompt || DEFAULT_CHAR_EDIT_DIRECTIVE.trim(),
-        toVal: v => v.trim() === DEFAULT_CHAR_EDIT_DIRECTIVE.trim() ? '' : v },
-      { key: 'cardGuideMode', stId: 'scp-card-guide-mode', spId: 'scp-sp-card-guide-mode', type: 'select', updCtx: true, profileKey: true,
-        fromSetting: s => s.cardGuideMode || (s.cardGuideEnabled === false ? 'off' : 'on_demand'),
-        onChange: val => { getSettings().cardGuideEnabled = val !== 'off'; saveSettings(); } },
-      { key: 'cardGuidePrompt', stId: 'scp-card-guide-prompt', spId: 'scp-sp-card-guide-prompt', type: 'textarea', updCtx: true, profileKey: true,
-        fromSetting: s => s.cardGuidePrompt || DEFAULT_CARD_GUIDE_PROMPT.trim(),
-        toVal: v => v.trim() === DEFAULT_CARD_GUIDE_PROMPT.trim() ? '' : v },
-
-      // ── Lorebook ──────────────────────────────────────────────────────────────
-      { key: 'lorebookAIManageEnabled', stId: 'scp-lb-ai-enabled-st', spId: 'scp-sp-lb-ai-enabled', type: 'checkbox', profileKey: true },
-      { key: 'lorebookAutoKeyword', stId: 'scp-lb-auto-kw-st', spId: 'scp-sp-lb-auto-kw', type: 'checkbox', profileKey: true,
-        onChange: () => {
-            const s = getSettings();
-            Promise.resolve().then(function () { return featureLorebookEngine; }).then(async m => {
-                await m.buildLorebookContextBlock(s);
-                Promise.resolve().then(function () { return featureLorebookUi; }).then(ui => {
-                    ui.updateLBFooterInfo();
-                    if (state.lbActiveBook) ui.renderEntryList(state.lbActiveBook, state.lbSearchQuery);
-                });
-            });
-        }
-      },
-      { key: 'lorebookManagePrompt', stId: 'scp-lb-manage-prompt', spId: 'scp-sp-lb-manage-prompt', type: 'textarea', profileKey: true,
-        fromSetting: s => s.lorebookManagePrompt || DEFAULT_LB_MANAGE_PROMPT,
-        toVal: v => v.trim() === DEFAULT_LB_MANAGE_PROMPT.trim() ? '' : v },
-      { key: 'lorebookSTScanDepth',     stId: 'scp-lb-st-scan-depth',      spId: 'scp-sp-lb-st-scan-depth',      type: 'input', toVal: Number, profileKey: true },
-      { key: 'lorebookCopilotScanDepth', stId: 'scp-lb-copilot-scan-depth', spId: 'scp-sp-lb-copilot-scan-depth', type: 'input', toVal: Number, profileKey: true },
-
-      // ── Chat Edit ─────────────────────────────────────────────────────────────
-      { key: 'chatEditAIEnabled', stId: 'scp-chat-edit-enabled-st', spId: 'scp-sp-chat-edit-enabled', type: 'checkbox', updCtx: true, profileKey: true },
-      { key: 'chatEditPrompt', stId: 'scp-chat-edit-prompt-st', spId: 'scp-sp-chat-edit-prompt', type: 'textarea', updCtx: true, profileKey: true,
-        fromSetting: s => s.chatEditPrompt || DEFAULT_CHAT_EDIT_DIRECTIVE.trim(),
-        toVal: v => v.trim() === DEFAULT_CHAT_EDIT_DIRECTIVE.trim() ? '' : v },
-
-      // ── Memory ────────────────────────────────────────────────────────────────
-      { key: 'memoryEnabled',      stId: 'scp-memory-enabled', spId: 'scp-sp-memory-enabled', type: 'checkbox', updCtx: true },
-      { key: 'memoryInject',       stId: 'scp-memory-inject',  spId: 'scp-sp-memory-inject',  type: 'checkbox', updCtx: true },
-      { key: 'memoryNotify',       stId: null,                 spId: 'scp-sp-memory-notify',  type: 'checkbox' },
-      { key: 'memoryManagePrompt', stId: 'scp-memory-prompt',  spId: 'scp-sp-memory-prompt',  type: 'textarea', updCtx: true,
-        fromSetting: s => s.memoryManagePrompt || DEFAULT_MEMORY_PROMPT,
-        toVal: v => v.trim() === DEFAULT_MEMORY_PROMPT.trim() ? '' : v },
-
-      // ── Tools ─────────────────────────────────────────────────────────────────
-      { key: 'toolsEnabled', stId: 'scp-tools-enabled', spId: 'scp-sp-tools-enabled', type: 'checkbox', updCtx: true },
-      { key: 'toolsMaxRounds', stId: null, spId: 'scp-sp-tools-max-rounds', type: 'input',
-        fromSetting: s => s.toolsMaxRounds ?? 5, toVal: v => parseInt(v) || 5 },
-      { key: 'toolsSystemPrompt', stId: null, spId: 'scp-sp-tools-prompt', type: 'textarea', updCtx: true,
-        fromSetting: s => (typeof s.toolsSystemPrompt === 'string' && s.toolsSystemPrompt.trim()) ? s.toolsSystemPrompt : DEFAULT_TOOLS_PROMPT,
-        toVal: v => (!v.trim() || v.trim() === DEFAULT_TOOLS_PROMPT.trim()) ? '' : v },
-
-      // ── Misc ──────────────────────────────────────────────────────────────────
-      { key: 'pickerPreviewLines',     stId: 'scp-picker-lines',      spId: 'scp-sp-picker-lines',      type: 'input', toVal: v => parseInt(v) || 1 },
-      { key: 'pickerPreviewLastLines', stId: 'scp-picker-last-lines', spId: 'scp-sp-picker-last-lines', type: 'input', toVal: v => parseInt(v) || 0 },
-      { key: 'imageAnalysisMode',      stId: 'scp-image-mode',        spId: 'scp-sp-image-mode',        type: 'select' },
-  ];
-
-  // charEditFields
-  const _CE_FIELDS_DEF = [
-      { fk: 'tags',                      stId: 'scp-ce-tags',           spId: 'scp-sp-ce-tags',           ovId: 'scp-sp-ov-ce-tags' },
-      { fk: 'description',               stId: 'scp-ce-description',    spId: 'scp-sp-ce-description',    ovId: 'scp-sp-ov-ce-description' },
-      { fk: 'personality',               stId: 'scp-ce-personality',    spId: 'scp-sp-ce-personality',    ovId: 'scp-sp-ov-ce-personality' },
-      { fk: 'scenario',                  stId: 'scp-ce-scenario',       spId: 'scp-sp-ce-scenario',       ovId: 'scp-sp-ov-ce-scenario' },
-      { fk: 'first_mes',                 stId: 'scp-ce-first-mes',      spId: 'scp-sp-ce-first-mes',      ovId: 'scp-sp-ov-ce-first-mes' },
-      { fk: 'mes_example',               stId: 'scp-ce-mes-example',    spId: 'scp-sp-ce-mes-example',    ovId: 'scp-sp-ov-ce-mes-example' },
-      { fk: 'authors_note',              stId: 'scp-ce-authors-note',   spId: 'scp-sp-ce-authors-note',   ovId: 'scp-sp-ov-ce-authors-note' },
-      { fk: 'system_prompt',             stId: 'scp-ce-system-prompt',  spId: 'scp-sp-ce-system-prompt',  ovId: 'scp-sp-ov-ce-system-prompt' },
-      { fk: 'post_history_instructions', stId: 'scp-ce-post-history',   spId: 'scp-sp-ce-post-history',   ovId: 'scp-sp-ov-ce-post-history' },
-      { fk: 'alternate_greetings',       stId: 'scp-ce-alt-greetings',  spId: 'scp-sp-ce-alt-greetings',  ovId: 'scp-sp-ov-ce-alt-greetings', altGreetingPicker: true },
-      { fk: 'creator_notes',             stId: 'scp-ce-creator-notes',  spId: 'scp-sp-ce-creator-notes',  ovId: 'scp-sp-ov-ce-creator-notes' },
-  ];
-
-  // Mapping override keys to elements (for the override reset button)
-  const _OV_EL_MAP = {
-      contextDepth: ['scp-sp-ov-depth-slider', 'scp-sp-ov-depth-val'],
-      maxTokens: ['scp-sp-ov-max-tokens'],           localHistoryLimit: ['scp-sp-ov-history-limit'],
-      reasoningEffort: ['scp-sp-ov-reasoning-effort'],
-      reasoningTrimStrings: ['scp-sp-ov-reasoning-trim'], systemPrompt: ['scp-sp-ov-sysprompt'],
-      connectionSource: ['scp-sp-ov-conn-source'],   customUrl: ['scp-sp-ov-custom-url'],
-      customKey: ['scp-sp-ov-custom-key'],           customModel: ['scp-sp-ov-custom-model'],
-      connectionProfileId: ['scp-sp-ov-conn-profile'],
-      includeSystemPrompt: ['scp-sp-ov-include-sysprompt'], includeUserPersonality: ['scp-sp-ov-include-persona'],
-      includeAlternateSwipes: ['scp-sp-ov-include-alt-swipes'], includeActivePreset: ['scp-sp-ov-include-active-preset'],
-      applyRegexToContext: ['scp-sp-ov-apply-regex'],
-      charEditAIEnabled: ['scp-sp-ov-char-edit-enabled'], charEditPrompt: ['scp-sp-ov-char-edit-prompt'],
-      lorebookAIManageEnabled: ['scp-sp-ov-lb-ai-enabled'], lorebookManagePrompt: ['scp-sp-ov-lb-manage-prompt'],
-      lorebookAutoKeyword: ['scp-sp-ov-lb-auto-kw'], chatEditAIEnabled: ['scp-sp-ov-chat-edit-enabled'],
-      chatEditPrompt: ['scp-sp-ov-chat-edit-prompt'],
-      charField_tags: ['scp-sp-ov-ce-tags'],                 charField_description: ['scp-sp-ov-ce-description'],
-      charField_personality: ['scp-sp-ov-ce-personality'],   charField_scenario: ['scp-sp-ov-ce-scenario'],
-      charField_first_mes: ['scp-sp-ov-ce-first-mes'],       charField_mes_example: ['scp-sp-ov-ce-mes-example'],
-      charField_authors_note: ['scp-sp-ov-ce-authors-note'], charField_system_prompt: ['scp-sp-ov-ce-system-prompt'],
-      charField_post_history_instructions: ['scp-sp-ov-ce-post-history'],
-      charField_alternate_greetings: ['scp-sp-ov-ce-alt-greetings'],
-      charField_creator_notes: ['scp-sp-ov-ce-creator-notes'],
-      forceStreaming: [],
-  };
-
-  // Profile keys
-  const _PROFILE_KEYS = [
-      ..._SETTINGS_DEF.filter(d => d.profileKey).map(d => d.key),
-  ];
-
-  // ─── Configuration Profiles ───────────────────────────────────────────────────
-
-  let _profileSnapshot = null;
-
-  function _takeProfileSnapshot() {
-      const s = getSettings();
-      _profileSnapshot = {};
-      for (const k of _PROFILE_KEYS) _profileSnapshot[k] = JSON.stringify(s[k]);
-      _profileSnapshot._charEditFields = JSON.stringify(s.charEditFields || {});
-  }
-
-  function isConfigProfileDirty() {
-      if (!_profileSnapshot) return false;
-      const s = getSettings();
-      for (const k of _PROFILE_KEYS) { if (JSON.stringify(s[k]) !== _profileSnapshot[k]) return true; }
-      if (JSON.stringify(s.charEditFields || {}) !== _profileSnapshot._charEditFields) return true;
-      return false;
-  }
-
-  function _markDirty(type) {
-      if (type === 'config') state.configDirty = isConfigProfileDirty();
-      if (type === 'theme') state.themeDirty = isThemeDirty();
-      _updateDirtyDots();
-  }
-
-  function _clearDirty(type) {
-      if (type === 'config') { state.configDirty = false; _takeProfileSnapshot(); }
-      if (type === 'theme') state.themeDirty = false;
-      _updateDirtyDots();
-  }
-
-  function _updateDirtyDots() {
-      const dot = '<span class="scp-save-dirty-dot"></span>';
-      ['scp-profile-save', 'scp-sp-profile-save'].forEach(id => {
-          const btn = document.getElementById(id); if (!btn) return;
-          btn.querySelectorAll('.scp-save-dirty-dot').forEach(d => d.remove());
-          if (state.configDirty) btn.insertAdjacentHTML('beforeend', dot);
-      });
-      document.querySelectorAll('#scp-theme-save').forEach(btn => {
-          btn.querySelectorAll('.scp-save-dirty-dot').forEach(d => d.remove());
-          if (state.themeDirty) btn.insertAdjacentHTML('beforeend', dot);
-      });
-  }
-
-  function saveProfile(name) {
-      const s = getSettings(); const p = {};
-      for (const k of _PROFILE_KEYS) p[k] = s[k];
-      p.charEditFields = JSON.parse(JSON.stringify(s.charEditFields || {}));
-      s.profiles[name] = p; s.activeProfile = name; saveSettings();
-  }
-
-  function loadProfile(name) {
-      const s = getSettings(); const p = s.profiles[name]; if (!p) return;
-      for (const k of _PROFILE_KEYS) { if (p[k] !== undefined) s[k] = p[k]; }
-      if (p.charEditFields) s.charEditFields = JSON.parse(JSON.stringify(p.charEditFields));
-      s.activeProfile = name; saveSettings();
-      if (typeof updateSettingsUI === 'function') updateSettingsUI();
-      _takeProfileSnapshot(); state.configDirty = false; _updateDirtyDots();
-      _pruneMatchingOverrides();
-  }
-
-  function deleteProfile(name) {
-      const s = getSettings(); delete s.profiles[name];
-      if (s.activeProfile === name) s.activeProfile = '';
-      for (const k in s.profileBindings) { if (s.profileBindings[k] === name) delete s.profileBindings[k]; }
-      saveSettings();
-  }
-
-  function refreshProfilesDropdown() {
-      const sel = document.getElementById('scp-profile-select'); if (!sel) return;
-      const s = getSettings();
-      if (!Object.keys(s.profiles).length) {
-          s.profiles['Default'] = { systemPrompt: DEFAULT_SYSTEM_PROMPT, includeSystemPrompt: true, includeAuthorsNote: true, includeCharacterCard: true, includeUserPersonality: true, contextDepth: 15, localHistoryLimit: 50, connectionSource: 'default', connectionProfileId: '', maxTokens: 8200, applyRegexToContext: true };
-          s.activeProfile = 'Default'; saveSettings();
-      }
-      sel.innerHTML = ''; let hasActive = false;
-      for (const name of Object.keys(s.profiles)) {
-          const opt = document.createElement('option'); opt.value = name; opt.textContent = name;
-          if (name === s.activeProfile) { opt.selected = true; hasActive = true; }
-          sel.appendChild(opt);
-      }
-      if (!hasActive && Object.keys(s.profiles).length > 0) { loadProfile(Object.keys(s.profiles)[0]); sel.value = Object.keys(s.profiles)[0]; }
-      updateBindingSection();
-  }
-
-  function updateBindingSection() {
-      const sel = document.getElementById('scp-profile-select');
-      const section = document.getElementById('scp-binding-section');
-      if (!section) return;
-      section.style.display = sel?.value ? '' : 'none'; if (!sel?.value) return;
-      const s = getSettings(); const { charId, chatId } = getBindingKey();
-      document.getElementById('scp-bind-char')?.classList.toggle('active', s.profileBindings[`char_${charId}`] === sel.value);
-      document.getElementById('scp-bind-chat')?.classList.toggle('active', s.profileBindings[`chat_${charId}_${chatId}`] === sel.value);
-  }
-
-  function autoLoadBoundProfile() {
-      const s = getSettings(); const { charId, chatId } = getBindingKey();
-      const name = s.profileBindings[`chat_${charId}_${chatId}`] || s.profileBindings[`char_${charId}`];
-      if (name && s.profiles[name]) { loadProfile(name); const sel = document.getElementById('scp-profile-select'); if (sel) sel.value = name; }
-      else if (name && !s.profiles[name]) _dbgAdd('PROFILE_LOAD_BINDING_MISSING', { name });
-  }
-
-  async function updateProfilesList() {
-      const profSel = document.getElementById('scp-conn-profile'); if (!profSel) return;
-      const ctx = SillyTavern.getContext(); const s = getSettings(); let currentVal = s.connectionProfileId || '';
-      const service = ctx.ConnectionManagerRequestService;
-      let profiles = service?.getSupportedProfiles?.() ?? ctx.extensionSettings?.connectionManager?.profiles ?? [];
-      if (currentVal && !profiles.some(p => p.id === currentVal)) {
-          _dbgAdd('PROFILE_GHOST_CLEANUP', { removedId: currentVal });
-          s.connectionProfileId = ''; saveSettings(); currentVal = '';
-      }
-      if (service?.handleDropdown) { service.handleDropdown(profSel); if (currentVal && Array.from(profSel.options).some(o => o.value === currentVal)) profSel.value = currentVal; return; }
-      profSel.innerHTML = '<option value="">-- Select Profile --</option>';
-      profiles.forEach(p => { const o = document.createElement('option'); o.value = p.id; o.textContent = p.name; profSel.appendChild(o); });
-      if (Array.from(profSel.options).some(o => o.value === currentVal)) profSel.value = currentVal;
-  }
-
-  async function updateSPConnProfileList() {
-      const selIds = ['scp-sp-conn-profile', 'scp-sp-ov-conn-profile'];
-      const s = getSettings(); const eff = getEffectiveSettings();
-      const ctx = SillyTavern.getContext(); const service = ctx.ConnectionManagerRequestService;
-      let profiles = service?.getSupportedProfiles?.() ?? ctx.extensionSettings?.connectionManager?.profiles ?? [];
-      selIds.forEach(sid => {
-          const sel = document.getElementById(sid); if (!sel) return;
-          const isOv = sid === 'scp-sp-ov-conn-profile';
-          let targetVal = isOv ? (eff.connectionProfileId || '') : (s.connectionProfileId || '');
-          if (targetVal && !profiles.some(p => p.id === targetVal)) {
-              if (isOv) setSessionOverride('connectionProfileId', undefined); else { s.connectionProfileId = ''; saveSettings(); }
-              targetVal = '';
-          }
-          sel.innerHTML = '<option value="">-- Select Profile --</option>';
-          profiles.forEach(p => { const o = document.createElement('option'); o.value = p.id; o.textContent = p.name; sel.appendChild(o); });
-          if (Array.from(sel.options).some(o => o.value === targetVal)) sel.value = targetVal;
-      });
-  }
-
-  function refreshSPProfilesDropdown() {
-      const sel = document.getElementById('scp-sp-profile-select'); if (!sel) return;
-      const s = getSettings();
-      if (!Object.keys(s.profiles).length) {
-          s.profiles['Default'] = { systemPrompt: DEFAULT_SYSTEM_PROMPT, includeSystemPrompt: true, includeAuthorsNote: true, includeCharacterCard: true, includeUserPersonality: true, contextDepth: 15, localHistoryLimit: 50, connectionSource: 'default', connectionProfileId: '', maxTokens: 8200, applyRegexToContext: true };
-          s.activeProfile = 'Default'; saveSettings();
-      }
-      sel.innerHTML = '';
-      for (const name of Object.keys(s.profiles)) {
-          const opt = document.createElement('option'); opt.value = name; opt.textContent = name;
-          if (name === s.activeProfile) opt.selected = true;
-          sel.appendChild(opt);
-      }
-      updateSPBindingSection();
-  }
-
-  function updateSPBindingSection() {
-      const sel = document.getElementById('scp-sp-profile-select');
-      const section = document.getElementById('scp-sp-binding-section');
-      if (!section) return;
-      section.style.display = sel?.value ? '' : 'none'; if (!sel?.value) return;
-      const s = getSettings(); const { charId, chatId } = getBindingKey();
-      document.getElementById('scp-sp-bind-char')?.classList.toggle('active', s.profileBindings[`char_${charId}`] === sel.value);
-      document.getElementById('scp-sp-bind-chat')?.classList.toggle('active', s.profileBindings[`chat_${charId}_${chatId}`] === sel.value);
-  }
-
-  // ─── Theme Editor ─────────────────────────────────────────────────────────────
-
-  const _COLOR_KEYS = new Set(['bg','text','textMuted','accent','accentDim','accentBg','headerBg','toolbarBg','msgUserBg','msgAiBg','inputBg','codeBg','danger','success']);
-
-  function isThemeDirty() {
-      const s = getSettings(); const current = s.customTheme || {};
-      if (s.activeThemeProfile && s.savedThemes[s.activeThemeProfile]) {
-          const saved = s.savedThemes[s.activeThemeProfile];
-          return THEME_VAR_DEFS.some(def => (current[def.key] || '') !== (saved[def.key] || ''));
-      }
-      for (const preset of Object.values(THEME_PRESETS)) {
-          if (THEME_VAR_DEFS.every(def => (current[def.key] || '') === (preset[def.key] || ''))) return false;
-      }
-      return true;
-  }
-
-  function buildThemeEditor(containerOverride) {
-      const container = containerOverride || document.getElementById('scp-theme-section'); if (!container) return;
-      container.innerHTML = '';
-      const s = getSettings();
-      if (!s.savedThemes || !Object.keys(s.savedThemes).length) {
-          s.savedThemes = { 'Default': { ...THEME_PRESETS.default } }; s.activeThemeProfile = 'Default';
-          s.customTheme = { ...s.savedThemes['Default'] }; saveSettings();
-      }
-      const profileRow = document.createElement('div'); profileRow.className = 'scp-profile-bar'; profileRow.style.marginBottom = '12px';
-      profileRow.innerHTML = `
-        <select id="scp-theme-profile-select"></select>
-        <button class="scp-profile-icon-btn" id="scp-theme-save" title="Save current theme"><i class="fa-solid fa-floppy-disk"></i></button>
-        <button class="scp-profile-icon-btn" id="scp-theme-create" title="Create new theme"><i class="fa-solid fa-plus"></i></button>
-        <button class="scp-profile-icon-btn" id="scp-theme-duplicate" title="Duplicate theme"><i class="fa-solid fa-copy"></i></button>
-        <button class="scp-profile-icon-btn" id="scp-theme-rename" title="Rename theme"><i class="fa-solid fa-pen"></i></button>
-        <button class="scp-profile-icon-btn danger" id="scp-theme-delete" title="Delete theme"><i class="fa-solid fa-trash"></i></button>
-        <button class="scp-profile-icon-btn" id="scp-theme-export" title="Export theme"><i class="fa-solid fa-file-export"></i></button>
-        <button class="scp-profile-icon-btn" id="scp-theme-import" title="Import theme"><i class="fa-solid fa-file-import"></i></button>`;
-      container.appendChild(profileRow);
-      const sel = profileRow.querySelector('#scp-theme-profile-select');
-      const optGrpDefault = document.createElement('optgroup'); optGrpDefault.label = 'Default Presets';
-      for (const [key, preset] of Object.entries(THEME_PRESETS)) {
-          const opt = document.createElement('option'); opt.value = `__preset__${key}`; opt.textContent = preset.label; optGrpDefault.appendChild(opt);
-      }
-      sel.appendChild(optGrpDefault);
-      const userKeys = Object.keys(s.savedThemes);
-      if (userKeys.length) {
-          const optGrpCustom = document.createElement('optgroup'); optGrpCustom.label = 'Custom Themes';
-          for (const name of userKeys) {
-              const opt = document.createElement('option'); opt.value = name; opt.textContent = name;
-              if (name === s.activeThemeProfile) opt.selected = true;
-              optGrpCustom.appendChild(opt);
-          }
-          sel.appendChild(optGrpCustom);
-      }
-      if (!s.activeThemeProfile || !s.savedThemes[s.activeThemeProfile]) {
-          const matchKey = Object.keys(THEME_PRESETS).find(k => THEME_VAR_DEFS.every(d => (s.customTheme?.[d.key] || '') === (THEME_PRESETS[k][d.key] || '')));
-          if (matchKey) sel.value = `__preset__${matchKey}`;
-      }
-      sel.addEventListener('change', async () => {
-          const name = sel.value;
-          if (isThemeDirty()) {
-              const ok = await showCustomDialog({ type: 'confirm', title: 'Unsaved Changes', message: 'You have unsaved changes. Switch anyway?' });
-              if (!ok) { sel.value = s.activeThemeProfile ? s.activeThemeProfile : sel.value; return; }
-          }
-          const s2 = getSettings();
-          if (name.startsWith('__preset__')) {
-              s2.customTheme = { ...THEME_PRESETS[name.replace('__preset__', '')] }; s2.activeThemeProfile = '';
-          } else if (s2.savedThemes[name]) {
-              s2.customTheme = { ...s2.savedThemes[name] }; s2.activeThemeProfile = name;
-          }
-          saveSettings(); applyCustomTheme(s2.customTheme); buildThemeEditor(containerOverride);
-      });
-      profileRow.querySelector('#scp-theme-save').addEventListener('click', async () => {
-          const val = sel.value;
-          if (val.startsWith('__preset__')) {
-              const name = await showCustomDialog({ type: 'prompt', title: 'Save as Custom Theme', message: 'Name for your custom theme:', placeholder: 'My Theme' });
-              if (!name?.trim()) return;
-              const s2 = getSettings(); s2.savedThemes[name.trim()] = { ...s2.customTheme }; s2.activeThemeProfile = name.trim(); saveSettings(); buildThemeEditor(containerOverride); toastr.success(`Theme "${name.trim()}" saved`, EXT_DISPLAY); _clearDirty('theme');
-          } else if (val) {
-              const s2 = getSettings(); s2.savedThemes[val] = { ...s2.customTheme }; saveSettings(); toastr.success(`Theme "${val}" updated`, EXT_DISPLAY); _clearDirty('theme');
-          }
-      });
-      profileRow.querySelector('#scp-theme-create').addEventListener('click', async () => {
-          const name = await showCustomDialog({ type: 'prompt', title: 'New Theme', message: 'Enter name for new theme:', placeholder: 'My New Theme' });
-          if (!name?.trim()) return;
-          const s2 = getSettings(); s2.savedThemes[name.trim()] = { ...s2.customTheme }; s2.activeThemeProfile = name.trim(); saveSettings(); buildThemeEditor(containerOverride); toastr.success(`Created theme "${name.trim()}"`, EXT_DISPLAY);
-      });
-      profileRow.querySelector('#scp-theme-duplicate').addEventListener('click', async () => {
-          const val = sel.value; if (!val) return;
-          const baseTheme = val.startsWith('__preset__') ? THEME_PRESETS[val.replace('__preset__', '')] : s.savedThemes[val]; if (!baseTheme) return;
-          const defaultName = (val.startsWith('__preset__') ? THEME_PRESETS[val.replace('__preset__', '')].label : val) + ' (Copy)';
-          const name = await showCustomDialog({ type: 'prompt', title: 'Duplicate Theme', message: 'Name for the duplicated theme:', defaultValue: defaultName });
-          if (!name?.trim()) return;
-          const s2 = getSettings(); s2.savedThemes[name.trim()] = JSON.parse(JSON.stringify(baseTheme)); s2.activeThemeProfile = name.trim(); s2.customTheme = { ...s2.savedThemes[name.trim()] };
-          saveSettings(); applyCustomTheme(s2.customTheme); buildThemeEditor(containerOverride); toastr.success(`Theme duplicated as "${name.trim()}"`, EXT_DISPLAY);
-      });
-      profileRow.querySelector('#scp-theme-rename').addEventListener('click', async () => {
-          const val = sel.value; if (!val || val.startsWith('__preset__')) { toastr.info('Select a custom theme to rename.', EXT_DISPLAY); return; }
-          const newName = await showCustomDialog({ type: 'prompt', title: 'Rename Theme', message: 'Enter new name:', defaultValue: val });
-          if (!newName?.trim() || newName.trim() === val) return;
-          const s2 = getSettings(); s2.savedThemes[newName.trim()] = s2.savedThemes[val]; delete s2.savedThemes[val]; s2.activeThemeProfile = newName.trim(); saveSettings(); buildThemeEditor(containerOverride); toastr.success('Theme renamed.', EXT_DISPLAY);
-      });
-      profileRow.querySelector('#scp-theme-delete').addEventListener('click', async () => {
-          const val = sel.value; if (!val || val.startsWith('__preset__')) { toastr.info('Select a custom theme to delete.', EXT_DISPLAY); return; }
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Theme', message: `Delete "${val}"?` }); if (!ok) return;
-          const s2 = getSettings(); delete s2.savedThemes[val]; s2.activeThemeProfile = Object.keys(s2.savedThemes)[0] || '';
-          s2.customTheme = s2.activeThemeProfile ? { ...s2.savedThemes[s2.activeThemeProfile] } : { ...THEME_PRESETS.default };
-          saveSettings(); applyCustomTheme(s2.customTheme); buildThemeEditor(containerOverride); toastr.success('Deleted.', EXT_DISPLAY);
-      });
-      profileRow.querySelector('#scp-theme-export').addEventListener('click', () => {
-          const s2 = getSettings(); const val = sel.value;
-          const rawName = val.startsWith('__preset__') ? val.replace('__preset__', '') : (val || 'custom');
-          const blob = new Blob([JSON.stringify({ name: rawName, version: 1, theme: s2.customTheme }, null, 2)], { type: 'application/json' });
-          const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `st-copilot-theme-${rawName.replace(/[^a-z0-9]/gi, '_')}.json`; a.click(); URL.revokeObjectURL(a.href);
-      });
-      profileRow.querySelector('#scp-theme-import').addEventListener('click', () => {
-          const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.json';
-          inp.onchange = async () => {
-              const file = inp.files?.[0]; if (!file) return;
-              try {
-                  const data = JSON.parse(await file.text()); const imported = data.theme || data;
-                  if (typeof imported !== 'object' || Array.isArray(imported)) throw new Error('Invalid format');
-                  const themeName = (data.name && typeof data.name === 'string') ? data.name : file.name.replace(/\.json$/i, '');
-                  const s2 = getSettings(); s2.savedThemes[themeName] = { ...THEME_PRESETS.default, ...imported }; s2.activeThemeProfile = themeName; s2.customTheme = { ...s2.savedThemes[themeName] };
-                  saveSettings(); applyCustomTheme(s2.customTheme); buildThemeEditor(containerOverride); toastr.success(`Theme "${escHtml(themeName)}" imported.`, EXT_DISPLAY);
-              } catch (e) { toastr.error('Invalid theme file.', EXT_DISPLAY); }
-          };
-          inp.click();
-      });
-      const grid = document.createElement('div'); grid.className = 'scp-theme-var-grid';
-      const windowEl = document.getElementById('scp-window');
-      for (const def of THEME_VAR_DEFS) {
-          const item = document.createElement('div'); item.className = 'scp-theme-var-item';
-          const label = document.createElement('div'); label.className = 'scp-theme-var-label'; label.textContent = def.label;
-          const wrap = document.createElement('div'); wrap.className = 'scp-theme-var-wrap';
-          const isColorKey = _COLOR_KEYS.has(def.key); const isFontKey = def.key === 'font' || def.key === 'fontSize';
-          const preview = document.createElement('div'); preview.className = 'scp-theme-var-preview';
-          let curVal = s.customTheme?.[def.key] ?? '';
-          if (def.key === 'fontSize' && /^\d+$/.test(curVal)) curVal += 'px';
-          if (isColorKey) { preview.style.background = curVal; preview.style.display = curVal ? '' : 'none'; preview.classList.add('scp-color-clickable'); }
-          else { preview.style.display = 'none'; }
-          const input = document.createElement('input'); input.type = 'text'; input.className = 'scp-theme-var-input'; input.value = curVal; input.placeholder = def.hint; input.dataset.key = def.key;
-          const cssVar = THEME_CSS_MAP[def.key];
-          const getDefaultVal = () => {
-              const ss = getSettings();
-              if (ss.activeThemeProfile && ss.savedThemes?.[ss.activeThemeProfile]) return ss.savedThemes[ss.activeThemeProfile][def.key] ?? '';
-              const selEl = container.querySelector('#scp-theme-profile-select'); const selVal = selEl?.value || '';
-              if (selVal.startsWith('__preset__')) return (THEME_PRESETS[selVal.replace('__preset__', '')] || THEME_PRESETS.default)[def.key] ?? '';
-              return THEME_PRESETS.default[def.key] ?? '';
-          };
-          const resetBtn = document.createElement('button'); resetBtn.className = 'scp-theme-var-reset'; resetBtn.title = 'Reset to profile default'; resetBtn.textContent = '↺';
-          const updateResetState = val => { resetBtn.disabled = !val || val === getDefaultVal(); };
-          updateResetState(curVal);
-          let _fontDebounce = null;
-          const applyVal = val => {
-              const s2 = getSettings(); if (!s2.customTheme) s2.customTheme = {};
-              s2.customTheme[def.key] = val; saveSettings(); _markDirty('theme');
-              document.querySelectorAll(`input.scp-theme-var-input[data-key="${def.key}"]`).forEach(inp => { if (inp.value !== val) inp.value = val; });
-              if (isColorKey) {
-                  if (cssVar) [windowEl, document.getElementById('scp-lb-overlay'), document.getElementById('scp-diff-modal')].filter(Boolean).forEach(t => t.style.setProperty(cssVar, val));
-                  preview.style.background = val; preview.style.display = val ? '' : 'none';
-              } else if (isFontKey) {
-                  clearTimeout(_fontDebounce);
-                  _fontDebounce = setTimeout(() => {
-                      let fVal = val.trim(); if (def.key === 'fontSize' && /^\d+$/.test(fVal)) fVal += 'px';
-                      const targets = [windowEl, document.getElementById('scp-lb-overlay'), document.getElementById('scp-diff-modal'), document.getElementById('scp-settings-overlay'), document.getElementById('scp-picker-overlay')].filter(Boolean);
-                      targets.forEach(t => { if (fVal) { t.style.setProperty(cssVar, fVal); if (def.key === 'fontSize') t.style.fontSize = fVal; } else { t.style.removeProperty(cssVar); if (def.key === 'fontSize') t.style.fontSize = ''; } });
-                  }, 600);
-              } else {
-                  if (cssVar) [windowEl, document.getElementById('scp-lb-overlay'), document.getElementById('scp-diff-modal')].filter(Boolean).forEach(t => t.style.setProperty(cssVar, val));
-              }
-              updateResetState(val);
-          };
-          input.addEventListener('input', () => applyVal(input.value));
-          resetBtn.addEventListener('click', () => applyVal(getDefaultVal() || ''));
-          if (isColorKey) preview.addEventListener('click', () => showColorPicker(preview, input.value || '#7c6dfa', val => applyVal(val)));
-          wrap.appendChild(preview); wrap.appendChild(input); wrap.appendChild(resetBtn);
-          item.appendChild(label); item.appendChild(wrap); grid.appendChild(item);
-      }
-      container.appendChild(grid);
-  }
-
-  // ─── Settings Engine ──────────────────────────────────────────────────────────
-
-  function _syncReasoningQuickSelector() {
-      const q = document.getElementById('scp-reasoning-effort-quick');
-      if (!q) return;
-      const eff = getEffectiveSettings();
-      q.value = eff.reasoningEffort || 'follow_st';
-      q.classList.toggle('scp-overridden', 'reasoningEffort' in getSessionOverrides());
-  }
-
-  function _applyConnectionSourceVisibility(val) {
-      [['scp-profile-group', 'scp-custom-profile-group', 'scp-reasoning-budget-group'],
-       ['scp-sp-global-profile-group', 'scp-sp-custom-profile-group', 'scp-sp-reasoning-budget-group']].forEach(([pId, cId, bId]) => {
-          const pEl = document.getElementById(pId); const cEl = document.getElementById(cId); const bEl = document.getElementById(bId);
-          if (pEl) pEl.style.display = val === 'profile' ? '' : 'none';
-          if (cEl) cEl.style.display = val === 'custom' ? '' : 'none';
-          if (bEl) bEl.style.display = val === 'custom' ? '' : 'none';
-      });
-      if (val === 'profile') updateSPConnProfileList();
-  }
-
-  function _pruneMatchingOverrides() {
-      const s = getSettings(); const bucket = getChatBucket(); let changed = false;
-      
-      if (bucket && bucket.sessions) {
-          bucket.sessions.forEach(sess => {
-              if (!sess.overrides) return;
-              for (const key of Object.keys(sess.overrides)) {
-                  const globalVal = key.startsWith('charField_') ? (s.charEditFields || {})[key.replace('charField_', '')] !== false : s[key];
-                  const isEqual = typeof globalVal === 'boolean' ? sess.overrides[key] === globalVal : String(sess.overrides[key]) === String(globalVal);
-                  if (isEqual) { delete sess.overrides[key]; changed = true; }
-              }
-          });
-          if (changed) { saveSessionsToMetadata(); updateSessionOverrideIndicator(); }
-      }
-
-      let charChanged = false;
-      if (s.charMgrFieldOverrides) {
-          for (const charId of Object.keys(s.charMgrFieldOverrides)) {
-              const ovs = s.charMgrFieldOverrides[charId];
-              for (const key of Object.keys(ovs)) {
-                  const globalVal = (s.charEditFields || {})[key] !== false;
-                  if (ovs[key] === globalVal) {
-                      delete ovs[key];
-                      charChanged = true;
-                  }
-              }
-              if (Object.keys(ovs).length === 0) {
-                  delete s.charMgrFieldOverrides[charId];
-              }
-          }
-      }
-      if (charChanged) saveSettings();
-      
-      document.querySelectorAll('.scp-char-ov-row').forEach(row => {
-          if (typeof row._refreshOverride === 'function') row._refreshOverride();
-      });
-  }
-
-  function _readFromSettings(def) {
-      const s = getSettings();
-      return def.fromSetting ? def.fromSetting(s) : s[def.key];
-  }
-
-  function _writeToEl(el, def, val) {
-      if (!el) return;
-      if (def.type === 'checkbox') el.checked = !!val;
-      else el.value = val ?? '';
-  }
-
-  function _bindSetting(def) {
-      const stEl = def.stId ? document.getElementById(def.stId) : null;
-      const spEl = def.spId ? document.getElementById(def.spId) : null;
-      if (!stEl && !spEl) return;
-
-      const apply = raw => {
-          const val = def.toVal ? def.toVal(raw) : raw;
-          getSettings()[def.key] = val; saveSettings();
-          _markDirty('config'); _pruneMatchingOverrides();
-          if (def.onChange) def.onChange(val, getSettings());
-          if (def.updCtx) Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession()));
-      };
-
-      if (def.type === 'slider') {
-          const setDisplayVal = (valId, v) => { const el = document.getElementById(valId); if (el) el.textContent = def.valFmt ? def.valFmt(v) : String(v); };
-          stEl?.addEventListener('input', () => setDisplayVal(def.stValId, stEl.value));
-          spEl?.addEventListener('input', () => setDisplayVal(def.spValId, spEl.value));
-          stEl?.addEventListener('change', () => {
-              const v = def.toVal ? def.toVal(stEl.value) : stEl.value;
-              _writeToEl(spEl, def, v); setDisplayVal(def.stValId, v); setDisplayVal(def.spValId, v); apply(stEl.value);
-          });
-          spEl?.addEventListener('change', () => {
-              const v = def.toVal ? def.toVal(spEl.value) : spEl.value;
-              _writeToEl(stEl, def, v); setDisplayVal(def.stValId, v); setDisplayVal(def.spValId, v); apply(spEl.value);
-          });
-      } else {
-          const ev = (def.type === 'input' || def.type === 'textarea') ? 'input' : 'change';
-          stEl?.addEventListener(ev, () => { const raw = def.type === 'checkbox' ? stEl.checked : stEl.value; _writeToEl(spEl, def, raw); apply(raw); });
-          spEl?.addEventListener(ev, () => { const raw = def.type === 'checkbox' ? spEl.checked : spEl.value; _writeToEl(stEl, def, raw); apply(raw); });
-      }
-  }
-
-  function _bindCeField(ceDef) {
-      const stEl = document.getElementById(ceDef.stId);
-      const spEl = document.getElementById(ceDef.spId);
-      const apply = val => {
-          const s = getSettings(); if (!s.charEditFields) s.charEditFields = {};
-          s.charEditFields[ceDef.fk] = val; saveSettings(); _markDirty('config'); _pruneMatchingOverrides();
-          Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession()));
-          if (ceDef.altGreetingPicker) {
-              ['scp-ce-alt-greetings-picker', 'scp-sp-ce-alt-greetings-picker'].forEach(id => { const el = document.getElementById(id); if (el) el.style.display = val ? '' : 'none'; });
-              Promise.resolve().then(function () { return featureCharacterUi; }).then(m => m.refreshAltGreetingsPickers());
-          }
-      };
-      stEl?.addEventListener('change', () => { if (spEl) spEl.checked = stEl.checked; apply(stEl.checked); });
-      spEl?.addEventListener('change', () => { if (stEl) stEl.checked = spEl.checked; apply(spEl.checked); });
-  }
-
-  function _bindAllSettings() {
-      _SETTINGS_DEF.forEach(_bindSetting);
-      _CE_FIELDS_DEF.forEach(_bindCeField);
-  }
-
-  function _syncOvToGlobal(key, newVal) {
-      const s = getSettings();
-      const globalVal = key.startsWith('charField_') ? (s.charEditFields || {})[key.replace('charField_', '')] !== false : s[key];
-      const isDefault = (newVal === undefined || newVal === null) ? true
-          : (typeof globalVal === 'boolean' ? newVal === globalVal : String(newVal) === String(globalVal));
-      setSessionOverride(key, isDefault ? undefined : newVal);
-      updateSPOverrideIndicators();
-      Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession()));
-  }
-
-  function _resetOvElToEffective(key) {
-      const eff = getEffectiveSettings();
-      (_OV_EL_MAP[key] || []).forEach(id => {
-          const el = document.getElementById(id); if (!el) return;
-          if (id.endsWith('-depth-val') || (id.endsWith('-val') && !id.endsWith('slider'))) {
-              el.textContent = eff.contextDepth ?? 15; return;
-          }
-          if (el.type === 'checkbox') {
-              el.checked = key.startsWith('charField_') ? (getSettings().charEditFields || {})[key.replace('charField_', '')] !== false : !!eff[key];
-          } else if (el.type === 'range') {
-              el.value = eff[key] ?? 15;
-          } else {
-              el.value = eff[key] ?? '';
-          }
-      });
-      if (key === 'connectionSource') {
-          const val = eff.connectionSource ?? 'default';
-          const pg = document.getElementById('scp-sp-ov-profile-group'); const cg = document.getElementById('scp-sp-ov-custom-profile-group');
-          if (pg) pg.style.display = val === 'profile' ? '' : 'none';
-          if (cg) cg.style.display = val === 'custom' ? '' : 'none';
-      }
-      if (key === 'forceStreaming') {
-          const val = eff.forceStreaming === true ? 'on' : (eff.forceStreaming === false ? 'auto' : (eff.forceStreaming || 'auto'));
-          document.querySelectorAll('.scp-ov-stream-btn').forEach(b => {
-              const active = b.dataset.stream === val; b.classList.toggle('active', active);
-              b.style.color = active ? 'var(--scp-accent)' : ''; b.style.borderColor = active ? 'var(--scp-accent-dim)' : ''; b.style.background = active ? 'var(--scp-accent-bg)' : '';
-          });
-      }
-  }
-
-  // ─── UI Sync ──────────────────────────────────────────────────────────────────
-
-  function syncOverlayUI(key, val) {
-      const def = _SETTINGS_DEF.find(d => d.key === key);
-      if (def?.spId) {
-          _writeToEl(document.getElementById(def.spId), def, val);
-          if (def.type === 'slider' && def.spValId) { const el = document.getElementById(def.spValId); if (el) el.textContent = def.valFmt ? def.valFmt(val) : String(val ?? ''); }
-      }
-      if (key === 'forceStreaming') {
-          const sv = val === true ? 'on' : (val === false ? 'auto' : (val || 'auto'));
-          document.querySelectorAll('.scp-stream-btn:not(.scp-ov-stream-btn)').forEach(b => b.classList.toggle('active', b.dataset.stream === sv));
-          if (!('forceStreaming' in getSessionOverrides())) document.querySelectorAll('.scp-ov-stream-btn').forEach(b => b.classList.toggle('active', b.dataset.stream === sv));
-          return;
-      }
-      if (key === 'connectionSource') { _applyConnectionSourceVisibility(val); return; }
-      if (key === 'contextDepth') { const dv = document.getElementById('scp-sp-depth-val'); if (dv) dv.textContent = val ?? 15; }
-      if (key in getSessionOverrides()) return;
-      if (key.startsWith('charField_')) {
-          const ceDef = _CE_FIELDS_DEF.find(d => d.fk === key.replace('charField_', ''));
-          if (ceDef) { const el = document.getElementById(ceDef.ovId); if (el) el.checked = !!val; }
-          return;
-      }
-      if (_OV_EL_MAP[key]) _resetOvElToEffective(key);
-  }
-
-  function updateSettingsUI() {
-      const s = getSettings();
-      for (const def of _SETTINGS_DEF) {
-          const val = _readFromSettings(def);
-          if (def.stId) _writeToEl(document.getElementById(def.stId), def, val);
-          if (def.spId) _writeToEl(document.getElementById(def.spId), def, val);
-          if (def.type === 'slider') {
-              const fmt = def.valFmt ? def.valFmt(val) : String(val ?? '');
-              [def.stValId, def.spValId].forEach(id => { if (!id) return; const el = document.getElementById(id); if (el) el.textContent = fmt; });
-          }
-      }
-      for (const ceDef of _CE_FIELDS_DEF) {
-          const val = (s.charEditFields || {})[ceDef.fk] !== false;
-          if (ceDef.stId) { const el = document.getElementById(ceDef.stId); if (el) el.checked = val; }
-          if (ceDef.spId) { const el = document.getElementById(ceDef.spId); if (el) el.checked = val; }
-      }
-      const fsVal = s.forceStreaming === true ? 'on' : (s.forceStreaming === false ? 'auto' : (s.forceStreaming || 'auto'));
-      document.querySelectorAll('#scp-st-stream-auto, #scp-st-stream-on, #scp-st-stream-off').forEach(b => {
-          const active = b.dataset.stream === fsVal; b.classList.toggle('active', active);
-          b.style.color = active ? 'var(--SmartThemeQuoteColor,#a99bfb)' : ''; b.style.borderColor = active ? 'rgba(124,109,250,0.5)' : ''; b.style.background = active ? 'rgba(124,109,250,0.12)' : '';
-      });
-      _applyConnectionSourceVisibility(s.connectionSource ?? 'default');
-      _syncReasoningQuickSelector();
-      const agPicker = document.getElementById('scp-ce-alt-greetings-picker');
-      if (agPicker) agPicker.style.display = s.charEditFields?.alternate_greetings ? '' : 'none';
-      refreshProfilesDropdown(); buildThemeEditor();
-      Promise.resolve().then(function () { return uiWindow; }).then(m => m._setupBgUpload('scp-bg-upload-btn', 'scp-bg-url', () => _syncBgToOverlay()));
-      Promise.resolve().then(function () { return uiWidgets; }).then(m => m.buildSoundSettingsUI(document.getElementById('scp-sound-settings')));
-      Promise.resolve().then(function () { return featureCharacterUi; }).then(m => m.refreshAltGreetingsPickers());
-  }
-
-  function syncSPFromSettings() {
-      const s = getSettings(); const ov = getSessionOverrides(); const eff = getEffectiveSettings();
-      Promise.resolve().then(function () { return uiChat; }).then(m => { if (m.updateDepthSlidersMax) m.updateDepthSlidersMax(); });
-
-      for (const def of _SETTINGS_DEF) {
-          if (!def.spId) continue;
-          const val = _readFromSettings(def);
-          _writeToEl(document.getElementById(def.spId), def, val);
-          if (def.type === 'slider' && def.spValId) { const el = document.getElementById(def.spValId); if (el) el.textContent = def.valFmt ? def.valFmt(val) : String(val ?? ''); }
-      }
-      for (const ceDef of _CE_FIELDS_DEF) {
-          const val = (s.charEditFields || {})[ceDef.fk] !== false;
-          const el = document.getElementById(ceDef.spId); if (el) el.checked = val;
-      }
-
-      const streamVal = s.forceStreaming === true ? 'on' : (s.forceStreaming === false ? 'auto' : (s.forceStreaming || 'auto'));
-      document.querySelectorAll('.scp-stream-btn:not(.scp-ov-stream-btn)').forEach(b => { b.classList.toggle('active', b.dataset.stream === streamVal); b.style.color = ''; b.style.borderColor = ''; b.style.background = ''; });
-      _applyConnectionSourceVisibility(s.connectionSource ?? 'default');
-      refreshSPProfilesDropdown(); updateSPConnProfileList();
-
-      // ── Session Override UI ──
-      const g  = (id, val) => { const el = document.getElementById(id); if (el) el.value = val ?? ''; };
-      const gC = (id, val) => { const el = document.getElementById(id); if (el) el.checked = !!val; };
-
-      const ovDs = document.getElementById('scp-sp-ov-depth-slider'); const ovDv = document.getElementById('scp-sp-ov-depth-val');
-      if (ovDs) ovDs.value = eff.contextDepth ?? 15; if (ovDv) ovDv.textContent = eff.contextDepth ?? 15;
-
-      g('scp-sp-ov-conn-source', eff.connectionSource ?? 'default');
-      const ovPg = document.getElementById('scp-sp-ov-profile-group'); const ovCus = document.getElementById('scp-sp-ov-custom-profile-group');
-      if (ovPg) ovPg.style.display = eff.connectionSource === 'profile' ? '' : 'none';
-      if (ovCus) ovCus.style.display = eff.connectionSource === 'custom' ? '' : 'none';
-      g('scp-sp-ov-conn-profile', eff.connectionProfileId ?? '');
-      g('scp-sp-ov-reasoning-effort', eff.reasoningEffort || 'follow_st');
-
-      const ovi = (id, key) => { const el = document.getElementById(id); if (el) el.value = key in ov ? (ov[key] ?? '') : ''; };
-      ovi('scp-sp-ov-custom-url', 'customUrl'); ovi('scp-sp-ov-custom-key', 'customKey'); ovi('scp-sp-ov-custom-model', 'customModel');
-      ovi('scp-sp-ov-max-tokens', 'maxTokens'); ovi('scp-sp-ov-history-limit', 'localHistoryLimit');
-      ovi('scp-sp-ov-reasoning-trim', 'reasoningTrimStrings'); ovi('scp-sp-ov-sysprompt', 'systemPrompt');
-      ovi('scp-sp-ov-char-edit-prompt', 'charEditPrompt'); ovi('scp-sp-ov-lb-manage-prompt', 'lorebookManagePrompt'); ovi('scp-sp-ov-chat-edit-prompt', 'chatEditPrompt');
-
-      gC('scp-sp-ov-include-sysprompt', eff.includeSystemPrompt); gC('scp-sp-ov-include-persona', eff.includeUserPersonality);
-      gC('scp-sp-ov-include-alt-swipes', eff.includeAlternateSwipes); gC('scp-sp-ov-include-active-preset', eff.includeActivePreset); gC('scp-sp-ov-apply-regex', eff.applyRegexToContext);
-      gC('scp-sp-ov-char-edit-enabled',  'charEditAIEnabled'        in ov ? ov.charEditAIEnabled        : s.charEditAIEnabled);
-      gC('scp-sp-ov-lb-ai-enabled',      'lorebookAIManageEnabled'  in ov ? ov.lorebookAIManageEnabled  : s.lorebookAIManageEnabled);
-      gC('scp-sp-ov-chat-edit-enabled',  'chatEditAIEnabled'        in ov ? ov.chatEditAIEnabled        : s.chatEditAIEnabled);
-      gC('scp-sp-ov-lb-auto-kw',         'lorebookAutoKeyword'      in ov ? ov.lorebookAutoKeyword      : s.lorebookAutoKeyword);
-
-      const ovStreamVal = eff.forceStreaming === true ? 'on' : (eff.forceStreaming === false ? 'auto' : (eff.forceStreaming || 'auto'));
-      document.querySelectorAll('.scp-ov-stream-btn').forEach(b => {
-          const active = b.dataset.stream === ovStreamVal; b.classList.toggle('active', active);
-          b.style.color = active ? 'var(--scp-accent)' : ''; b.style.borderColor = active ? 'var(--scp-accent-dim)' : ''; b.style.background = active ? 'var(--scp-accent-bg)' : '';
-      });
-      for (const ceDef of _CE_FIELDS_DEF) {
-          const ovKey = 'charField_' + ceDef.fk;
-          const val = ovKey in ov ? !!ov[ovKey] : (s.charEditFields || {})[ceDef.fk] !== false;
-          const el = document.getElementById(ceDef.ovId); if (el) el.checked = val;
-      }
-      const altGrOvEl = document.getElementById('scp-sp-ov-ce-alt-greetings');
-      if (altGrOvEl) {
-          const picker = document.getElementById('scp-sp-ov-ce-alt-greetings-picker');
-          if (picker) picker.style.display = altGrOvEl.checked ? '' : 'none';
-          Promise.resolve().then(function () { return featureCharacterUi; }).then(m => m.refreshAltGreetingsPickers());
-      }
-      updateSPOverrideIndicators();
-      _syncReasoningQuickSelector();
-      buildThemeEditor(document.getElementById('scp-sp-theme-section'));
-      buildBackgroundSettingsUI(document.getElementById('scp-sp-bg-settings'));
-      Promise.resolve().then(function () { return featureMemory; }).then(m => m.updateMemoryDot());
-  }
-
-  const _revealedOverrideKeys = new Set();
-
-  function _refreshActiveOverrideRows() {
-      const ov = getSessionOverrides();
-      const activeKeys = new Set([...Object.keys(ov), ..._revealedOverrideKeys]);
-      if (activeKeys.has('connectionSource')) {
-          const eff = getEffectiveSettings();
-          if (eff.connectionSource === 'profile') activeKeys.add('connectionProfileId');
-          if (eff.connectionSource === 'custom') {
-              activeKeys.add('customUrl');
-              activeKeys.add('customKey');
-              activeKeys.add('customModel');
-          }
-      }
-
-      let visibleCount = 0;
-      document.querySelectorAll('#scp-sp-ov-active-container .scp-ov-item[data-ov-row]').forEach(row => {
-          const rowKeys = String(row.dataset.ovRow || '').split(',').map(s => s.trim()).filter(Boolean);
-          const show = rowKeys.some(k => activeKeys.has(k));
-          row.style.display = show ? '' : 'none';
-          if (show) visibleCount++;
-      });
-
-      const emptyEl = document.getElementById('scp-sp-ov-empty');
-      if (emptyEl) emptyEl.style.display = visibleCount === 0 ? '' : 'none';
-  }
-
-  function updateSPOverrideIndicators() {
-      const ov = getSessionOverrides();
-      document.querySelectorAll('.scp-sp-ov-label[data-ovkey]').forEach(l => l.classList.toggle('has-override', l.dataset.ovkey in ov));
-      document.querySelectorAll('.scp-sp-ov-clear[data-ovkey]').forEach(btn => {
-          const active = btn.dataset.ovkey in ov; btn.classList.toggle('active', active); btn.disabled = !active;
-      });
-      _refreshActiveOverrideRows();
-  }
-
-  function updateSessionOverrideIndicator() {
-      const has = hasSessionOverrides();
-      const dot = document.getElementById('scp-sp-override-dot'); if (dot) dot.style.display = has ? '' : 'none';
-      const gearDot = document.getElementById('scp-gear-ov-dot'); if (gearDot) gearDot.style.display = has ? '' : 'none';
-      document.getElementById('scp-ext-settings-btn')?.classList.toggle('scp-has-overrides', has);
-      updateSPOverrideIndicators();
-      _syncReasoningQuickSelector();
-      const info = document.getElementById('scp-sp-footer-info');
-      if (info) { const count = Object.keys(getSessionOverrides()).length; info.textContent = count ? `${count} session override${count !== 1 ? 's' : ''} active` : ''; }
-      const ov = getSessionOverrides(); const hasDepthOv = 'contextDepth' in ov;
-      document.getElementById('scp-depth-slider')?.classList.toggle('scp-slider-overridden', hasDepthOv);
-      document.getElementById('scp-depth-val')?.classList.toggle('scp-depth-val-overridden', hasDepthOv);
-  }
-
-  // ─── Panel Open/Close ─────────────────────────────────────────────────────────
-
-  function openSettingsPanel(initialTab = 'general') {
-      const overlay = document.getElementById('scp-settings-overlay'); if (!overlay) return;
-      _revealedOverrideKeys.clear();
-      Promise.resolve().then(function () { return uiWindow; }).then(m => m.applyCustomTheme(getSettings().customTheme || THEME_PRESETS.default));
-      syncSPFromSettings(); buildThemeEditor(document.getElementById('scp-sp-theme-section')); _updateDirtyDots();
-      Promise.resolve().then(function () { return uiWidgets; }).then(mod => {
-          mod.buildSoundSettingsUI(document.getElementById('scp-sp-sound-settings'));
-          buildQPSettingsUI(document.getElementById('scp-sp-qp-container'));
-          mod.buildQPSetManager(document.getElementById('scp-sp-qp-set-manager'), () => buildQPSettingsUI(document.getElementById('scp-sp-qp-container')));
-          const mkPresetMgr = (containerId, getTextId, dictKey) => mod.buildPromptPresetManager(
-              document.getElementById(containerId),
-              () => document.getElementById(getTextId)?.value || '',
-              text => { const ta = document.getElementById(getTextId); if (ta) { ta.value = text; ta.dispatchEvent(new Event('input', { bubbles: true })); } },
-              dictKey
-          );
-          mkPresetMgr('scp-sp-prompt-preset-manager',      'scp-sp-ov-sysprompt',       undefined);
-          mkPresetMgr('scp-sp-ov-char-preset-manager',     'scp-sp-ov-char-edit-prompt', 'charEditPromptPresets');
-          mkPresetMgr('scp-sp-ov-lb-preset-manager',       'scp-sp-ov-lb-manage-prompt', 'lbEditPromptPresets');
-          mkPresetMgr('scp-sp-ov-chat-preset-manager',     'scp-sp-ov-chat-edit-prompt', 'chatEditPromptPresets');
-      }).catch(() => {});
-      Promise.resolve().then(function () { return featureCharacterUi; }).then(m => m.refreshAltGreetingsPickers());
-
-      const searchInp = document.getElementById('scp-sp-search');
-      if (searchInp) { searchInp.value = ''; _applySettingsSearch(''); }
-
-      const targetTab = initialTab === 'global' ? 'general' : (initialTab || 'general');
-      overlay.style.display = 'flex'; updateSessionOverrideIndicator();
-      bringWindowToFront();
-      Promise.resolve().then(function () { return featureMemory; }).then(m => m.updateMemoryDot());
-      overlay.querySelectorAll('.scp-sp-tab').forEach(t => t.classList.toggle('active', t.dataset.sptab === targetTab));
-      overlay.querySelectorAll('.scp-sp-tab-pane').forEach(p => { p.style.display = p.id === `scp-sp-pane-${targetTab}` ? '' : 'none'; });
-      if (targetTab === 'memory') Promise.resolve().then(function () { return featureMemory; }).then(m => m.setupMemorySettingsUI());
-      if (targetTab === 'tools') Promise.resolve().then(function () { return featureToolsUi; }).then(m => m.setupToolsSettingsUI());
-      if (targetTab === 'stats') Promise.resolve().then(function () { return featureStats; }).then(m => { const c = document.getElementById('scp-sp-stats-container'); if (c) m.renderStatsPane(c); });
-  }
-
-  function _applySettingsSearch(query) {
-      const overlay = document.getElementById('scp-settings-overlay');
-      const body = document.getElementById('scp-sp-body');
-      const emptyEl = document.getElementById('scp-sp-search-empty');
-      const clearBtn = document.getElementById('scp-sp-search-clear');
-      if (!overlay || !body) return;
-
-      const q = String(query || '').trim().toLowerCase();
-      if (clearBtn) clearBtn.style.display = q ? '' : 'none';
-
-      const panes = Array.from(overlay.querySelectorAll('.scp-sp-tab-pane'));
-      if (!q) {
-          body.classList.remove('scp-sp-searching');
-          if (emptyEl) emptyEl.style.display = 'none';
-          const activeTab = overlay.querySelector('.scp-sp-tab.active')?.dataset.sptab || 'general';
-          panes.forEach(p => {
-              p.style.display = p.id === `scp-sp-pane-${activeTab}` ? '' : 'none';
-              p.querySelectorAll('.scp-sp-group').forEach(g => { g.style.display = ''; });
-              p.querySelectorAll('.scp-prompt-drawer').forEach(d => { d.style.display = ''; });
-          });
-          _refreshActiveOverrideRows();
-          return;
-      }
-
-      body.classList.add('scp-sp-searching');
-      let matchedGroups = 0;
-
-      panes.forEach(p => {
-          if (p.id === 'scp-sp-pane-stats' || p.id === 'scp-sp-pane-session') {
-              p.style.display = 'none';
-              return;
-          }
-          const groups = Array.from(p.querySelectorAll('.scp-sp-group'));
-          let paneHits = 0;
-          groups.forEach(g => {
-              const hay = `${p.dataset.catLabel || ''} ${g.textContent || ''}`.toLowerCase();
-              const hit = hay.includes(q);
-              g.style.display = hit ? '' : 'none';
-              if (hit) {
-                  paneHits++;
-                  matchedGroups++;
-              }
-          });
-          p.style.display = paneHits > 0 ? '' : 'none';
-      });
-
-      if (emptyEl) emptyEl.style.display = matchedGroups === 0 ? '' : 'none';
-  }
-
-  function closeSettingsPanel() {
-      const overlay = document.getElementById('scp-settings-overlay'); if (overlay) overlay.style.display = 'none';
-  }
-
-  // ─── Background Sync Helper ───────────────────────────────────────────────────
-
-  function _syncBgToOverlay() {
-      const s = getSettings(); const bgId = s.windowBg || 'none';
-      ['scp-sp-bg-type', 'scp-bg-type'].forEach(id => { const el = document.getElementById(id); if (el) el.value = bgId; });
-      const dim = s.windowBgDim ?? 50;
-      ['scp-sp-bg-dim', 'scp-bg-dim'].forEach(id => { const el = document.getElementById(id); if (el) el.value = dim; });
-      ['scp-sp-bg-dim-val', 'scp-bg-dim-val'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = `${dim}%`; });
-  }
-
-  // ─── Main Setup Functions ─────────────────────────────────────────────────────
-
-  function setupSettingsHandlers() {
-      _bindAllSettings();
-
-      // ── forceStreaming button group ──
-      document.querySelectorAll('#scp-st-stream-auto, #scp-st-stream-on, #scp-st-stream-off').forEach(btn => {
-          btn.addEventListener('click', () => {
-              const val = btn.dataset.stream; getSettings().forceStreaming = val; saveSettings();
-              syncOverlayUI('forceStreaming', val); _markDirty('config');
-          });
-      });
-
-      // ── Reset buttons ──
-      const _resetPrompt = async (key, defaultVal, stId, spId, label) => {
-          const ok = await showCustomDialog({ type: 'confirm', title: `Reset ${label}`, message: `Reset to default?` }); if (!ok) return;
-          getSettings()[key] = '';
-          saveSettings(); _markDirty('config');
-          const displayVal = defaultVal;
-          [stId, spId].forEach(id => { const el = document.getElementById(id); if (el) el.value = displayVal; });
-          Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession()));
-          toastr.success(`${label} reset.`, EXT_DISPLAY);
-      };
-      document.getElementById('scp-reset-prompt')?.addEventListener('click', () => _resetPrompt('systemPrompt', DEFAULT_SYSTEM_PROMPT, 'scp-sysprompt', 'scp-sp-sysprompt', 'System Prompt'));
-      ['scp-reset-card-guide-prompt', 'scp-sp-reset-card-guide-prompt'].forEach(btnId => document.getElementById(btnId)?.addEventListener('click', async () => {
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Card Craft Guide', message: 'Reset to built-in default?' }); if (!ok) return;
-          getSettings().cardGuidePrompt = ''; saveSettings(); _markDirty('config');
-          ['scp-card-guide-prompt', 'scp-sp-card-guide-prompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_CARD_GUIDE_PROMPT.trim(); });
-          Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession())); toastr.success('Card craft guide reset.', EXT_DISPLAY);
-      }));
-      document.getElementById('scp-reset-char-edit-prompt')?.addEventListener('click', async () => {
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Char Edit Prompt', message: 'Reset to built-in default?' }); if (!ok) return;
-          getSettings().charEditPrompt = ''; saveSettings(); _markDirty('config');
-          ['scp-char-edit-prompt', 'scp-sp-char-edit-prompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_CHAR_EDIT_DIRECTIVE.trim(); });
-          Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession())); toastr.success('Char edit prompt reset.', EXT_DISPLAY);
-      });
-      document.getElementById('scp-reset-lb-prompt')?.addEventListener('click', async () => {
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Lorebook Prompt', message: 'Reset to default?' }); if (!ok) return;
-          getSettings().lorebookManagePrompt = ''; saveSettings();
-          ['scp-lb-manage-prompt', 'scp-sp-lb-manage-prompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_LB_MANAGE_PROMPT; });
-          toastr.success('Lorebook prompt reset.', EXT_DISPLAY);
-      });
-      document.getElementById('scp-reset-memory-prompt')?.addEventListener('click', async () => {
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Prompt', message: 'Reset memory prompt to default?' }); if (!ok) return;
-          getSettings().memoryManagePrompt = ''; saveSettings();
-          ['scp-memory-prompt', 'scp-sp-memory-prompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_MEMORY_PROMPT; });
-          Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession())); toastr.success('Prompt reset.', EXT_DISPLAY);
-      });
-
-      // ── Profile management (ST drawer) ──
-      document.getElementById('scp-profile-select')?.addEventListener('change', async () => {
-          const sel = document.getElementById('scp-profile-select'); const name = sel.value;
-          if (isConfigProfileDirty()) {
-              const ok = await showCustomDialog({ type: 'confirm', title: 'Unsaved Configuration', message: 'You have unsaved changes. Switch anyway?' });
-              if (!ok) { sel.value = getSettings().activeProfile || ''; return; }
-          }
-          if (name) loadProfile(name); updateBindingSection();
-      });
-      document.getElementById('scp-profile-save')?.addEventListener('click', async () => {
-          const sel = document.getElementById('scp-profile-select'); let name = sel?.value;
-          if (!name) { name = await showCustomDialog({ type: 'prompt', title: 'Save Configuration', message: 'Enter a name for this configuration:', placeholder: 'My Config' }); if (!name?.trim()) return; name = name.trim(); }
-          saveProfile(name); refreshProfilesDropdown(); if (sel) sel.value = name;
-          updateBindingSection(); toastr.success(`Saved "${name}"`, EXT_DISPLAY); _clearDirty('config');
-      });
-      document.getElementById('scp-profile-create-new')?.addEventListener('click', async () => {
-          const name = await showCustomDialog({ type: 'prompt', title: 'New Configuration', message: 'Enter a name for the new default profile:', placeholder: 'New Config' }); if (!name?.trim()) return;
-          const n = name.trim(); const s = getSettings();
-          s.profiles[n] = { systemPrompt: DEFAULT_SYSTEM_PROMPT, includeSystemPrompt: true, includeAuthorsNote: true, includeCharacterCard: true, includeUserPersonality: true, contextDepth: 15, localHistoryLimit: 50, connectionSource: 'default', connectionProfileId: '', maxTokens: 8200 };
-          saveSettings(); refreshProfilesDropdown(); loadProfile(n);
-          const sel = document.getElementById('scp-profile-select'); if (sel) sel.value = n;
-          updateBindingSection(); toastr.success(`Created "${n}"`, EXT_DISPLAY);
-      });
-      document.getElementById('scp-profile-duplicate')?.addEventListener('click', async () => {
-          const sel = document.getElementById('scp-profile-select'); if (!sel?.value) return toastr.info('No configuration selected.', EXT_DISPLAY);
-          const newName = await showCustomDialog({ type: 'prompt', title: 'Duplicate Configuration', message: 'Name for the new profile:', defaultValue: sel.value + ' (Copy)' }); if (!newName?.trim()) return;
-          const n = newName.trim(); const s = getSettings(); const p = s.profiles[sel.value]; if (!p) return;
-          s.profiles[n] = JSON.parse(JSON.stringify(p)); saveSettings(); refreshProfilesDropdown(); refreshSPProfilesDropdown(); loadProfile(n);
-          const newSel = document.getElementById('scp-profile-select'); if (newSel) newSel.value = n;
-          updateBindingSection(); toastr.success(`Duplicated as "${n}"`, EXT_DISPLAY);
-      });
-      document.getElementById('scp-profile-rename')?.addEventListener('click', async () => {
-          const sel = document.getElementById('scp-profile-select'); if (!sel?.value) return toastr.info('No configuration selected.', EXT_DISPLAY);
-          const newName = await showCustomDialog({ type: 'prompt', title: 'Rename Configuration', message: 'New name:', defaultValue: sel.value }); if (!newName?.trim() || newName.trim() === sel.value) return;
-          const s = getSettings(); const p = s.profiles[sel.value]; if (!p) return;
-          s.profiles[newName.trim()] = p; delete s.profiles[sel.value];
-          if (s.activeProfile === sel.value) s.activeProfile = newName.trim();
-          for (const k in s.profileBindings) { if (s.profileBindings[k] === sel.value) s.profileBindings[k] = newName.trim(); }
-          saveSettings(); refreshProfilesDropdown();
-          const newSel = document.getElementById('scp-profile-select'); if (newSel) newSel.value = newName.trim();
-          updateBindingSection(); toastr.success('Renamed.', EXT_DISPLAY);
-      });
-      document.getElementById('scp-profile-delete')?.addEventListener('click', async () => {
-          const sel = document.getElementById('scp-profile-select'); if (!sel?.value) return;
-          const s = getSettings(); if (Object.keys(s.profiles).length <= 1) { toastr.warning('Cannot delete the last remaining configuration profile.', EXT_DISPLAY); return; }
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Configuration', message: `Delete "${sel.value}"?` }); if (!ok) return;
-          deleteProfile(sel.value); refreshProfilesDropdown(); updateBindingSection(); toastr.success('Deleted.', EXT_DISPLAY);
-      });
-      document.getElementById('scp-bind-char')?.addEventListener('click', () => {
-          const sel = document.getElementById('scp-profile-select'); if (!sel?.value) return;
-          const s = getSettings(); const { charId } = getBindingKey(); const key = `char_${charId}`;
-          if (s.profileBindings[key] === sel.value) delete s.profileBindings[key]; else s.profileBindings[key] = sel.value;
-          _dbgAdd(s.profileBindings[key] ? 'PROFILE_BIND' : 'PROFILE_UNBIND', { target: 'char', profile: sel.value }); saveSettings(); updateBindingSection();
-      });
-      document.getElementById('scp-bind-chat')?.addEventListener('click', () => {
-          const sel = document.getElementById('scp-profile-select'); if (!sel?.value) return;
-          const s = getSettings(); const { charId, chatId } = getBindingKey(); const key = `chat_${charId}_${chatId}`;
-          if (s.profileBindings[key] === sel.value) delete s.profileBindings[key]; else s.profileBindings[key] = sel.value;
-          _dbgAdd(s.profileBindings[key] ? 'PROFILE_BIND' : 'PROFILE_UNBIND', { target: 'chat', profile: sel.value }); saveSettings(); updateBindingSection();
-      });
-
-      // ── Misc buttons ──
-      document.getElementById('scp-open-window')?.addEventListener('click', () => Promise.resolve().then(function () { return uiWindow; }).then(m => m.showWindow()));
-      document.getElementById('scp-open-full-settings')?.addEventListener('click', () => openSettingsPanel('general'));
-      document.getElementById('scp-download-debug')?.addEventListener('click', () => Promise.resolve().then(function () { return utilDebug; }).then(m => m.dbgDownload()));
-      document.getElementById('scp-open-memory-settings')?.addEventListener('click', () => openSettingsPanel('memory'));
-      document.getElementById('scp-open-tools-settings')?.addEventListener('click', () => openSettingsPanel('tools'));
-      document.getElementById('scp-clear-sessions')?.addEventListener('click', async () => {
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Clear All Sessions', message: 'Delete ALL Copilot sessions? This cannot be undone.', delayConfirm: 3 }); if (!ok) return;
-          const { charId, chatId } = getBindingKey();
-          _dbgAdd('SESSION_CLEAR_REQUESTED', { source: 'st-drawer', charId, chatId });
-          getSettings().sessions = {}; saveSettings();
-          try {
-              await initChatBucket({ forceReset: true });
-              _dbgAdd('SESSION_CLEAR_DONE', { source: 'st-drawer', charId, chatId });
-          } catch (e) {
-              _dbgAdd('SESSION_CLEAR_FAILED', { source: 'st-drawer', charId, chatId, error: e?.message || String(e), stack: e?.stack });
-              toastr.error(`Failed to clear sessions: ${e.message}`, EXT_DISPLAY);
-              return;
-          }
-          Promise.resolve().then(function () { return uiChat; }).then(m => m.onChatChanged());
-          toastr.success('Sessions cleared.', EXT_DISPLAY);
-      });
-
-      // ── Background (ST) ──
-      buildBackgroundSettingsUI(document.getElementById('scp-bg-settings'));
-      Promise.resolve().then(function () { return uiWindow; }).then(m => m._setupBgUpload('scp-bg-upload-btn', 'scp-bg-url', () => _syncBgToOverlay()));
-
-      refreshProfilesDropdown();
-  }
-
-  function setupSettingsPanelListeners() {
-      const overlay = document.getElementById('scp-settings-overlay'); if (!overlay) return;
-
-      document.getElementById('scp-sp-close')?.addEventListener('click', () => closeSettingsPanel());
-      let _spMD = null;
-      overlay.addEventListener('mousedown', e => { _spMD = e.target; });
-      overlay.addEventListener('click', e => { if (e.target === overlay && _spMD === overlay) closeSettingsPanel(); });
-
-      // ── Instant Search across all settings categories ──
-      const searchInp = document.getElementById('scp-sp-search');
-      const searchClear = document.getElementById('scp-sp-search-clear');
-      searchInp?.addEventListener('input', () => _applySettingsSearch(searchInp.value));
-      searchClear?.addEventListener('click', () => {
-          if (searchInp) searchInp.value = '';
-          _applySettingsSearch('');
-          searchInp?.focus();
-      });
-
-      // ── + Add Override picker in Session tab ──
-      document.getElementById('scp-sp-add-override-select')?.addEventListener('change', (e) => {
-          const key = e.target.value;
-          if (!key) return;
-          _revealedOverrideKeys.add(key);
-          if (key === 'customUrl') {
-              _revealedOverrideKeys.add('customKey');
-              _revealedOverrideKeys.add('customModel');
-          }
-          _refreshActiveOverrideRows();
-          e.target.value = '';
-          const targetRow = document.querySelector(`#scp-sp-ov-active-container .scp-ov-item[data-ov-row*="${key}"]`);
-          const focusable = targetRow?.querySelector('input, select, textarea, button');
-          if (focusable) focusable.focus();
-      });
-
-      // ── Tab switching ──
-      overlay.querySelectorAll('.scp-sp-tab').forEach(tab => {
-          tab.addEventListener('click', () => {
-              if (searchInp && searchInp.value) {
-                  searchInp.value = '';
-                  _applySettingsSearch('');
-              }
-              overlay.querySelectorAll('.scp-sp-tab').forEach(t => t.classList.remove('active')); tab.classList.add('active');
-              const pane = tab.dataset.sptab;
-              overlay.querySelectorAll('.scp-sp-tab-pane').forEach(p => { p.style.display = p.id === `scp-sp-pane-${pane}` ? '' : 'none'; });
-              if (pane === 'stats') Promise.resolve().then(function () { return featureStats; }).then(m => { const c = document.getElementById('scp-sp-stats-container'); if (c) m.renderStatsPane(c); });
-              if (pane === 'memory') Promise.resolve().then(function () { return featureMemory; }).then(m => m.setupMemorySettingsUI());
-              if (pane === 'tools') Promise.resolve().then(function () { return featureToolsUi; }).then(m => m.setupToolsSettingsUI());
-              if (pane === 'session') _refreshActiveOverrideRows();
-          });
-      });
-
-      // ── SP forceStreaming ──
-      document.querySelectorAll('.scp-stream-btn:not(.scp-ov-stream-btn)').forEach(btn => {
-          btn.addEventListener('click', () => {
-              const val = btn.dataset.stream; getSettings().forceStreaming = val; saveSettings();
-              syncOverlayUI('forceStreaming', val); _markDirty('config');
-          });
-      });
-
-      // ── SP Profile management ──
-      document.getElementById('scp-sp-profile-select')?.addEventListener('change', async () => {
-          const sel = document.getElementById('scp-sp-profile-select'); if (!sel?.value) return;
-          if (isConfigProfileDirty()) {
-              const ok = await showCustomDialog({ type: 'confirm', title: 'Unsaved Configuration', message: 'Unsaved changes. Switch anyway?' });
-              if (!ok) { sel.value = getSettings().activeProfile || ''; return; }
-          }
-          loadProfile(sel.value); syncSPFromSettings(); updateSettingsUI(); updateSPBindingSection();
-      });
-      document.getElementById('scp-sp-profile-save')?.addEventListener('click', async () => {
-          const sel = document.getElementById('scp-sp-profile-select'); let name = sel?.value;
-          if (!name) { name = await showCustomDialog({ type: 'prompt', title: 'Save Configuration', message: 'Profile name:', placeholder: 'My Config' }); if (!name?.trim()) return; name = name.trim(); }
-          saveProfile(name); refreshSPProfilesDropdown(); refreshProfilesDropdown(); if (sel) sel.value = name;
-          updateSPBindingSection(); toastr.success(`Saved "${name}"`, EXT_DISPLAY); _clearDirty('config');
-      });
-      document.getElementById('scp-sp-profile-create')?.addEventListener('click', async () => {
-          const name = await showCustomDialog({ type: 'prompt', title: 'New Configuration', message: 'Name:', placeholder: 'New Config' }); if (!name?.trim()) return;
-          const n = name.trim(); const s = getSettings();
-          s.profiles[n] = { systemPrompt: DEFAULT_SYSTEM_PROMPT, includeSystemPrompt: true, includeAuthorsNote: true, includeCharacterCard: true, includeUserPersonality: true, contextDepth: 15, localHistoryLimit: 50, connectionSource: 'default', connectionProfileId: '', maxTokens: 8200, applyRegexToContext: true };
-          saveSettings(); refreshSPProfilesDropdown(); refreshProfilesDropdown(); loadProfile(n); syncSPFromSettings(); updateSettingsUI();
-          const sel = document.getElementById('scp-sp-profile-select'); if (sel) sel.value = n;
-          updateSPBindingSection(); toastr.success(`Created "${n}"`, EXT_DISPLAY);
-      });
-      document.getElementById('scp-sp-profile-duplicate')?.addEventListener('click', async () => {
-          const sel = document.getElementById('scp-sp-profile-select'); if (!sel?.value) return toastr.info('No configuration selected.', EXT_DISPLAY);
-          const newName = await showCustomDialog({ type: 'prompt', title: 'Duplicate Configuration', message: 'Name for the new profile:', defaultValue: sel.value + ' (Copy)' }); if (!newName?.trim()) return;
-          const n = newName.trim(); const s = getSettings(); const p = s.profiles[sel.value]; if (!p) return;
-          s.profiles[n] = JSON.parse(JSON.stringify(p)); saveSettings(); refreshSPProfilesDropdown(); refreshProfilesDropdown(); loadProfile(n); syncSPFromSettings(); updateSettingsUI();
-          const newSel = document.getElementById('scp-sp-profile-select'); if (newSel) newSel.value = n;
-          updateSPBindingSection(); toastr.success(`Duplicated as "${n}"`, EXT_DISPLAY);
-      });
-      document.getElementById('scp-sp-profile-rename')?.addEventListener('click', async () => {
-          const sel = document.getElementById('scp-sp-profile-select'); if (!sel?.value) return;
-          const newName = await showCustomDialog({ type: 'prompt', title: 'Rename', message: 'New name:', defaultValue: sel.value }); if (!newName?.trim() || newName.trim() === sel.value) return;
-          const s = getSettings(); const p = s.profiles[sel.value]; if (!p) return;
-          s.profiles[newName.trim()] = p; delete s.profiles[sel.value];
-          if (s.activeProfile === sel.value) s.activeProfile = newName.trim();
-          for (const k in s.profileBindings) { if (s.profileBindings[k] === sel.value) s.profileBindings[k] = newName.trim(); }
-          saveSettings(); refreshSPProfilesDropdown(); refreshProfilesDropdown();
-          const newSel = document.getElementById('scp-sp-profile-select'); if (newSel) newSel.value = newName.trim();
-          updateSPBindingSection(); toastr.success('Renamed.', EXT_DISPLAY);
-      });
-      document.getElementById('scp-sp-profile-delete')?.addEventListener('click', async () => {
-          const sel = document.getElementById('scp-sp-profile-select'); if (!sel?.value) return;
-          const s = getSettings(); if (Object.keys(s.profiles).length <= 1) { toastr.warning('Cannot delete the last profile.', EXT_DISPLAY); return; }
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Profile', message: `Delete "${sel.value}"?` }); if (!ok) return;
-          deleteProfile(sel.value); refreshSPProfilesDropdown(); refreshProfilesDropdown(); updateSPBindingSection(); toastr.success('Deleted.', EXT_DISPLAY);
-      });
-      document.getElementById('scp-sp-bind-char')?.addEventListener('click', () => {
-          const sel = document.getElementById('scp-sp-profile-select'); if (!sel?.value) return;
-          const s = getSettings(); const { charId } = getBindingKey(); const key = `char_${charId}`;
-          if (s.profileBindings[key] === sel.value) delete s.profileBindings[key]; else s.profileBindings[key] = sel.value;
-          saveSettings(); updateSPBindingSection(); document.getElementById('scp-sp-bind-char')?.classList.toggle('active', s.profileBindings[key] === sel.value);
-      });
-      document.getElementById('scp-sp-bind-chat')?.addEventListener('click', () => {
-          const sel = document.getElementById('scp-sp-profile-select'); if (!sel?.value) return;
-          const s = getSettings(); const { charId, chatId } = getBindingKey(); const key = `chat_${charId}_${chatId}`;
-          if (s.profileBindings[key] === sel.value) delete s.profileBindings[key]; else s.profileBindings[key] = sel.value;
-          saveSettings(); updateSPBindingSection(); document.getElementById('scp-sp-bind-chat')?.classList.toggle('active', s.profileBindings[key] === sel.value);
-      });
-
-      // ── SP conn profile ──
-      document.getElementById('scp-sp-conn-profile')?.addEventListener('change', e => {
-          getSettings().connectionProfileId = e.target.value; saveSettings(); syncOverlayUI('connectionProfileId', e.target.value); _markDirty('config');
-      });
-
-      // ── SP Reset buttons ──
-      document.getElementById('scp-sp-reset-prompt')?.addEventListener('click', async () => {
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset System Prompt', message: 'Reset to default?' }); if (!ok) return;
-          getSettings().systemPrompt = ''; saveSettings();
-          ['scp-sp-sysprompt', 'scp-sysprompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_SYSTEM_PROMPT; });
-          Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession())); toastr.success('System prompt reset.', EXT_DISPLAY);
-      });
-      document.getElementById('scp-sp-reset-lb-prompt')?.addEventListener('click', async () => {
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset LB Prompt', message: 'Reset to default?' }); if (!ok) return;
-          getSettings().lorebookManagePrompt = ''; saveSettings();
-          ['scp-sp-lb-manage-prompt', 'scp-lb-manage-prompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_LB_MANAGE_PROMPT; });
-          toastr.success('Lorebook prompt reset.', EXT_DISPLAY);
-      });
-      document.getElementById('scp-sp-reset-char-edit-prompt')?.addEventListener('click', async () => {
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Char Edit Prompt', message: 'Reset to built-in default?' }); if (!ok) return;
-          getSettings().charEditPrompt = ''; saveSettings(); _markDirty('config');
-          ['scp-sp-char-edit-prompt', 'scp-char-edit-prompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_CHAR_EDIT_DIRECTIVE.trim(); });
-          Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession())); toastr.success('Char edit prompt reset.', EXT_DISPLAY);
-      });
-      document.getElementById('scp-sp-reset-chat-edit-prompt')?.addEventListener('click', async () => {
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Chat Edit Prompt', message: 'Reset to default?' }); if (!ok) return;
-          getSettings().chatEditPrompt = ''; saveSettings(); _markDirty('config');
-          ['scp-sp-chat-edit-prompt', 'scp-chat-edit-prompt-st'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_CHAT_EDIT_DIRECTIVE.trim(); });
-          Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession())); toastr.success('Chat edit prompt reset.', EXT_DISPLAY);
-      });
-      document.getElementById('scp-sp-reset-memory-prompt')?.addEventListener('click', async () => {
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Prompt', message: 'Reset memory prompt to default?' }); if (!ok) return;
-          getSettings().memoryManagePrompt = ''; saveSettings();
-          ['scp-sp-memory-prompt', 'scp-memory-prompt'].forEach(id => { const el = document.getElementById(id); if (el) el.value = DEFAULT_MEMORY_PROMPT; });
-          toastr.success('Prompt reset.', EXT_DISPLAY);
-      });
-      document.getElementById('scp-sp-tools-reset')?.addEventListener('click', async () => {
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Prompt', message: 'Reset tools prompt to default?' }); if (!ok) return;
-          getSettings().toolsSystemPrompt = ''; saveSettings();
-          const ta = document.getElementById('scp-sp-tools-prompt'); if (ta) ta.value = DEFAULT_TOOLS_PROMPT;
-          Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession()));
-          toastr.success('Tools prompt reset.', EXT_DISPLAY);
-      });
-
-      // ── Misc SP ──
-      document.getElementById('scp-sp-open-changelog')?.addEventListener('click', () => { closeSettingsPanel(); Promise.resolve().then(function () { return uiWidgets; }).then(m => m.openChangelog()); });
-      document.getElementById('scp-sp-download-debug')?.addEventListener('click', () => Promise.resolve().then(function () { return utilDebug; }).then(m => m.dbgDownload()));
-      document.getElementById('scp-sp-clear-sessions')?.addEventListener('click', async () => {
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Clear All Sessions', message: 'Delete ALL Copilot sessions? This cannot be undone.', delayConfirm: 3 }); if (!ok) return;
-          const { charId, chatId } = getBindingKey();
-          _dbgAdd('SESSION_CLEAR_REQUESTED', { source: 'settings-overlay', charId, chatId });
-          getSettings().sessions = {}; saveSettings();
-          try {
-              await initChatBucket({ forceReset: true });
-              _dbgAdd('SESSION_CLEAR_DONE', { source: 'settings-overlay', charId, chatId });
-              Promise.resolve().then(function () { return uiChat; }).then(m => m.onChatChanged());
-              toastr.success('Sessions cleared.', EXT_DISPLAY);
-          } catch (e) {
-              _dbgAdd('SESSION_CLEAR_FAILED', { source: 'settings-overlay', charId, chatId, error: e?.message || String(e), stack: e?.stack });
-              toastr.error(`Failed to clear sessions: ${e.message}`, EXT_DISPLAY);
-          }
-      });
-      document.getElementById('scp-sp-reset-all-overrides')?.addEventListener('click', async () => {
-          if (!hasSessionOverrides() && _revealedOverrideKeys.size === 0) { toastr.info('No session overrides active.', EXT_DISPLAY); return; }
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Reset Session Overrides', message: 'Clear all session overrides for this session?' }); if (!ok) return;
-          _revealedOverrideKeys.clear();
-          clearAllSessionOverrides(); syncSPFromSettings();
-          Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession())); toastr.success('Session overrides cleared.', EXT_DISPLAY);
-      });
-
-      // ── Session Override bindings ──
-      const bindOv = (id, key, isCheckbox = false, toVal = null) => {
-          const el = document.getElementById(id); if (!el) return;
-          el.addEventListener(isCheckbox ? 'change' : 'input', () => {
-              const raw = isCheckbox ? el.checked : el.value;
-              _syncOvToGlobal(key, (raw === '' || raw === undefined) ? undefined : (toVal ? toVal(raw) : raw));
-          });
-      };
-      const bindOvSel = (id, key) => { const el = document.getElementById(id); if (!el) return; el.addEventListener('change', () => _syncOvToGlobal(key, el.value || undefined)); };
-
-      const ovDs = document.getElementById('scp-sp-ov-depth-slider'); const ovDv = document.getElementById('scp-sp-ov-depth-val');
-      if (ovDs) { ovDs.addEventListener('input', () => { if (ovDv) ovDv.textContent = ovDs.value; }); ovDs.addEventListener('change', () => _syncOvToGlobal('contextDepth', parseInt(ovDs.value))); }
-
-      document.getElementById('scp-sp-ov-conn-source')?.addEventListener('change', e => {
-          _syncOvToGlobal('connectionSource', e.target.value);
-          const pg = document.getElementById('scp-sp-ov-profile-group'); const cg = document.getElementById('scp-sp-ov-custom-profile-group');
-          if (pg) pg.style.display = e.target.value === 'profile' ? '' : 'none';
-          if (cg) cg.style.display = e.target.value === 'custom' ? '' : 'none';
-          if (e.target.value === 'profile') updateSPConnProfileList();
-      });
-      bindOv('scp-sp-ov-custom-url', 'customUrl'); bindOv('scp-sp-ov-custom-key', 'customKey'); bindOv('scp-sp-ov-custom-model', 'customModel');
-      bindOvSel('scp-sp-ov-conn-profile', 'connectionProfileId');
-      bindOvSel('scp-sp-ov-reasoning-effort', 'reasoningEffort');
-      bindOv('scp-sp-ov-max-tokens', 'maxTokens', false, Number); bindOv('scp-sp-ov-history-limit', 'localHistoryLimit', false, Number);
-      bindOv('scp-sp-ov-reasoning-trim', 'reasoningTrimStrings'); bindOv('scp-sp-ov-char-edit-prompt', 'charEditPrompt');
-      bindOv('scp-sp-ov-lb-manage-prompt', 'lorebookManagePrompt'); bindOv('scp-sp-ov-chat-edit-prompt', 'chatEditPrompt');
-      document.getElementById('scp-sp-ov-sysprompt')?.addEventListener('input', e => _syncOvToGlobal('systemPrompt', e.target.value || undefined));
-      bindOv('scp-sp-ov-include-sysprompt',  'includeSystemPrompt',     true);
-      bindOv('scp-sp-ov-include-persona',    'includeUserPersonality',   true);
-      bindOv('scp-sp-ov-include-alt-swipes', 'includeAlternateSwipes',   true);
-      bindOv('scp-sp-ov-include-active-preset', 'includeActivePreset',  true);
-      bindOv('scp-sp-ov-apply-regex',        'applyRegexToContext',      true);
-      bindOv('scp-sp-ov-char-edit-enabled',  'charEditAIEnabled',        true);
-      bindOv('scp-sp-ov-lb-ai-enabled',      'lorebookAIManageEnabled',  true);
-      bindOv('scp-sp-ov-chat-edit-enabled',  'chatEditAIEnabled',        true);
-      bindOv('scp-sp-ov-lb-auto-kw',         'lorebookAutoKeyword',      true);
-
-      // Override streaming buttons
-      document.querySelectorAll('.scp-ov-stream-btn').forEach(btn => {
-          btn.addEventListener('click', () => {
-              const val = btn.dataset.stream; _syncOvToGlobal('forceStreaming', val);
-              document.querySelectorAll('.scp-ov-stream-btn').forEach(b => {
-                  const active = b.dataset.stream === val; b.classList.toggle('active', active);
-                  b.style.color = active ? 'var(--scp-accent)' : ''; b.style.borderColor = active ? 'var(--scp-accent-dim)' : ''; b.style.background = active ? 'var(--scp-accent-bg)' : '';
-              });
-          });
-      });
-
-      // CE override fields
-      _CE_FIELDS_DEF.forEach(ceDef => {
-          bindOv(ceDef.ovId, 'charField_' + ceDef.fk, true);
-          if (ceDef.altGreetingPicker) {
-              document.getElementById(ceDef.ovId)?.addEventListener('change', e => {
-                  const picker = document.getElementById('scp-sp-ov-ce-alt-greetings-picker');
-                  if (picker) picker.style.display = e.target.checked ? '' : 'none';
-                  Promise.resolve().then(function () { return featureCharacterUi; }).then(m => m.refreshAltGreetingsPickers());
-              });
-          }
-      });
-
-      // Override clear buttons
-      document.querySelectorAll('.scp-sp-ov-clear[data-ovkey]').forEach(btn => {
-          btn.addEventListener('click', () => {
-              const key = btn.dataset.ovkey;
-              _revealedOverrideKeys.delete(key);
-              setSessionOverride(key, undefined);
-              _resetOvElToEffective(key);
-              updateSPOverrideIndicators();
-              Promise.resolve().then(function () { return uiChat; }).then(m => m.updateMsgCount(getCurrentSession()));
-          });
-      });
-
-      // ── SP background ──
-      Promise.resolve().then(function () { return uiWindow; }).then(m => m._setupBgUpload('scp-sp-bg-upload-btn', 'scp-sp-bg-url', () => _syncBgToOverlay()));
-  }
-
-  // ─── Background Settings UI ───────────────────────────────────────────────────
-
-  function buildBackgroundSettingsUI(container) {
-      if (!container) return;
-      container.innerHTML = '';
-      const s = getSettings(); if (!s.customBackgrounds) s.customBackgrounds = {};
-      const isSP = container.id === 'scp-sp-bg-settings';
-
-      const mkRow = () => { const d = document.createElement('div'); d.className = isSP ? 'scp-sp-field' : ''; return d; };
-      const mkLbl = text => { const l = document.createElement(isSP ? 'label' : 'b'); l.className = isSP ? 'scp-sp-label' : ''; if (!isSP) l.style.cssText = 'font-size:11px;color:#888;display:block;margin-bottom:4px'; l.textContent = text; return l; };
-      const mkBtn = (icon, label, cls, cb) => { const b = document.createElement('button'); b.className = isSP ? `scp-action-btn${cls ? ' '+cls : ''}` : 'menu_button interactable'; b.innerHTML = `<i class="fa-solid fa-${icon}"></i><span>${label}</span>`; if (!isSP) b.style.flex = '1'; b.addEventListener('click', cb); return b; };
-
-      const typeRow = mkRow(); const typeLbl = mkLbl('Background Type');
-      const typeWrap = document.createElement('div'); typeWrap.style.cssText = 'display:flex;gap:6px;align-items:center';
-      const typeSel = document.createElement('select'); typeSel.className = isSP ? 'scp-sp-select text_pole' : 'text_pole'; typeSel.style.flex = '1';
-
-      const renderDropdown = () => {
-          typeSel.innerHTML = '<option value="none">None</option>';
-          if (Object.keys(s.customBackgrounds).length) {
-              const grp = document.createElement('optgroup'); grp.label = 'Custom Backgrounds';
-              for (const [key, bg] of Object.entries(s.customBackgrounds)) { const o = document.createElement('option'); o.value = key; o.textContent = bg.name; grp.appendChild(o); }
-              typeSel.appendChild(grp);
-          }
-          typeSel.value = s.windowBg || 'none';
-      };
-      renderDropdown();
-      typeWrap.appendChild(typeSel); typeRow.appendChild(typeLbl); typeRow.appendChild(typeWrap); container.appendChild(typeRow);
-
-      const actWrap = document.createElement('div'); actWrap.style.cssText = isSP ? 'display:flex;gap:6px;margin-top:6px' : 'display:flex;gap:6px;margin-top:6px;align-items:center';
-      const rebuildAll = () => { [document.getElementById('scp-bg-settings'), document.getElementById('scp-sp-bg-settings')].filter(Boolean).forEach(c => buildBackgroundSettingsUI(c)); Promise.resolve().then(function () { return uiWindow; }).then(m => m.applyWindowBackground()); };
-
-      actWrap.appendChild(mkBtn('upload', 'Upload', '', () => {
-          const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'image/*,video/mp4,video/webm';
-          inp.onchange = async () => {
-              const file = inp.files?.[0]; if (!file) return;
-              if (file.size > 25 * 1024 * 1024) { toastr.warning('File too large (>25MB).', EXT_DISPLAY); return; }
-              const dataUrl = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(null); r.readAsDataURL(file); });
-              if (!dataUrl || typeof dataUrl !== 'string') return;
-              const s2 = getSettings(); const id = 'bg_' + Date.now();
-              const isVideo = file.type.startsWith('video/');
-              const ext = (file.name.split('.').pop() || (isVideo ? 'mp4' : 'png')).replace(/[^a-z0-9]/gi, '').slice(0, 8) || 'bin';
-              const fileName = `copilot_${id}.${ext}`;
-              const commaIdx = dataUrl.indexOf(',');
-              const rawB64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
-              let uploaded = false;
-              try {
-                  const ctx = SillyTavern.getContext();
-                  const res = await fetch('/api/files/upload', {
-                      method: 'POST',
-                      headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ name: fileName, data: rawB64 }),
-                  });
-                  uploaded = res.ok;
-              } catch (_) {}
-              if (uploaded) {
-                  s2.customBackgrounds[id] = { name: file.name, fileName, fileUrl: `/user/files/${fileName}`, isVideo, fit: 'cover' };
-              } else {
-                  s2.customBackgrounds[id] = { name: file.name, dataUrl, isVideo, fit: 'cover' };
-              }
-              s2.windowBg = id; saveSettings(); rebuildAll();
-          };
-          inp.click();
-      }));
-      actWrap.appendChild(mkBtn('link', 'URL', '', async () => {
-          const url = await showCustomDialog({ type: 'prompt', title: 'Add Background', message: 'Enter direct URL to image or video:', placeholder: 'https://...' });
-          if (url?.trim()) {
-              const s2 = getSettings(); const id = 'bg_' + Date.now();
-              s2.customBackgrounds[id] = { name: 'URL Background', dataUrl: url.trim(), isVideo: url.endsWith('.mp4') || url.endsWith('.webm'), fit: 'cover' }; s2.windowBg = id; saveSettings(); rebuildAll();
-          }
-      }));
-      actWrap.appendChild(mkBtn('pen', 'Rename', '', async () => {
-          const val = typeSel.value; if (val === 'none') return;
-          const newName = await showCustomDialog({ type: 'prompt', title: 'Rename Background', message: 'New name:', defaultValue: s.customBackgrounds[val]?.name });
-          if (newName?.trim()) { s.customBackgrounds[val].name = newName.trim(); saveSettings(); rebuildAll(); }
-      }));
-      actWrap.appendChild(mkBtn('trash', 'Delete', isSP ? 'scp-sp-danger-btn' : '', async () => {
-          const val = typeSel.value; if (val === 'none') return;
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Background', message: 'Delete this background?' }); if (!ok) return;
-          const s2 = getSettings();
-          const removed = s2.customBackgrounds[val];
-          if (removed?.fileName) {
-              Promise.resolve().then(function () { return session; }).then(m => m.deleteSessionFile(removed.fileName)).catch(() => {});
-          }
-          delete s2.customBackgrounds[val]; s2.windowBg = 'none'; saveSettings(); rebuildAll();
-      }));
-      container.appendChild(actWrap);
-
-      const extraWrap = document.createElement('div'); extraWrap.style.marginTop = '12px';
-      const fitRow = mkRow(); const fitLbl = mkLbl('Image/Video Fit');
-      const fitSel = document.createElement('select'); fitSel.className = isSP ? 'scp-sp-select text_pole' : 'text_pole'; fitSel.id = isSP ? 'scp-sp-fit-sel' : 'scp-fit-sel';
-      ['cover','contain','fill','center'].forEach(f => { const o = document.createElement('option'); o.value = f; o.textContent = f; fitSel.appendChild(o); });
-      fitSel.value = s.customBackgrounds[s.windowBg]?.fit || 'cover';
-      fitSel.addEventListener('change', () => { if (s.windowBg !== 'none' && s.customBackgrounds[s.windowBg]) { s.customBackgrounds[s.windowBg].fit = fitSel.value; saveSettings(); Promise.resolve().then(function () { return uiWindow; }).then(m => m.applyWindowBackground()); } });
-      fitRow.appendChild(fitLbl); fitRow.appendChild(fitSel); extraWrap.appendChild(fitRow);
-
-      const dimRow = mkRow(); dimRow.style.marginTop = '8px'; const dimLbl = mkLbl('Darkness Overlay');
-      const dimFlex = document.createElement('div'); dimFlex.className = isSP ? 'scp-sp-row' : ''; if (!isSP) dimFlex.style.cssText = 'display:flex;align-items:center;gap:10px';
-      const dimSlider = document.createElement('input'); dimSlider.type = 'range'; dimSlider.min = '0'; dimSlider.max = '100'; dimSlider.className = isSP ? 'scp-slider' : 'neo-range-slider'; dimSlider.style.flex = '1'; dimSlider.value = s.windowBgDim ?? 50;
-      const dimVal = document.createElement('span'); dimVal.style.cssText = isSP ? 'min-width:32px;text-align:right;font-size:11px;color:var(--scp-accent)' : 'font-size:12px;min-width:34px;text-align:right;color:var(--SmartThemeQuoteColor,#a99bfb)'; dimVal.textContent = `${dimSlider.value}%`;
-      dimSlider.addEventListener('input', () => { dimVal.textContent = `${dimSlider.value}%`; });
-      dimSlider.addEventListener('change', () => { getSettings().windowBgDim = parseInt(dimSlider.value); saveSettings(); Promise.resolve().then(function () { return uiWindow; }).then(m => m.applyWindowBackground()); _syncBgToOverlay(); });
-      dimFlex.appendChild(dimSlider); dimFlex.appendChild(dimVal); dimRow.appendChild(dimLbl); dimRow.appendChild(dimFlex); extraWrap.appendChild(dimRow);
-      container.appendChild(extraWrap);
-
-      const updateVis = () => { const isNone = typeSel.value === 'none'; extraWrap.style.display = isNone ? 'none' : 'block'; };
-      updateVis();
-      typeSel.addEventListener('change', () => { getSettings().windowBg = typeSel.value; saveSettings(); updateVis(); rebuildAll(); });
-  }
-
-  // ─── Quick Prompts Settings UI ────────────────────────────────────────────────
-
-  function buildQPSettingsUI(container) {
-      if (!container) return;
-      container.innerHTML = '';
-      const list = document.createElement('div'); list.className = 'scp-qp-settings-list';
-
-      const renderList = () => {
-          list.innerHTML = '';
-          const prompts = getSettings().quickPrompts || [];
-          if (!prompts.length) { list.innerHTML = `<div style="font-size:11px;color:var(--scp-text-muted);text-align:center;padding:10px 0">No quick prompts yet. Add one below.</div>`; }
-          prompts.forEach((qp, idx) => {
-              const row = document.createElement('div'); row.className = 'scp-qp-settings-row';
-              const iconBtn = document.createElement('button'); iconBtn.className = 'scp-qp-settings-icon-btn'; iconBtn.textContent = qp.icon || '⚡'; iconBtn.title = 'Change icon';
-              Promise.resolve().then(function () { return uiWidgets; }).then(mod => {
-                  iconBtn.addEventListener('click', e => { e.stopPropagation(); mod.showQPIconPicker(iconBtn, qp.icon || '⚡', emoji => { getSettings().quickPrompts[idx].icon = emoji; saveSettings(); iconBtn.textContent = emoji; mod.renderQuickPromptsBar(); }); });
-              });
-              const labelInput = document.createElement('input'); labelInput.type = 'text'; labelInput.className = 'scp-qp-settings-label-input scp-sp-input'; labelInput.placeholder = 'Label'; labelInput.value = qp.label || '';
-              labelInput.addEventListener('input', () => { getSettings().quickPrompts[idx].label = labelInput.value; saveSettings(); Promise.resolve().then(function () { return uiWidgets; }).then(m => m.renderQuickPromptsBar()); });
-              const cmdInput = document.createElement('input'); cmdInput.type = 'text'; cmdInput.className = 'scp-qp-settings-cmd-input scp-sp-input'; cmdInput.placeholder = '/slash'; cmdInput.title = 'Slash command trigger (e.g. /canon-audit)'; cmdInput.value = qp.command || '';
-              cmdInput.addEventListener('input', () => { getSettings().quickPrompts[idx].command = cmdInput.value.trim(); saveSettings(); });
-              const moveUpBtn = document.createElement('button'); moveUpBtn.className = 'scp-qp-settings-move'; moveUpBtn.textContent = '↑'; moveUpBtn.title = 'Move up'; moveUpBtn.disabled = idx === 0;
-              moveUpBtn.addEventListener('click', () => { if (idx === 0) return; const arr = getSettings().quickPrompts; [arr[idx-1], arr[idx]] = [arr[idx], arr[idx-1]]; saveSettings(); renderList(); Promise.resolve().then(function () { return uiWidgets; }).then(m => m.renderQuickPromptsBar()); });
-              const moveDnBtn = document.createElement('button'); moveDnBtn.className = 'scp-qp-settings-move'; moveDnBtn.textContent = '↓'; moveDnBtn.title = 'Move down'; moveDnBtn.disabled = idx === prompts.length - 1;
-              moveDnBtn.addEventListener('click', () => { const arr = getSettings().quickPrompts; if (idx >= arr.length - 1) return; [arr[idx], arr[idx+1]] = [arr[idx+1], arr[idx]]; saveSettings(); renderList(); Promise.resolve().then(function () { return uiWidgets; }).then(m => m.renderQuickPromptsBar()); });
-              const delBtn = document.createElement('button'); delBtn.className = 'scp-qp-settings-del'; delBtn.innerHTML = I.trash; delBtn.title = 'Delete';
-              delBtn.addEventListener('click', async () => { const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Prompt', message: `Delete "${qp.label || 'this prompt'}"?` }); if (!ok) return; getSettings().quickPrompts.splice(idx, 1); saveSettings(); renderList(); Promise.resolve().then(function () { return uiWidgets; }).then(m => m.renderQuickPromptsBar()); });
-              const textArea = document.createElement('textarea'); textArea.className = 'scp-qp-settings-text scp-sp-textarea'; textArea.placeholder = 'Prompt text… (supports {{user}}, {{char}} macros)'; textArea.rows = 2; textArea.value = qp.text || '';
-              textArea.addEventListener('input', () => { getSettings().quickPrompts[idx].text = textArea.value; saveSettings(); });
-              const controls = document.createElement('div'); controls.className = 'scp-qp-settings-controls'; controls.appendChild(moveUpBtn); controls.appendChild(moveDnBtn); controls.appendChild(delBtn);
-              const top = document.createElement('div'); top.className = 'scp-qp-settings-row-top'; top.appendChild(iconBtn); top.appendChild(labelInput); top.appendChild(cmdInput); top.appendChild(controls);
-              row.appendChild(top); row.appendChild(textArea); list.appendChild(row);
-          });
-      };
-      renderList();
-
-      const addBtn = document.createElement('button'); addBtn.className = 'scp-action-btn'; addBtn.style.marginTop = '8px'; addBtn.innerHTML = `${I.plus}<span>Add Prompt</span>`;
-      addBtn.addEventListener('click', async () => {
-          const label = await showCustomDialog({ type: 'prompt', title: 'New Quick Prompt', message: 'Label for this prompt:', placeholder: 'My Prompt' }); if (label === null) return;
-          getSettings().quickPrompts.push({ id: 'qp_'+Date.now(), label: label.trim() || 'Prompt', icon: '⚡', text: '' }); saveSettings(); renderList(); Promise.resolve().then(function () { return uiWidgets; }).then(m => m.renderQuickPromptsBar());
-      });
-      container.appendChild(list); container.appendChild(addBtn);
-  }
-
-  var uiSettings = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    _clearDirty: _clearDirty,
-    _markDirty: _markDirty,
-    _refreshActiveOverrideRows: _refreshActiveOverrideRows,
-    _syncBgToOverlay: _syncBgToOverlay,
-    _takeProfileSnapshot: _takeProfileSnapshot,
-    _updateDirtyDots: _updateDirtyDots,
-    autoLoadBoundProfile: autoLoadBoundProfile,
-    buildBackgroundSettingsUI: buildBackgroundSettingsUI,
-    buildQPSettingsUI: buildQPSettingsUI,
-    buildThemeEditor: buildThemeEditor,
-    closeSettingsPanel: closeSettingsPanel,
-    deleteProfile: deleteProfile,
-    isConfigProfileDirty: isConfigProfileDirty,
-    isThemeDirty: isThemeDirty,
-    loadProfile: loadProfile,
-    openSettingsPanel: openSettingsPanel,
-    refreshProfilesDropdown: refreshProfilesDropdown,
-    refreshSPProfilesDropdown: refreshSPProfilesDropdown,
-    saveProfile: saveProfile,
-    setupSettingsHandlers: setupSettingsHandlers,
-    setupSettingsPanelListeners: setupSettingsPanelListeners,
-    syncOverlayUI: syncOverlayUI,
-    syncSPFromSettings: syncSPFromSettings,
-    updateBindingSection: updateBindingSection,
-    updateProfilesList: updateProfilesList,
-    updateSPBindingSection: updateSPBindingSection,
-    updateSPConnProfileList: updateSPConnProfileList,
-    updateSPOverrideIndicators: updateSPOverrideIndicators,
-    updateSessionOverrideIndicator: updateSessionOverrideIndicator,
-    updateSettingsUI: updateSettingsUI
-  });
-
-  const FIELD_GROUPS = [
-      { title: 'Identity', fields: [
-          { key: 'name', label: 'Name' },
-          { key: 'tags', label: 'Tags' },
-          { key: 'description', label: 'Description', multiline: true },
-          { key: 'personality', label: 'Personality', multiline: true },
-      ]},
-      { title: 'Scene', fields: [
-          { key: 'scenario', label: 'Scenario', multiline: true },
-          { key: 'first_mes', label: 'First Message', multiline: true },
-          { key: 'mes_example', label: 'Example Dialogue', multiline: true },
-      ]},
-      { title: 'Advanced', fields: [
-          { key: 'system_prompt', label: 'Main Prompt Override', multiline: true },
-          { key: 'post_history_instructions', label: 'Post-History Instructions', multiline: true },
-          { key: 'creator_notes', label: 'Creator Notes', multiline: true },
-      ]},
-  ];
-
-  const OV_FIELDS = [
-      { key: 'tags', label: 'Tags' }, { key: 'description', label: 'Description' },
-      { key: 'personality', label: 'Personality' }, { key: 'scenario', label: 'Scenario' },
-      { key: 'first_mes', label: 'First Message' }, { key: 'mes_example', label: 'Example Dialogue' },
-      { key: 'authors_note', label: "Author's Note" }, { key: 'system_prompt', label: 'Main Prompt Override' },
-      { key: 'post_history_instructions', label: 'Post-History Instructions' },
-      { key: 'alternate_greetings', label: 'Alternate Greetings' },
-      { key: 'creator_notes', label: 'Creator Notes' },
-  ];
-
-  // ─── Module State ─────────────────────────────────────────────────────────────
-
-  let _selectedEntityId = null;
-  let _lastActiveTab = 'info';
-  let _lastScrollTop = 0;
-  let _currentIsDirty = false;
-  let _currentSaveFn = null;
-  let _charScope = 'session'; // 'session' | 'all'
-  let _charSearchQuery = '';
-
-  // ─── Helpers ──────────────────────────────────────────────────────────────────
-
-  function _showUnsavedDialog(onSave, onDiscard) {
-      const overlay = document.createElement('div');
-      overlay.className = 'scp-dialog-overlay';
-      overlay.style.zIndex = '2147483055';
-      overlay.innerHTML = `
-        <div class="scp-dialog-box">
-            <div class="scp-dialog-title">Unsaved Changes</div>
-            <div class="scp-dialog-msg">You have unsaved changes to character fields. What would you like to do?</div>
-            <div class="scp-dialog-btns">
-                <button class="scp-dialog-btn scp-dialog-cancel" id="_uc_cancel">Cancel</button>
-                <button class="scp-dialog-btn scp-dialog-cancel" id="_uc_discard" style="color:var(--scp-danger,#ff5c5c)">Discard</button>
-                <button class="scp-dialog-btn scp-dialog-ok" id="_uc_save">Save &amp; Exit</button>
-            </div>
-        </div>`;
-      document.body.appendChild(overlay);
-      requestAnimationFrame(() => overlay.classList.add('visible'));
-      const close = () => { overlay.classList.remove('visible'); setTimeout(() => overlay.remove(), 150); };
-      let _md = null;
-      overlay.addEventListener('mousedown', e => { _md = e.target; });
-      overlay.addEventListener('click', e => { if (e.target === overlay && _md === overlay) close(); });
-      overlay.querySelector('#_uc_cancel').addEventListener('click', () => close());
-      overlay.querySelector('#_uc_discard').addEventListener('click', () => { close(); onDiscard(); });
-      overlay.querySelector('#_uc_save').addEventListener('click', async () => { close(); await onSave(); });
-  }
-
-  function _getPersonaEntity() {
-      const ctx = SillyTavern.getContext();
-      const avatar = getActivePersonaId();
-      return { id: '__persona__', name: ctx.name1 || 'User', avatar: avatar || '', isPersona: true };
-  }
-
-  function _avatarUrl(entity) {
-      const ctx = SillyTavern.getContext();
-      try {
-          if (entity.isPersona) {
-              if (typeof ctx.getThumbnailUrl === 'function') return ctx.getThumbnailUrl('persona', entity.avatar);
-              return `/User Avatars/${entity.avatar}`;
-          }
-          if (typeof ctx.getThumbnailUrl === 'function') return ctx.getThumbnailUrl('avatar', entity.avatar);
-          return `/characters/${entity.avatar}`;
-      } catch (_) { return ''; }
-  }
-
-  async function _calcTotalTokens(entity) {
-      const apiMod = await Promise.resolve().then(function () { return api; });
-      let text = '';
-      if (entity.isPersona) {
-          text = getUserPersona();
-      } else {
-          const fields = ['description', 'personality', 'scenario', 'first_mes', 'mes_example', 'system_prompt', 'post_history_instructions'];
-          text = fields.map(f => String(getCharFieldValue(entity.char, f) || '')).join('\n');
-      }
-      return apiMod.estimateTokens(text);
-  }
-
-  // ─── List ─────────────────────────────────────────────────────────────────────
-
-  function _getCharWorkspaceMode(avatar) {
-      const ws = getEffectiveWorkspaceItems(getActiveSession(false));
-      const found = ws.find(it => it.type === 'character' && it.id === avatar);
-      return found ? found.mode : null;
-  }
-
-  function _buildCharListRow(entity, s) {
-      const row = document.createElement('div');
-      row.className = 'scp-char-row';
-      row.dataset.id = entity.id;
-
-      const avatarImg = document.createElement('img');
-      avatarImg.className = 'scp-char-row-avatar';
-      avatarImg.src = _avatarUrl(entity);
-      avatarImg.onerror = () => { avatarImg.style.visibility = 'hidden'; };
-
-      const name = document.createElement('span');
-      name.className = 'scp-char-row-name';
-      name.textContent = entity.name;
-
-      row.appendChild(avatarImg);
-      row.appendChild(name);
-
-      if (entity.isPersona) {
-          const lock = document.createElement('span');
-          lock.className = 'scp-char-row-lock';
-          lock.innerHTML = I.lock;
-          lock.title = 'Adding Persona to context is managed in global settings.';
-          row.appendChild(lock);
-      } else {
-          const wsMode = _getCharWorkspaceMode(entity.id);
-          const wsPill = document.createElement('button');
-          wsPill.type = 'button';
-          wsPill.className = `scp-mgr-ws-pill${wsMode ? ` scp-mgr-ws-pill--${wsMode}` : ''}`;
-          wsPill.textContent = wsMode === 'full' ? 'Full' : wsMode === 'index' ? 'Idx' : wsMode === 'muted' ? 'Mute' : '+ Sess';
-          wsPill.title = wsMode
-              ? `In session workspace (${wsMode}) — click to cycle Idx → Full → Remove`
-              : 'Add character to active session workspace (Index tier)';
-          wsPill.addEventListener('click', e => {
-              e.stopPropagation();
-              const sess = getCurrentSession();
-              const cur = _getCharWorkspaceMode(entity.id);
-              if (!cur) {
-                  attachWorkspaceItem(sess, { type: 'character', id: entity.id, label: entity.name, mode: 'index' });
-              } else if (cur === 'index') {
-                  setWorkspaceItemMode(sess, 'character', entity.id, 'full');
-              } else if (cur === 'full') {
-                  if (entity.isActiveChatChar) {
-                      setWorkspaceItemMode(sess, 'character', entity.id, 'index');
-                  } else {
-                      detachWorkspaceItem(sess, 'character', entity.id);
-                  }
-              } else {
-                  setWorkspaceItemMode(sess, 'character', entity.id, 'index');
-              }
-              renderContextPills();
-              _renderCharList();
-          });
-          row.appendChild(wsPill);
-      }
-
-      row.addEventListener('click', () => _selectEntity(entity));
-      return row;
-  }
-
-  function _selectEntity(entity) {
-      if (_selectedEntityId === entity.id) return;
-
-      const doSelect = () => {
-          _lastScrollTop = 0;
-          _selectedEntityId = entity.id;
-          document.querySelectorAll('#scp-char-list .scp-char-row').forEach(r => r.classList.toggle('selected', r.dataset.id === entity.id));
-          _renderCharDetail(entity);
-      };
-
-      if (_currentIsDirty && _currentSaveFn) {
-          _showUnsavedDialog(
-              async () => {
-                  const ok = await _currentSaveFn();
-                  if (ok !== false) doSelect();
-              },
-              () => doSelect()
-          );
-      } else {
-          doSelect();
-      }
-  }
-
-  function _renderCharList() {
-      const listEl = document.getElementById('scp-char-list');
-      if (!listEl) return;
-      listEl.innerHTML = '';
-      getSettings();
-      const personaEntity = _getPersonaEntity();
-
-      document.querySelectorAll('#scp-char-scope-tabs .scp-mgr-scope-btn').forEach(btn => {
-          btn.classList.toggle('active', btn.dataset.scope === _charScope);
-      });
-
-      const activeChatEnts = getActiveCharacterEntities();
-      const activeIds = new Set(activeChatEnts.map(e => e.id));
-      const allInstalled = getAllCharacters();
-      let charEntities = [];
-
-      if (_charScope === 'all') {
-          charEntities = allInstalled
-              .filter(c => c && c.avatar)
-              .map(c => ({
-                  id: c.avatar,
-                  name: c.name || c.avatar,
-                  avatar: c.avatar,
-                  char: c,
-                  isActiveChatChar: activeIds.has(c.avatar),
-              }));
-      } else {
-          const wsItems = getEffectiveWorkspaceItems(getActiveSession(false));
-          const seen = new Set();
-          for (const e of activeChatEnts) {
-              seen.add(e.id);
-              charEntities.push({ ...e, isActiveChatChar: true });
-          }
-          for (const it of wsItems) {
-              if (it.type !== 'character' || seen.has(it.id)) continue;
-              const ch = allInstalled.find(c => c?.avatar === it.id);
-              if (ch) {
-                  seen.add(it.id);
-                  charEntities.push({
-                      id: ch.avatar,
-                      name: ch.name || ch.avatar,
-                      avatar: ch.avatar,
-                      char: ch,
-                      isActiveChatChar: false,
-                  });
-              }
-          }
-      }
-
-      const q = _charSearchQuery.trim().toLowerCase();
-      const filteredChars = q
-          ? charEntities.filter(e => String(e.name || '').toLowerCase().includes(q) || String(e.id || '').toLowerCase().includes(q))
-          : charEntities;
-
-      const frag = document.createDocumentFragment();
-      if (!q || personaEntity.name.toLowerCase().includes(q)) {
-          frag.appendChild(_buildCharListRow(personaEntity));
-      }
-      filteredChars.forEach(ent => frag.appendChild(_buildCharListRow(ent)));
-      listEl.appendChild(frag);
-
-      if (!filteredChars.length) {
-          const empty = document.createElement('div');
-          empty.className = 'scp-char-list-empty';
-          empty.textContent = q
-              ? 'No characters match your filter.'
-              : (_charScope === 'session' ? 'No characters in session. Switch to "All Cards" to browse all installed cards.' : 'No installed characters found.');
-          listEl.appendChild(empty);
-      }
-
-      const allEntities = [personaEntity, ...filteredChars];
-      const lastEntity = _selectedEntityId ? allEntities.find(e => e.id === _selectedEntityId) : null;
-      if (lastEntity || allEntities[0]) {
-          const target = lastEntity || allEntities[0];
-          if (_selectedEntityId === target.id) {
-              document.querySelectorAll('#scp-char-list .scp-char-row').forEach(r => r.classList.toggle('selected', r.dataset.id === target.id));
-          } else {
-              _selectEntity(target);
-          }
-      }
-  }
-
-  // ─── Banner ───────────────────────────────────────────────────────────────────
-
-  function _buildBanner(entity) {
-      const banner = document.createElement('div');
-      banner.className = 'scp-char-banner';
-      banner.style.setProperty('--scp-char-banner-img', `url("${_avatarUrl(entity)}")`);
-
-      const avatar = document.createElement('img');
-      avatar.className = 'scp-char-banner-avatar';
-      avatar.src = _avatarUrl(entity);
-      avatar.onerror = () => { avatar.style.visibility = 'hidden'; };
-
-      const info = document.createElement('div');
-      info.className = 'scp-char-banner-info';
-      const nameEl = document.createElement('div');
-      nameEl.className = 'scp-char-banner-name';
-      nameEl.textContent = entity.name;
-      const tokenEl = document.createElement('div');
-      tokenEl.className = 'scp-char-banner-tokens';
-      tokenEl.textContent = '~… tkns total';
-      info.appendChild(nameEl);
-      info.appendChild(tokenEl);
-
-      banner.appendChild(avatar);
-      banner.appendChild(info);
-
-      _calcTotalTokens(entity).then(n => { if (tokenEl.isConnected) tokenEl.textContent = `~${n} tkns total`; });
-
-      return banner;
-  }
-
-  // ─── Field Row ────────────────────────────────────────────────────────────────
-
-  function _buildFieldRow(fieldDef, getValueFn, onDirtyFn) {
-      const row = document.createElement('div');
-      row.className = 'scp-char-field-row';
-
-      const labelRow = document.createElement('div');
-      labelRow.className = 'scp-char-field-label-row';
-      const label = document.createElement('span');
-      label.className = 'scp-char-field-label';
-      label.textContent = fieldDef.label;
-      const tokenSpan = document.createElement('span');
-      tokenSpan.className = 'scp-char-field-tokens';
-      labelRow.appendChild(label);
-      labelRow.appendChild(tokenSpan);
-      row.appendChild(labelRow);
-
-      const initialVal = String(getValueFn() || '');
-      const input = document.createElement(fieldDef.multiline ? 'textarea' : 'input');
-      if (fieldDef.multiline) { input.rows = 5; input.className = 'scp-char-field-textarea'; }
-      else { input.type = 'text'; input.className = 'scp-char-field-input'; }
-      input.value = initialVal;
-      row.appendChild(input);
-
-      const triggerExactCalc = async (text) => {
-          try {
-              const apiMod = await Promise.resolve().then(function () { return api; });
-              const n = await apiMod.estimateTokens(text);
-              if (tokenSpan.isConnected) tokenSpan.textContent = `[~${n} tkns]`;
-          } catch (e) {
-              if (tokenSpan.isConnected) tokenSpan.textContent = `[Error]`;
-          }
-      };
-
-      triggerExactCalc(initialVal);
-
-      let debounceId = null;
-      input.addEventListener('input', () => {
-          tokenSpan.textContent = `[...]`;
-          if (onDirtyFn) onDirtyFn(input.value, initialVal);
-          clearTimeout(debounceId);
-          debounceId = setTimeout(() => triggerExactCalc(input.value), 600);
-      });
-
-      return row;
-  }
-
-  // ─── Current Info Tab ─────────────────────────────────────────────────────────
-
-  function _buildCurrentInfoTab(entity, saveBtn, revertBtn) {
-      const pane = document.createElement('div');
-      pane.className = 'scp-char-pane scp-char-pane-info';
-
-      const groups = entity.isPersona
-          ? [{ title: 'Identity', fields: [{ key: 'user_persona', label: 'Persona Description', multiline: true }] }]
-          : FIELD_GROUPS;
-      const charRef = entity.isPersona ? null : entity.char;
-      const dirty = {};
-
-      const initialGreetings = !entity.isPersona && Array.isArray(charRef?.data?.alternate_greetings)
-          ? [...charRef.data.alternate_greetings]
-          : [];
-      let draftGreetings = [...initialGreetings];
-      let greetingsDirty = false;
-
-      const updateBtns = () => {
-          const has = Object.keys(dirty).length > 0 || greetingsDirty;
-          saveBtn.disabled = !has;
-          revertBtn.disabled = !has;
-          saveBtn.style.opacity = has ? '1' : '0.4';
-          revertBtn.style.opacity = has ? '1' : '0.4';
-          _currentIsDirty = has;
-      };
-
-      const personaNotesInfo = entity.isPersona ? getPersonaScenarioNotes(entity.avatar || null) : null;
-      const showScenarioNotesSection = entity.isPersona && (supportsPersonaScenarioNotes() || (personaNotesInfo?.notes?.length || 0) > 0);
-
-      groups.forEach(group => {
-          const section = document.createElement('div');
-          section.className = 'scp-char-section';
-          const h = document.createElement('div');
-          h.className = 'scp-char-section-title';
-          h.textContent = entity.isPersona && showScenarioNotesSection ? 'Base Persona' : group.title;
-          section.appendChild(h);
-          group.fields.forEach(f => {
-              const getFieldFn = () => {
-                  if (entity.isPersona && f.key === 'user_persona') {
-                      const info = getPersonaScenarioNotes(entity.avatar || null);
-                      if (info.baseDescription || info.notes.length > 0) return info.baseDescription;
-                      return getUserPersona();
-                  }
-                  return getCharFieldValue(charRef, f.key);
-              };
-              section.appendChild(_buildFieldRow(f, getFieldFn, (val, initialVal) => {
-                  if (val === initialVal) delete dirty[f.key];
-                  else dirty[f.key] = val;
-                  updateBtns();
-              }));
-          });
-          pane.appendChild(section);
-      });
-
-      if (showScenarioNotesSection) {
-          const snSection = document.createElement('div');
-          snSection.className = 'scp-char-section';
-          const snHeader = document.createElement('div');
-          snHeader.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;gap:8px;';
-          const snTitle = document.createElement('div');
-          snTitle.className = 'scp-char-section-title';
-          snTitle.style.marginBottom = '0';
-          const addNoteBtn = document.createElement('button');
-          addNoteBtn.type = 'button';
-          addNoteBtn.className = 'scp-action-btn';
-          addNoteBtn.innerHTML = `${I.plus}<span>Add Scenario Note</span>`;
-          snHeader.append(snTitle, addNoteBtn);
-          snSection.appendChild(snHeader);
-
-          const snHint = document.createElement('div');
-          snHint.style.cssText = 'font-size:11px;color:var(--scp-text-muted);margin-bottom:8px;';
-          snHint.textContent = `Check notes to activate them for the current character/group (${personaNotesInfo?.scopeKey || '__default__'}).`;
-          snSection.appendChild(snHint);
-
-          const snList = document.createElement('div');
-          snList.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
-          snSection.appendChild(snList);
-
-          const renderNotes = () => {
-              const fresh = getPersonaScenarioNotes(entity.avatar || null);
-              snTitle.textContent = `Scenario Notes (${fresh.activeNotes.length}/${fresh.notes.length} active)`;
-              snList.innerHTML = '';
-              if (!fresh.notes.length) {
-                  const empty = document.createElement('div');
-                  empty.style.cssText = 'font-size:11px;color:var(--scp-text-muted);font-style:italic;';
-                  empty.textContent = 'No Scenario Notes yet. Add one for route-, alternate-greeting-, or character-specific persona details.';
-                  snList.appendChild(empty);
-                  return;
-              }
-              for (const note of fresh.notes) {
-                  const cardRow = document.createElement('div');
-                  cardRow.className = 'scp-char-field-row';
-                  const top = document.createElement('div');
-                  top.className = 'scp-char-field-label-row';
-
-                  const leftWrap = document.createElement('label');
-                  leftWrap.style.cssText = 'display:flex;align-items:center;gap:6px;cursor:pointer;flex:1;min-width:0;';
-                  const toggleCb = document.createElement('input');
-                  toggleCb.type = 'checkbox';
-                  toggleCb.checked = !!note.isActive;
-                  toggleCb.title = 'Toggle active for current character/group';
-                  toggleCb.addEventListener('change', async () => {
-                      await editPersona(entity.avatar || null, [{ op: 'set_scenario_note_active', id: note.id, active: toggleCb.checked }]);
-                      renderNotes();
-                  });
-
-                  const nameInp = document.createElement('input');
-                  nameInp.type = 'text';
-                  nameInp.className = 'scp-char-field-input';
-                  nameInp.style.cssText = 'flex:1;min-width:0;padding:3px 7px;font-size:12px;';
-                  nameInp.value = note.name;
-                  leftWrap.append(toggleCb, nameInp);
-
-                  const ctrls = document.createElement('div');
-                  ctrls.style.cssText = 'display:flex;gap:4px;flex-shrink:0;';
-
-                  const saveNoteBtn = document.createElement('button');
-                  saveNoteBtn.type = 'button';
-                  saveNoteBtn.className = 'scp-prop-mini-btn';
-                  saveNoteBtn.textContent = 'Save';
-                  saveNoteBtn.title = 'Save Scenario Note changes';
-
-                  const delNoteBtn = document.createElement('button');
-                  delNoteBtn.type = 'button';
-                  delNoteBtn.className = 'scp-prop-mini-btn';
-                  delNoteBtn.textContent = '✕';
-                  delNoteBtn.title = 'Delete Scenario Note';
-                  delNoteBtn.addEventListener('click', async () => {
-                      await editPersona(entity.avatar || null, [{ op: 'delete_scenario_note', id: note.id }]);
-                      toastr.info(`Deleted Scenario Note "${note.name}".`, EXT_DISPLAY);
-                      renderNotes();
-                  });
-
-                  ctrls.append(saveNoteBtn, delNoteBtn);
-                  top.append(leftWrap, ctrls);
-
-                  const ta = document.createElement('textarea');
-                  ta.rows = 3;
-                  ta.className = 'scp-char-field-textarea';
-                  ta.value = note.description;
-
-                  saveNoteBtn.addEventListener('click', async () => {
-                      const nextName = nameInp.value.trim() || note.name;
-                      const res = await editPersona(entity.avatar || null, [{
-                          op: 'edit_scenario_note',
-                          id: note.id,
-                          new_name: nextName,
-                          description: ta.value,
-                      }]);
-                      if (res.failed.length) {
-                          toastr.error(res.failed[0].error || 'Failed to save Scenario Note', EXT_DISPLAY);
-                      } else {
-                          toastr.success(`Saved Scenario Note "${nextName}".`, EXT_DISPLAY);
-                          renderNotes();
-                      }
-                  });
-
-                  cardRow.append(top, ta);
-                  snList.appendChild(cardRow);
-              }
-          };
-
-          addNoteBtn.addEventListener('click', async () => {
-              const fresh = getPersonaScenarioNotes(entity.avatar || null);
-              const defaultName = `Scenario Note ${fresh.notes.length + 1}`;
-              const res = await editPersona(entity.avatar || null, [{
-                  op: 'add_scenario_note',
-                  name: defaultName,
-                  description: '',
-                  activate: true,
-              }]);
-              if (res.failed.length) {
-                  toastr.error(res.failed[0].error || 'Failed to add Scenario Note', EXT_DISPLAY);
-              } else {
-                  renderNotes();
-              }
-          });
-
-          renderNotes();
-          pane.appendChild(snSection);
-      }
-
-      // Dedicated Alternate Greetings list editor for character cards
-      if (!entity.isPersona) {
-          const agSection = document.createElement('div');
-          agSection.className = 'scp-char-section';
-          const agHeader = document.createElement('div');
-          agHeader.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;';
-          const agTitle = document.createElement('div');
-          agTitle.className = 'scp-char-section-title';
-          agTitle.style.marginBottom = '0';
-          const addBtn = document.createElement('button');
-          addBtn.type = 'button';
-          addBtn.className = 'scp-action-btn';
-          addBtn.innerHTML = `${I.plus}<span>Add Greeting</span>`;
-          agHeader.append(agTitle, addBtn);
-          agSection.appendChild(agHeader);
-
-          const agList = document.createElement('div');
-          agList.style.cssText = 'display:flex;flex-direction:column;gap:8px;';
-          agSection.appendChild(agList);
-
-          const markGreetingsDirty = () => {
-              greetingsDirty = JSON.stringify(draftGreetings) !== JSON.stringify(initialGreetings);
-              updateBtns();
-          };
-
-          const renderGreetings = () => {
-              agTitle.textContent = `Alternate Greetings (${draftGreetings.length})`;
-              agList.innerHTML = '';
-              if (!draftGreetings.length) {
-                  const empty = document.createElement('div');
-                  empty.style.cssText = 'font-size:11px;color:var(--scp-text-muted);font-style:italic;';
-                  empty.textContent = 'No alternate greetings yet.';
-                  agList.appendChild(empty);
-                  return;
-              }
-              draftGreetings.forEach((text, idx) => {
-                  const cardRow = document.createElement('div');
-                  cardRow.className = 'scp-char-field-row';
-                  const top = document.createElement('div');
-                  top.className = 'scp-char-field-label-row';
-                  const lbl = document.createElement('span');
-                  lbl.className = 'scp-char-field-label';
-                  lbl.textContent = `Greeting #${idx + 1}`;
-                  const ctrls = document.createElement('div');
-                  ctrls.style.cssText = 'display:flex;gap:4px;';
-
-                  const mkMini = (txt, title, disabled, onClick) => {
-                      const b = document.createElement('button');
-                      b.type = 'button';
-                      b.className = 'scp-prop-mini-btn';
-                      b.textContent = txt;
-                      b.title = title;
-                      b.disabled = disabled;
-                      b.addEventListener('click', onClick);
-                      return b;
-                  };
-                  ctrls.append(
-                      mkMini('↑', 'Move up', idx === 0, () => {
-                          [draftGreetings[idx - 1], draftGreetings[idx]] = [draftGreetings[idx], draftGreetings[idx - 1]];
-                          markGreetingsDirty(); renderGreetings();
-                      }),
-                      mkMini('↓', 'Move down', idx === draftGreetings.length - 1, () => {
-                          [draftGreetings[idx + 1], draftGreetings[idx]] = [draftGreetings[idx], draftGreetings[idx + 1]];
-                          markGreetingsDirty(); renderGreetings();
-                      }),
-                      mkMini('✕', 'Remove greeting', false, () => {
-                          draftGreetings.splice(idx, 1);
-                          markGreetingsDirty(); renderGreetings();
-                      }),
-                  );
-                  top.append(lbl, ctrls);
-
-                  const ta = document.createElement('textarea');
-                  ta.rows = 3;
-                  ta.className = 'scp-char-field-textarea';
-                  ta.value = text;
-                  ta.addEventListener('input', () => {
-                      draftGreetings[idx] = ta.value;
-                      markGreetingsDirty();
-                  });
-
-                  cardRow.append(top, ta);
-                  agList.appendChild(cardRow);
-              });
-          };
-
-          addBtn.addEventListener('click', () => {
-              draftGreetings.push('');
-              markGreetingsDirty();
-              renderGreetings();
-          });
-          renderGreetings();
-          pane.appendChild(agSection);
-      }
-
-      // Expose save function at module level for close dialog
-      _currentSaveFn = async () => {
-          if (!Object.keys(dirty).length && !greetingsDirty) return true;
-          const origLabel = saveBtn.innerHTML;
-          saveBtn.disabled = true;
-          saveBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i><span>Saving…</span>`;
-          try {
-              if (entity.isPersona) {
-                  if (dirty.user_persona !== undefined) {
-                      const res = await editPersona(entity.avatar || null, [{ op: 'set_description', description: dirty.user_persona }]);
-                      if (res.failed.length) throw new Error(res.failed[0].error || 'Failed to save persona');
-                      delete dirty.user_persona;
-                  }
-              } else {
-                  const ops = [];
-                  for (const [key, val] of Object.entries(dirty)) {
-                      if (key === 'name') ops.push({ field: 'name', action: 'rename_character', value: val });
-                      else if (key === 'tags') ops.push({ field: 'tags', action: 'set_tags', tags: String(val || '').split(',').map(s => s.trim()).filter(Boolean) });
-                      else ops.push({ field: key, action: 'overwrite', value: val });
-                  }
-                  if (greetingsDirty) {
-                      ops.push({ field: 'alternate_greetings', action: 'set_all_greetings', value: [...draftGreetings] });
-                  }
-                  const res = await applyCardOpsEngine(charRef, ops);
-                  if (res.failed.length) {
-                      throw new Error(res.failed.map(f => f.error).join('; '));
-                  }
-                  for (const key of Object.keys(dirty)) delete dirty[key];
-                  greetingsDirty = false;
-              }
-              _currentIsDirty = false;
-              toastr.success('Saved.', EXT_DISPLAY);
-              _renderCharDetail(entity);
-              return true;
-          } catch (e) {
-              toastr.error(`Failed: ${e.message}`, EXT_DISPLAY);
-              saveBtn.innerHTML = origLabel;
-              updateBtns();
-              return false;
-          }
-      };
-
-      saveBtn.addEventListener('click', async () => {
-          if (saveBtn.disabled) return;
-          await _currentSaveFn();
-      });
-
-      revertBtn.addEventListener('click', () => {
-          for (const key of Object.keys(dirty)) delete dirty[key];
-          draftGreetings = [...initialGreetings];
-          greetingsDirty = false;
-          _currentIsDirty = false;
-          _renderCharDetail(entity);
-      });
-
-      return pane;
-  }
-
-  // ─── Overrides Tab ────────────────────────────────────────────────────────────
-
-  function _buildOverrideRow(entity, fieldDef) {
-      const row = document.createElement('div');
-      row.className = 'scp-char-ov-row';
-
-      const label = document.createElement('label');
-      label.className = 'scp-sp-check';
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      const span = document.createElement('span');
-      span.textContent = fieldDef.label;
-      label.appendChild(cb);
-      label.appendChild(span);
-
-      const resetBtn = document.createElement('button');
-      resetBtn.className = 'scp-sp-ov-clear';
-      resetBtn.title = 'Clear override';
-      resetBtn.textContent = '↺';
-
-      const refresh = () => {
-          const s = getSettings();
-          let ov = getCharFieldOverride(s, entity.id, fieldDef.key);
-          const globalDefault = getEffectiveCharField(s, fieldDef.key);
-          
-          if (ov !== undefined && ov === globalDefault) {
-              setCharFieldOverride(s, entity.id, fieldDef.key, undefined);
-              saveSettings();
-              ov = undefined;
-          }
-          
-          const hasOv = ov !== undefined;
-          cb.checked = hasOv ? ov : globalDefault;
-          row.classList.toggle('scp-char-ov-row-active', hasOv);
-          resetBtn.disabled = !hasOv;
-          resetBtn.classList.toggle('active', hasOv);
-      };
-      refresh();
-      
-      row._refreshOverride = refresh;
-
-      cb.addEventListener('change', () => {
-          const s = getSettings();
-          const globalDefault = getEffectiveCharField(s, fieldDef.key);
-          if (cb.checked === globalDefault) {
-              setCharFieldOverride(s, entity.id, fieldDef.key, undefined);
-          } else {
-              setCharFieldOverride(s, entity.id, fieldDef.key, cb.checked);
-          }
-          saveSettings();
-          refresh();
-      });
-
-      resetBtn.addEventListener('click', () => {
-          setCharFieldOverride(getSettings(), entity.id, fieldDef.key, undefined);
-          saveSettings();
-          refresh();
-      });
-
-      row.appendChild(label);
-      row.appendChild(resetBtn);
-      return row;
-  }
-
-  function _buildOverridesTab(entity) {
-      const pane = document.createElement('div');
-      pane.className = 'scp-char-pane scp-char-pane-overrides';
-
-      const hint = document.createElement('div');
-      hint.className = 'scp-char-ov-hint';
-      hint.textContent = `Override which fields of ${entity.name} are sent to AI context. Unchecked falls back to global settings.`;
-      pane.appendChild(hint);
-
-      OV_FIELDS.forEach(f => pane.appendChild(_buildOverrideRow(entity, f)));
-      return pane;
-  }
-
-  // ─── Detail Panel ─────────────────────────────────────────────────────────────
-
-  function _renderCharDetail(entity) {
-      const main = document.getElementById('scp-char-main');
-      if (!main) return;
-      main.innerHTML = '';
-
-      // Reset dirty state for new entity render
-      _currentIsDirty = false;
-      _currentSaveFn = null;
-
-      const banner = _buildBanner(entity);
-      main.appendChild(banner);
-
-      // Action buttons in banner top-right
-      const bannerActions = document.createElement('div');
-      bannerActions.className = 'scp-char-banner-actions';
-
-      const saveBtn = document.createElement('button');
-      saveBtn.className = 'scp-action-btn scp-char-banner-save-btn';
-      saveBtn.innerHTML = `${I.check}<span>Save</span>`;
-      saveBtn.disabled = true;
-      saveBtn.style.opacity = '0.4';
-
-      const revertBtn = document.createElement('button');
-      revertBtn.className = 'scp-action-btn';
-      revertBtn.innerHTML = `${I.x}<span>Revert</span>`;
-      revertBtn.disabled = true;
-      revertBtn.style.opacity = '0.4';
-
-      bannerActions.appendChild(saveBtn);
-      bannerActions.appendChild(revertBtn);
-
-      const backupResourceKey = entity.isPersona
-          ? (entity.avatar ? `persona:${entity.avatar}` : null)
-          : (entity.char?.avatar ? `card:${entity.char.avatar}` : null);
-      if (backupResourceKey) {
-          const backups = listBackups(backupResourceKey);
-          if (backups.length) {
-              const bkSel = document.createElement('select');
-              bkSel.className = 'scp-sp-select';
-              bkSel.style.cssText = 'font-size:11px;max-width:130px;padding:3px 6px;';
-              bkSel.title = entity.isPersona ? 'Restore a pre-edit backup of this persona' : 'Restore a pre-edit backup of this character card';
-              const ph = document.createElement('option');
-              ph.value = '';
-              ph.textContent = `↺ Backups (${backups.length})`;
-              bkSel.appendChild(ph);
-              for (const b of backups) {
-                  const o = document.createElement('option');
-                  o.value = b.id;
-                  const ts = new Date(b.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-                  o.textContent = `${ts} — ${b.label.slice(0, 32)}`;
-                  bkSel.appendChild(o);
-              }
-              bkSel.addEventListener('change', async () => {
-                  const bId = bkSel.value;
-                  if (!bId) return;
-                  bkSel.disabled = true;
-                  const ok = entity.isPersona
-                      ? await undoPersonaEdit(entity.avatar, bId)
-                      : await undoCardEdit(entity.char, bId);
-                  bkSel.disabled = false;
-                  bkSel.value = '';
-                  if (ok) {
-                      toastr.success(entity.isPersona ? 'Persona restored from backup.' : 'Character restored from backup.', EXT_DISPLAY);
-                      _renderCharDetail(entity);
-                  } else {
-                      toastr.error('Failed to restore backup.', EXT_DISPLAY);
-                  }
-              });
-              bannerActions.appendChild(bkSel);
-          }
-      }
-
-      banner.appendChild(bannerActions);
-
-      const tabs = document.createElement('div');
-      tabs.className = 'scp-char-tabs';
-      const tabInfo = document.createElement('button');
-      tabInfo.className = 'scp-char-tab active';
-      tabInfo.textContent = 'Current Info';
-      const tabOv = document.createElement('button');
-      tabOv.className = 'scp-char-tab';
-      tabOv.textContent = 'Overrides';
-      tabOv.disabled = entity.isPersona;
-      tabs.appendChild(tabInfo);
-      tabs.appendChild(tabOv);
-      main.appendChild(tabs);
-
-      const paneInfo = _buildCurrentInfoTab(entity, saveBtn, revertBtn);
-      const paneOv = entity.isPersona ? null : _buildOverridesTab(entity);
-      main.appendChild(paneInfo);
-      if (paneOv) { paneOv.style.display = 'none'; main.appendChild(paneOv); }
-
-      const showInfoTab = () => {
-          tabInfo.classList.add('active'); tabOv.classList.remove('active');
-          paneInfo.style.display = ''; if (paneOv) paneOv.style.display = 'none';
-          bannerActions.style.display = 'flex';
-          _lastActiveTab = 'info';
-      };
-      const showOvTab = () => {
-          if (entity.isPersona) return;
-          tabOv.classList.add('active'); tabInfo.classList.remove('active');
-          paneInfo.style.display = 'none'; paneOv.style.display = '';
-          bannerActions.style.display = 'none';
-          _lastActiveTab = 'overrides';
-      };
-
-      tabInfo.addEventListener('click', showInfoTab);
-      tabOv.addEventListener('click', showOvTab);
-
-      // Restore last active tab
-      if (_lastActiveTab === 'overrides' && !entity.isPersona) {
-          showOvTab();
-      }
-
-      // Restore scroll position after layout
-      requestAnimationFrame(() => { main.scrollTop = _lastScrollTop; });
-  }
-
-  // ─── Public API ───────────────────────────────────────────────────────────────
-
-  function openCharacterManager() {
-      const overlay = document.getElementById('scp-char-overlay');
-      if (!overlay) return;
-
-      // Move panel inside copilot window for inline display
-      const win = document.getElementById('scp-window');
-      if (win && overlay.parentElement !== win) {
-          win.appendChild(overlay);
-      }
-
-      applyCustomTheme(getSettings().customTheme || THEME_PRESETS.default);
-      _renderCharList();
-      overlay.style.display = 'flex';
-      bringWindowToFront();
-  }
-
-  async function closeCharacterManager() {
-      const overlay = document.getElementById('scp-char-overlay');
-      if (!overlay) return;
-
-      // Save scroll position before close
-      const mainEl = document.getElementById('scp-char-main');
-      if (mainEl) _lastScrollTop = mainEl.scrollTop;
-
-      if (_currentIsDirty && _currentSaveFn) {
-          _showUnsavedDialog(
-              async () => {
-                  const ok = await _currentSaveFn();
-                  if (ok !== false) {
-                      _currentIsDirty = false; _currentSaveFn = null;
-                      overlay.style.display = 'none';
-                  }
-              },
-              () => {
-                  _currentIsDirty = false; _currentSaveFn = null;
-                  overlay.style.display = 'none';
-              }
-          );
-          return;
-      }
-
-      _currentIsDirty = false;
-      _currentSaveFn = null;
-      overlay.style.display = 'none';
-  }
-
-  function resetCharManagerOnChatChange() {
-      if (_currentIsDirty) return;
-      _selectedEntityId = null;
-      _lastScrollTop = 0;
-      const overlay = document.getElementById('scp-char-overlay');
-      if (overlay && overlay.style.display !== 'none' && overlay.style.display !== '') {
-          _renderCharList();
-      }
-  }
-
-  function setupCharacterManagerListeners() {
-      const overlay = document.getElementById('scp-char-overlay');
-      if (!overlay) return;
-      let _mouseDownTarget = null;
-      overlay.addEventListener('mousedown', e => { _mouseDownTarget = e.target; });
-      overlay.addEventListener('click', e => { if (e.target === overlay && _mouseDownTarget === overlay) closeCharacterManager(); });
-      document.getElementById('scp-char-close')?.addEventListener('click', () => closeCharacterManager());
-
-      document.querySelectorAll('#scp-char-scope-tabs .scp-mgr-scope-btn').forEach(btn => {
-          btn.addEventListener('click', () => {
-              _charScope = btn.dataset.scope || 'session';
-              _renderCharList();
-          });
-      });
-
-      document.getElementById('scp-char-search')?.addEventListener('input', (e) => {
-          _charSearchQuery = e.target.value || '';
-          _renderCharList();
-      });
-  }
-
-  var featureCharacterManagerUi = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    closeCharacterManager: closeCharacterManager,
-    openCharacterManager: openCharacterManager,
-    resetCharManagerOnChatChange: resetCharManagerOnChatChange,
-    setupCharacterManagerListeners: setupCharacterManagerListeners
-  });
 
   // Reads why a provider stopped (finish reason, safety block, in-stream error) from the raw
   // response of a generation request.
@@ -24968,1240 +26053,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
     runToolRounds: runToolRounds
   });
 
-  // ─── Quick Prompts ───────────────────────────────────────────────────────────
-
-  function renderQuickPromptsBar() {
-      const bar = document.getElementById('scp-qp-bar');
-      const toggleBtn = document.getElementById('scp-qp-toggle-btn');
-      if (!bar) return;
-      const s = getSettings();
-      const prompts = s.quickPrompts || [];
-      const visible = s.quickPromptsVisible && prompts.length > 0;
-
-      bar.innerHTML = '';
-      for (const qp of prompts) {
-          const btn = document.createElement('button');
-          btn.className = 'scp-qp-chip';
-          const truncTitle = qp.text.length > 100 ? qp.text.slice(0, 100) + '…' : qp.text;
-          btn.title = truncTitle;
-          btn.innerHTML = `<span class="scp-qp-icon">${escHtml(qp.icon || '⚡')}</span><span class="scp-qp-label">${escHtml(qp.label || '')}</span>`;
-          btn.addEventListener('click', () => {
-              const input = document.getElementById('scp-input');
-              if (!input) return;
-              const cur = (input.value || '').trim();
-              const isExistingQP = cur && prompts.some(p => (p?.text || '').trim() === cur);
-              if (cur && !isExistingQP && !cur.startsWith(qp.text.trim())) {
-                  input.value = `${qp.text}\n\n${cur}`;
-              } else {
-                  input.value = qp.text;
-              }
-              autoResize(input);
-              input.focus();
-              input.setSelectionRange(input.value.length, input.value.length);
-              recordStat(SM.qp);
-          });
-          bar.appendChild(btn);
-      }
-
-      if (visible) {
-          bar.classList.add('scp-qp-bar--open');
-      } else {
-          bar.classList.remove('scp-qp-bar--open');
-      }
-      if (toggleBtn) toggleBtn.classList.toggle('active', s.quickPromptsVisible);
-  }
-
-  let _qpIconPickerEl = null;
-
-  function showQPIconPicker(anchorEl, currentIcon, onSelect) {
-      if (_qpIconPickerEl && _qpIconPickerEl.__anchor === anchorEl) { 
-          _qpIconPickerEl.remove(); 
-          _qpIconPickerEl = null; 
-          return; 
-      }
-      if (_qpIconPickerEl) { _qpIconPickerEl.remove(); _qpIconPickerEl = null; }
-      
-      const pop = document.createElement('div');
-      pop.className = 'scp-qp-icon-picker';
-      pop.__anchor = anchorEl;
-
-      for (const emoji of QP_ICON_POOL) {
-          const btn = document.createElement('button');
-          btn.className = `scp-qp-icon-option${emoji === currentIcon ? ' active' : ''}`;
-          btn.textContent = emoji;
-          btn.addEventListener('click', () => { onSelect(emoji); pop.remove(); _qpIconPickerEl = null; });
-          pop.appendChild(btn);
-      }
-      document.body.appendChild(pop);
-      _qpIconPickerEl = pop;
-      const rect = anchorEl.getBoundingClientRect();
-      pop.style.cssText = `position:fixed;z-index:2147483060;top:${rect.bottom + 4}px;left:${rect.left}px`;
-      requestAnimationFrame(() => {
-          const pr = pop.getBoundingClientRect();
-          if (pr.right > window.innerWidth - 8) pop.style.left = `${window.innerWidth - pr.width - 8}px`;
-          if (pr.bottom > window.innerHeight - 8) pop.style.top = `${rect.top - pr.height - 6}px`;
-      });
-      const onOut = e => {
-          if (!pop.contains(e.target) && e.target !== anchorEl) {
-              pop.remove(); _qpIconPickerEl = null;
-              document.removeEventListener('mousedown', onOut, true);
-          }
-      };
-      setTimeout(() => document.addEventListener('mousedown', onOut, true), 0);
-  }
-
-  // ─── Preset Dropdown ───────────────────────────────────────────
-
-  let _activePresetPanel = null;
-
-  function openPresetDropdown(triggerEl, groups, onSelect, opts = {}) {
-      const { placeholder = 'Search…', width = 320, emptyText = 'Nothing here' } = opts;
-
-      if (_activePresetPanel) {
-          _activePresetPanel.remove();
-          _activePresetPanel = null;
-          triggerEl.classList.remove('open');
-          return;
-      }
-
-      triggerEl.classList.add('open');
-
-      const panel = document.createElement('div');
-      panel.className = 'scp-pdd-panel';
-      panel.style.width = `${width}px`;
-      _activePresetPanel = panel;
-
-      const allItems = groups.flatMap(g => g.items);
-
-      if (allItems.length > 6) {
-          const sw = document.createElement('div');
-          sw.className = 'scp-pdd-search-wrap';
-          const si = document.createElement('input');
-          si.type = 'text'; si.placeholder = placeholder;
-          si.className = 'scp-pdd-search';
-          si.addEventListener('input', () => renderContent(si.value.trim().toLowerCase()));
-          sw.appendChild(si);
-          panel.appendChild(sw);
-          setTimeout(() => si.focus(), 60);
-      }
-
-      const listEl = document.createElement('div');
-      listEl.className = 'scp-pdd-list';
-      panel.appendChild(listEl);
-
-      const renderContent = (q = '') => {
-          listEl.innerHTML = '';
-          let totalShown = 0;
-          groups.forEach(group => {
-              const filtered = q
-                  ? group.items.filter(it => it.name.toLowerCase().includes(q) || (it.preview || '').toLowerCase().includes(q))
-                  : group.items;
-              if (!filtered.length) return;
-              totalShown += filtered.length;
-              if (group.label) {
-                  const hdr = document.createElement('div');
-                  hdr.className = 'scp-pdd-group-label';
-                  hdr.textContent = group.label;
-                  listEl.appendChild(hdr);
-              }
-              filtered.forEach(item => {
-                  const row = document.createElement('div');
-                  row.className = 'scp-pdd-item';
-                  const top = document.createElement('div');
-                  top.className = 'scp-pdd-item-top';
-                  const name = document.createElement('span');
-                  name.className = 'scp-pdd-item-name';
-                  name.textContent = item.name;
-                  top.appendChild(name);
-                  if (item.badge) {
-                      const b = document.createElement('span');
-                      b.className = `scp-pdd-badge scp-pdd-badge--${item.badge}`;
-                      b.textContent = item.badge;
-                      top.appendChild(b);
-                  }
-                  row.appendChild(top);
-                  if (item.preview) {
-                      const prev = document.createElement('div');
-                      prev.className = 'scp-pdd-item-preview';
-                      prev.textContent = item.preview;
-                      row.appendChild(prev);
-                  }
-                  row.addEventListener('click', () => {
-                      onSelect(item.value, item.name, item);
-                      closePresetPanel();
-                  });
-                  listEl.appendChild(row);
-              });
-          });
-          if (!totalShown) {
-              const empty = document.createElement('div');
-              empty.className = 'scp-pdd-empty';
-              empty.textContent = q ? 'No results' : emptyText;
-              listEl.appendChild(empty);
-          }
-      };
-
-      renderContent();
-      document.body.appendChild(panel);
-
-      const rect = triggerEl.getBoundingClientRect();
-      panel.style.cssText += `;position:fixed;z-index:2147483060;top:${rect.bottom + 5}px;left:${rect.left}px;max-width:calc(100vw - 16px)`;
-      requestAnimationFrame(() => {
-          const pr = panel.getBoundingClientRect();
-          if (pr.right > window.innerWidth - 8) panel.style.left = `${window.innerWidth - pr.width - 8}px`;
-          if (pr.bottom > window.innerHeight - 8) panel.style.top = `${rect.top - pr.height - 5}px`;
-      });
-
-      setTimeout(() => {
-          const onOut = e => {
-              if (!panel.contains(e.target) && e.target !== triggerEl) {
-                  closePresetPanel();
-                  document.removeEventListener('mousedown', onOut, true);
-              }
-          };
-          document.addEventListener('mousedown', onOut, true);
-      }, 0);
-  }
-
-  function closePresetPanel() {
-      if (_activePresetPanel) { _activePresetPanel.remove(); _activePresetPanel = null; }
-      document.querySelectorAll('.scp-pdd-trigger.open, .scp-preset-mgr-trigger.open')
-          .forEach(el => el.classList.remove('open'));
-  }
-
-  function buildPromptPresetManager(containerEl, getTextFn, setTextFn, dictKey = 'promptPresets') {
-      if (!containerEl) return;
-      containerEl.innerHTML = '';
-      const s = getSettings();
-      if (!s[dictKey]) s[dictKey] = {};
-
-      let _activeName = '';
-      let _activeSource = '';
-
-      const bar = document.createElement('div');
-      bar.className = 'scp-preset-mgr-bar';
-
-      const trigger = document.createElement('button');
-      trigger.type = 'button';
-      trigger.className = 'scp-preset-mgr-trigger';
-      trigger.innerHTML = `<span class="scp-pmt-label">Select a preset…</span><svg class="scp-pmt-chevron" xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>`;
-
-      const labelEl = trigger.querySelector('.scp-pmt-label');
-
-      const setActive = (name, source) => {
-          _activeName = name;
-          _activeSource = source;
-          labelEl.textContent = name || 'Select a preset…';
-          trigger.classList.toggle('scp-pmt--has-value', !!name);
-          updateBtnStates();
-      };
-
-      const buildGroups = () => {
-          const groups = [];
-          const profileItems = Object.keys(s.profiles || {})
-              .filter(n => s.profiles[n].systemPrompt)
-              .map(n => ({
-                  name: n,
-                  value: s.profiles[n].systemPrompt,
-                  preview: (s.profiles[n].systemPrompt || '').replace(/\s+/g, ' ').slice(0, 80),
-                  badge: 'profile',
-                  _source: 'profile',
-              }));
-          if (profileItems.length) groups.push({ label: 'From Profiles', items: profileItems });
-
-          const customItems = Object.keys(s[dictKey])
-              .map(n => ({
-                  name: n,
-                  value: s[dictKey][n],
-                  preview: (s[dictKey][n] || '').replace(/\s+/g, ' ').slice(0, 80),
-                  badge: 'custom',
-                  _source: 'custom',
-              }));
-          if (customItems.length) groups.push({ label: 'Custom Presets', items: customItems });
-          return groups;
-      };
-
-      trigger.addEventListener('click', () => {
-          const groups = buildGroups();
-          openPresetDropdown(trigger, groups, (value, name, item) => {
-              setTextFn(value);
-              setActive(name, item._source || 'custom');
-          }, { placeholder: 'Search presets…', width: 360, emptyText: 'No presets saved yet' });
-      });
-
-      const mkBtn = (icon, title, cls, cb) => {
-          const b = document.createElement('button');
-          b.type = 'button';
-          b.className = `scp-preset-mgr-btn${cls ? ' ' + cls : ''}`;
-          b.title = title;
-          b.innerHTML = `<i class="fa-solid fa-${icon}"></i>`;
-          b.addEventListener('click', cb);
-          return b;
-      };
-
-      const saveBtn = mkBtn('floppy-disk', 'Save preset', '', async () => {
-          if (_activeName && _activeSource === 'custom') {
-              s[dictKey][_activeName] = getTextFn();
-              saveSettings();
-              toastr.success(`Saved preset "${escHtml(_activeName)}"`, EXT_DISPLAY);
-          } else {
-              const name = await showCustomDialog({ type: 'prompt', title: 'Save Prompt Preset', message: 'Preset name:', placeholder: 'My Preset' });
-              if (!name?.trim()) return;
-              s[dictKey][name.trim()] = getTextFn();
-              saveSettings();
-              setActive(name.trim(), 'custom');
-              toastr.success(`Saved preset "${escHtml(name.trim())}"`, EXT_DISPLAY);
-          }
-      });
-
-      const renameBtn = mkBtn('pen', 'Rename selected custom preset', '', async () => {
-          if (!_activeName || _activeSource !== 'custom') { toastr.info('Select a custom preset first.', EXT_DISPLAY); return; }
-          const newName = await showCustomDialog({ type: 'prompt', title: 'Rename Preset', message: 'New name:', defaultValue: _activeName });
-          if (!newName?.trim() || newName.trim() === _activeName) return;
-          s[dictKey][newName.trim()] = s[dictKey][_activeName];
-          delete s[dictKey][_activeName];
-          saveSettings();
-          setActive(newName.trim(), 'custom');
-      });
-
-      const deleteBtn = mkBtn('trash', 'Delete selected custom preset', 'danger', async () => {
-          if (!_activeName || _activeSource !== 'custom') { toastr.info('Only custom presets can be deleted.', EXT_DISPLAY); return; }
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Preset', message: `Delete "${_activeName}"?` });
-          if (!ok) return;
-          delete s[dictKey][_activeName];
-          saveSettings();
-          setActive('', '');
-      });
-
-      const updateBtnStates = () => {
-          const isCustom = !!_activeName && _activeSource === 'custom';
-          renameBtn.disabled = !isCustom;
-          deleteBtn.disabled = !isCustom;
-          renameBtn.style.opacity = isCustom ? '1' : '0.35';
-          deleteBtn.style.opacity = isCustom ? '1' : '0.35';
-      };
-      updateBtnStates();
-
-      bar.appendChild(trigger);
-      bar.appendChild(saveBtn);
-      bar.appendChild(renameBtn);
-      bar.appendChild(deleteBtn);
-      containerEl.appendChild(bar);
-  }
-
-  function buildQPSetManager(containerEl, onSetLoaded) {
-      if (!containerEl) return;
-      containerEl.innerHTML = '';
-      const s = getSettings();
-      if (!s.quickPromptSets) s.quickPromptSets = {};
-
-      let _activeName = s.activeQuickPromptSet || '';
-
-      const bar = document.createElement('div');
-      bar.className = 'scp-preset-mgr-bar';
-
-      const trigger = document.createElement('button');
-      trigger.type = 'button';
-      trigger.className = 'scp-preset-mgr-trigger';
-      const getLabel = name => {
-          if (!name) return 'Select a set…';
-          const count = (s.quickPromptSets[name] || []).length;
-          return `${name}  (${count})`;
-      };
-      trigger.innerHTML = `<span class="scp-pmt-label">${escHtml(getLabel(_activeName))}</span><svg class="scp-pmt-chevron" xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>`;
-
-      const labelEl = trigger.querySelector('.scp-pmt-label');
-
-      const setActive = name => {
-          _activeName = name;
-          labelEl.textContent = getLabel(name);
-          trigger.classList.toggle('scp-pmt--has-value', !!name);
-          updateBtnStates();
-      };
-
-      const buildGroups = () => {
-          const items = Object.keys(s.quickPromptSets).map(name => ({
-              name,
-              value: name,
-              preview: `${(s.quickPromptSets[name] || []).length} prompts: ` +
-                  (s.quickPromptSets[name] || []).map(q => `${q.icon || '⚡'} ${q.label}`).join(', ').slice(0, 80),
-              badge: name === s.activeQuickPromptSet ? 'active' : null,
-          }));
-          return [{ label: items.length ? 'Saved Sets' : null, items }];
-      };
-
-      trigger.addEventListener('click', () => {
-          openPresetDropdown(trigger, buildGroups(), (value) => {
-              if (!s.quickPromptSets[value]) return;
-              s.quickPrompts = JSON.parse(JSON.stringify(s.quickPromptSets[value]));
-              s.activeQuickPromptSet = value;
-              saveSettings();
-              setActive(value);
-              renderQuickPromptsBar();
-              if (onSetLoaded) onSetLoaded();
-              toastr.success(`Loaded set "${escHtml(value)}"`, EXT_DISPLAY);
-          }, { placeholder: 'Search sets…', width: 340, emptyText: 'No sets saved yet. Save one below.' });
-      });
-
-      const mkBtn = (icon, title, cls, cb) => {
-          const b = document.createElement('button');
-          b.type = 'button';
-          b.className = `scp-preset-mgr-btn${cls ? ' ' + cls : ''}`;
-          b.title = title;
-          b.innerHTML = `<i class="fa-solid fa-${icon}"></i>`;
-          b.addEventListener('click', cb);
-          return b;
-      };
-
-      const saveBtn = mkBtn('floppy-disk', 'Save current prompts to active set (or new)', '', async () => {
-          let name = _activeName;
-          if (!name) {
-              name = await showCustomDialog({ type: 'prompt', title: 'Save Prompt Set', message: 'Set name:', placeholder: 'My Set' });
-              if (!name?.trim()) return;
-              name = name.trim();
-          }
-          s.quickPromptSets[name] = JSON.parse(JSON.stringify(s.quickPrompts));
-          s.activeQuickPromptSet = name;
-          saveSettings();
-          setActive(name);
-          toastr.success(`Saved set "${escHtml(name)}"`, EXT_DISPLAY);
-      });
-
-      const saveAsBtn = mkBtn('plus', 'Save current prompts as a new set', '', async () => {
-          const name = await showCustomDialog({ type: 'prompt', title: 'New Prompt Set', message: 'Set name:', placeholder: 'My New Set' });
-          if (!name?.trim()) return;
-          const n = name.trim();
-          s.quickPromptSets[n] = JSON.parse(JSON.stringify(s.quickPrompts));
-          s.activeQuickPromptSet = n;
-          saveSettings();
-          setActive(n);
-          toastr.success(`Created set "${escHtml(n)}"`, EXT_DISPLAY);
-      });
-
-      const renameBtn = mkBtn('pen', 'Rename selected set', '', async () => {
-          if (!_activeName) { toastr.info('Select a set first.', EXT_DISPLAY); return; }
-          const newName = await showCustomDialog({ type: 'prompt', title: 'Rename Set', message: 'New name:', defaultValue: _activeName });
-          if (!newName?.trim() || newName.trim() === _activeName) return;
-          const n = newName.trim();
-          s.quickPromptSets[n] = s.quickPromptSets[_activeName];
-          delete s.quickPromptSets[_activeName];
-          if (s.activeQuickPromptSet === _activeName) s.activeQuickPromptSet = n;
-          saveSettings();
-          setActive(n);
-      });
-
-      const deleteBtn = mkBtn('trash', 'Delete selected set', 'danger', async () => {
-          if (!_activeName) { toastr.info('Select a set first.', EXT_DISPLAY); return; }
-          const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Set', message: `Delete set "${_activeName}"?` });
-          if (!ok) return;
-          delete s.quickPromptSets[_activeName];
-          if (s.activeQuickPromptSet === _activeName) s.activeQuickPromptSet = '';
-          saveSettings();
-          setActive('');
-      });
-
-      const updateBtnStates = () => {
-          const has = !!_activeName;
-          renameBtn.disabled = !has; renameBtn.style.opacity = has ? '1' : '0.35';
-          deleteBtn.disabled = !has; deleteBtn.style.opacity = has ? '1' : '0.35';
-      };
-      updateBtnStates();
-
-      bar.appendChild(trigger);
-      bar.appendChild(saveBtn);
-      bar.appendChild(saveAsBtn);
-      bar.appendChild(renameBtn);
-      bar.appendChild(deleteBtn);
-      containerEl.appendChild(bar);
-  }
-
-  // ─── Sounds ─────────────────────────────────────────────────────────────
-
-  const _SOUND_PRESETS = {
-      none:    { label: 'None' },
-      chime:   { label: 'Chime' },
-      bell:    { label: 'Bell' },
-      soft:    { label: 'Soft Ping' },
-      digital: { label: 'Digital Blip' },
-      pop:     { label: 'Pop' },
-  };
-
-  function _synthSound(type, volume = 80) {
-      try {
-          const ctx = new (window.AudioContext || window.webkitAudioContext)();
-          const masterGain = ctx.createGain();
-          masterGain.gain.value = Math.max(0, Math.min(1, volume / 100));
-          masterGain.connect(ctx.destination);
-          const now = ctx.currentTime;
-
-          if (type === 'chime') {
-              [523.25, 659.25, 783.99].forEach((freq, i) => {
-                  const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = freq;
-                  const og = ctx.createGain();
-                  o.connect(og); og.connect(masterGain);
-                  og.gain.setValueAtTime(0, now + i * 0.12);
-                  og.gain.linearRampToValueAtTime(0.18, now + i * 0.12 + 0.02);
-                  og.gain.exponentialRampToValueAtTime(0.001, now + i * 0.12 + 0.5);
-                  o.start(now + i * 0.12); o.stop(now + i * 0.12 + 0.5);
-              });
-          } else if (type === 'bell') {
-              const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = 880;
-              const og = ctx.createGain();
-              o.connect(og); og.connect(masterGain);
-              og.gain.setValueAtTime(0.25, now);
-              og.gain.exponentialRampToValueAtTime(0.001, now + 1.2);
-              o.start(now); o.stop(now + 1.2);
-          } else if (type === 'soft') {
-              const o = ctx.createOscillator(); o.type = 'sine'; o.frequency.value = 660;
-              const og = ctx.createGain();
-              o.connect(og); og.connect(masterGain);
-              og.gain.setValueAtTime(0, now);
-              og.gain.linearRampToValueAtTime(0.15, now + 0.05);
-              og.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
-              o.start(now); o.stop(now + 0.4);
-          } else if (type === 'digital') {
-              [440, 880].forEach((freq, i) => {
-                  const o = ctx.createOscillator(); o.type = 'square'; o.frequency.value = freq;
-                  const og = ctx.createGain();
-                  o.connect(og); og.connect(masterGain);
-                  og.gain.setValueAtTime(0.08, now + i * 0.07);
-                  og.gain.exponentialRampToValueAtTime(0.001, now + i * 0.07 + 0.12);
-                  o.start(now + i * 0.07); o.stop(now + i * 0.07 + 0.12);
-              });
-          } else if (type === 'pop') {
-              const o = ctx.createOscillator(); o.type = 'sine';
-              o.frequency.setValueAtTime(600, now);
-              o.frequency.exponentialRampToValueAtTime(200, now + 0.1);
-              const og = ctx.createGain();
-              o.connect(og); og.connect(masterGain);
-              og.gain.setValueAtTime(0.22, now);
-              og.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
-              o.start(now); o.stop(now + 0.15);
-          }
-          setTimeout(() => ctx.close(), 2000);
-      } catch (_) {}
-  }
-
-  function playCompletionSound(force = false) {
-      const s = getSettings();
-      const soundType = s.completionSound || 'none';
-      const vol = s.completionSoundVolume ?? 80;
-      if (soundType === 'none') return;
-      if (!force && s.completionSoundOnlyWhenUnfocused && document.hasFocus()) return;
-
-      if (soundType.startsWith('custom_') && s.customSounds && s.customSounds[soundType]) {
-          try {
-              const audio = new Audio(s.customSounds[soundType].data);
-              audio.volume = vol / 100;
-              audio.play().catch(() => {});
-          } catch (_) {}
-          return;
-      }
-
-      if (soundType === 'custom' && s.completionSoundData) {
-          try {
-              const audio = new Audio(s.completionSoundData);
-              audio.volume = vol / 100;
-              audio.play().catch(() => {});
-          } catch (_) {}
-          return;
-      }
-      
-      if (_SOUND_PRESETS[soundType] && soundType !== 'none') {
-          _synthSound(soundType, vol);
-      }
-  }
-
-  // ─── Changelog ───────────────────────────────────────────────────────────────
-
-  function buildChangelogHTML() {
-      const current = CHANGELOG[0];
-      const past = CHANGELOG.slice(1);
-
-      const notesHTML = current.notes
-          .map(n => `<li>${n}</li>`)
-          .join('');
-
-      let historyHTML = '';
-      if (past.length) {
-          historyHTML = `<div class="scp-cl-history">` +
-              past.map(entry => {
-                  const li = (entry.notes || []).map(n => `<li>${n}</li>`).join('');
-                  return `<details class="scp-cl-entry">
-                    <summary class="scp-cl-entry-summary">
-                        <span class="scp-cl-entry-ver">v${escHtml(entry.version)}</span>
-                        <span style="flex:1;opacity:.5">${escHtml(entry.date || '')}</span>
-                    </summary>
-                    <div class="scp-cl-entry-body"><ul>${li}</ul></div>
-                </details>`;
-              }).join('') +
-              `</div>`;
-      }
-
-      return `<div class="scp-cl-current">
-        <div class="scp-cl-version-badge">✦ Version ${escHtml(current.version)} ${current.date ? '· ' + escHtml(current.date) : ''}</div>
-        <div class="scp-cl-notes"><ul>${notesHTML}</ul></div>
-    </div>${historyHTML}`;
-  }
-
-  function openChangelog() {
-      const modal = document.getElementById('scp-changelog-modal');
-      if (!modal) return;
-      const body = document.getElementById('scp-changelog-body');
-      if (body) body.innerHTML = buildChangelogHTML();
-      modal.style.display = 'flex';
-      Promise.resolve().then(function () { return uiWindow; }).then(m => m.bringWindowToFront());
-  }
-
-  function closeChangelog() {
-      const modal = document.getElementById('scp-changelog-modal');
-      if (modal) modal.style.display = 'none';
-  }
-
-  function checkChangelogAutoShow() {
-      const s = getSettings();
-      const current = CHANGELOG[0];
-      const currentVersion = current?.version || '';
-      if (s.changelogAutoShow && current?.announce !== false && s.lastSeenVersion !== currentVersion) {
-          s.lastSeenVersion = currentVersion;
-          saveSettings();
-          setTimeout(openChangelog, 800);
-      } else if (s.lastSeenVersion !== currentVersion) {
-          s.lastSeenVersion = currentVersion;
-          saveSettings();
-      }
-  }
-
-  function setupChangelogListeners() {
-      const modal = document.getElementById('scp-changelog-modal');
-      if (!modal) return;
-      document.getElementById('scp-changelog-close')?.addEventListener('click', closeChangelog);
-      let _mdTarget = null;
-      modal.addEventListener('mousedown', e => { _mdTarget = e.target; });
-      modal.addEventListener('click', e => { if (e.target === modal && _mdTarget === modal) closeChangelog(); });
-  }
-
-  function renderFavoritesPanel() {
-      const listEl = document.getElementById('scp-fav-list');
-      const emptyEl = document.getElementById('scp-fav-empty');
-      if (!listEl) return;
-
-      const starredIds = getStarredMessages();
-      const session = getCurrentSession();
-      const starred = session.messages.filter(m => starredIds.includes(m.id));
-
-      listEl.querySelectorAll('.scp-fav-item').forEach(el => el.remove());
-
-      if (!starred.length) {
-          if (emptyEl) emptyEl.style.display = '';
-          return;
-      }
-      if (emptyEl) emptyEl.style.display = 'none';
-
-      const frag = document.createDocumentFragment();
-      starred.forEach(msg => {
-          const item = document.createElement('div');
-          item.className = 'scp-fav-item';
-          item.dataset.msgId = msg.id;
-
-          const raw = msg.content.replace(/```[\s\S]*?```/g, '[code]').replace(/<[^>]+>/g, '').trim();
-          const preview = raw.length > 140 ? raw.slice(0, 140) + '…' : raw;
-          const roleLabel = msg.role === 'user' ? 'User' : 'Copilot';
-          const time = new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
-          item.innerHTML = `
-            <span class="scp-fav-item-icon">${I.starFill}</span>
-            <div class="scp-fav-item-body">
-                <div class="scp-fav-item-meta">
-                    <span class="scp-fav-item-role">${escHtml(roleLabel)}</span>
-                    <span>${escHtml(time)}</span>
-                </div>
-                <div class="scp-fav-item-text">${escHtml(preview)}</div>
-            </div>
-            <button class="scp-fav-item-remove" title="Remove from starred">✕</button>`;
-
-          item.addEventListener('click', e => {
-              if (e.target.classList.contains('scp-fav-item-remove')) return;
-              closeFavoritesPanel();
-              const msgEl = document.querySelector(`.scp-msg[data-id="${msg.id}"]`);
-              if (!msgEl) return;
-              msgEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-              requestAnimationFrame(() => {
-                  msgEl.classList.remove('scp-msg-flash');
-                  void msgEl.offsetWidth;
-                  msgEl.classList.add('scp-msg-flash');
-                  msgEl.addEventListener('animationend', () => msgEl.classList.remove('scp-msg-flash'), { once: true });
-              });
-          });
-
-          item.querySelector('.scp-fav-item-remove').addEventListener('click', e => {
-              e.stopPropagation();
-              toggleStarMessage(msg.id);
-              const msgEl = document.querySelector(`.scp-msg[data-id="${msg.id}"]`);
-              if (msgEl) {
-                  msgEl.classList.remove('scp-msg-starred');
-                  const btn = msgEl.querySelector('.scp-msg-btn-star');
-                  if (btn) { btn.classList.remove('starred'); btn.title = 'Star message'; }
-              }
-              renderFavoritesPanel();
-          });
-
-          frag.appendChild(item);
-      });
-      listEl.appendChild(frag);
-  }
-
-  function openFavoritesPanel() {
-      const panel = document.getElementById('scp-fav-panel');
-      const btn = document.getElementById('scp-fav-btn');
-      if (!panel) return;
-      renderFavoritesPanel();
-      panel.style.display = 'flex';
-      btn?.classList.add('active');
-  }
-
-  function closeFavoritesPanel() {
-      const panel = document.getElementById('scp-fav-panel');
-      const btn = document.getElementById('scp-fav-btn');
-      if (panel) panel.style.display = 'none';
-      btn?.classList.remove('active');
-  }
-
-  // ─── Context Inspector ──────────────────────────────────────────────────────
-
-  function _highlightContextText(raw) {
-      const masterRe = /(```[\s\S]*?(?:```|$))|(`[^`\n]*`)|(<\/?([\w:{}_-]+)[^>]*>|<!--[\s\S]*?-->)|(\{\{[^}\n]+\}\})/gi;
-      
-      let m;
-      masterRe.lastIndex = 0;
-      let tempEvents = [];
-      while ((m = masterRe.exec(raw)) !== null) {
-          if (m[1] !== undefined) tempEvents.push({ start: m.index, end: masterRe.lastIndex, type: 'code_block', match: m[1] });
-          else if (m[2] !== undefined) tempEvents.push({ start: m.index, end: masterRe.lastIndex, type: 'inline_code', match: m[2] });
-          else if (m[3] !== undefined) tempEvents.push({ start: m.index, end: masterRe.lastIndex, type: 'tag', match: m[3], tagName: m[4] });
-          else if (m[5] !== undefined) tempEvents.push({ start: m.index, end: masterRe.lastIndex, type: 'macro', match: m[5] });
-      }
-
-      const openStacks = {};
-      const validTags = new Set();
-
-      for (let i = 0; i < tempEvents.length; i++) {
-          const ev = tempEvents[i];
-          if (ev.type === 'tag') {
-              const match = ev.match;
-              if (match.startsWith('<!--') || match.endsWith('/>')) {
-                  validTags.add(ev.start);
-              } else {
-                  const isClose = match.startsWith('</');
-                  const tagName = ev.tagName;
-                  if (!tagName) continue;
-
-                  if (isClose) {
-                      if (openStacks[tagName] && openStacks[tagName].length > 0) {
-                          const openEvIndex = openStacks[tagName].pop();
-                          validTags.add(tempEvents[openEvIndex].start);
-                          validTags.add(ev.start);
-                      }
-                  } else {
-                      if (!openStacks[tagName]) openStacks[tagName] = [];
-                      openStacks[tagName].push(i);
-                  }
-              }
-          }
-      }
-
-      const events = [];
-      for (const ev of tempEvents) {
-          if (ev.type === 'tag' && !validTags.has(ev.start)) continue;
-          events.push([ev.start, ev.end, ev.type, ev.match, ev.tagName]);
-      }
-
-      let html = '', last = 0;
-      const KNOWN = new Set(['system_prompt','character_information','characters','character','lorebook_context','st_system_prompt','persistent_memory','summary_context','lorebook_management','character_management','chat_messages_editing','roleplay_context','entity_definitions','persona_configuration','operational_guidelines','{{user}}_persona', 'tool_calls_system', 'memory_system']);
-      let currentDepth = 0;
-      let emittedAnchors = new Set();
-
-      for (const [start, end, type, match, tagName] of events) {
-          if (start < last) continue;
-          html += escHtml(raw.slice(last, start));
-          
-          if (type === 'tag') {
-              const isClose = match.startsWith('</');
-              const isSelfClose = match.endsWith('/>');
-              const isComment = match.startsWith('<!--');
-
-              let applyDepth;
-              if (isComment || isSelfClose) {
-                  applyDepth = currentDepth;
-              } else if (isClose) {
-                  currentDepth = Math.max(0, currentDepth - 1);
-                  applyDepth = currentDepth;
-              } else {
-                  applyDepth = currentDepth;
-                  currentDepth++;
-              }
-
-              if (!isClose && !isComment && !isSelfClose && tagName) {
-                  if (KNOWN.has(tagName) || tagName.endsWith('_persona')) {
-                      if (!emittedAnchors.has(tagName)) {
-                          emittedAnchors.add(tagName);
-                          html += `<span id="scp-ctx-sec-${tagName}" class="scp-ctx-anchor"></span>`;
-                      }
-                  }
-              }
-              
-              const depthClass = Math.min(applyDepth, 5);
-              html += `<span class="scp-ctx-hl-tag scp-ctx-hl-tag-d${depthClass}">${escHtml(match)}</span>`;
-          } else if (type === 'macro') {
-              html += `<span class="scp-ctx-hl-macro">${escHtml(match)}</span>`;
-          } else if (type === 'code_block' || type === 'inline_code') {
-              html += escHtml(match);
-          }
-          last = end;
-      }
-      html += escHtml(raw.slice(last));
-      return html;
-  }
-
-  function _buildContextInspectorHTML(messages) {
-      const SECTION_LABELS = {
-          'system_prompt': 'System Prompt', 
-          'persistent_memory': 'Persistent Memory',
-          'lorebook_context': 'Lorebook', 
-          'characters': 'Characters',
-          '{{user}}_persona': 'User Persona',
-          'memory_system': 'Memory Management',
-          'lorebook_management': 'Lorebook Management',
-          'character_management': 'Character Management',
-          'chat_messages_editing': 'Chat Management',
-          'tool_calls_system': 'Tool Calls'
-      };
-      const KNOWN_SECS = new Set(Object.keys(SECTION_LABELS));
-      const ALIASES = {
-          'character_information': 'characters',
-          'character': 'characters'
-      };
-      const DISPLAY_ORDER = [
-          'system_prompt',
-          'persistent_memory',
-          'lorebook_context',
-          'characters',
-          '{{user}}_persona',
-          'memory_system',
-          'lorebook_management',
-          'character_management',
-          'chat_messages_editing',
-          'tool_calls_system'
-      ];
-
-      let navHtml = '', bodyHtml = '';
-      let seenSections = new Set();
-      
-      messages.forEach((msg, idx) => {
-          let raw = Array.isArray(msg.content)
-              ? msg.content.map(p => p.type === 'text' ? p.text : '[Image]').join('\n')
-              : (msg.content || '');
-
-          let displayRole = msg.role;
-          if (msg.role === 'user' && raw.includes('"type": "system_notification"')) {
-              displayRole = 'system';
-          }
-
-          const LABELS = { system:'■ SYSTEM', user:'▶ USER', assistant:'◀ ASSISTANT' };
-          const label = (LABELS[displayRole] || displayRole) + (idx > 0 ? ` #${idx}` : '');
-          const blockId = `scp-ctx-b${idx}`;
-
-          navHtml += `<button class="scp-ctx-nav-btn scp-ctx-nav-${displayRole}" data-t="${blockId}">${escHtml(label)}</button>`;
-
-          if (msg.role === 'system') {
-              const tagRe = /<([\w:{}_-]+)[^>]*>/g;
-              let tm;
-              tagRe.lastIndex = 0;
-              let foundMain = [];
-              let foundModules = [];
-
-              while ((tm = tagRe.exec(raw)) !== null) {
-                  let rawTag = tm[1];
-                  let tag = ALIASES[rawTag] ? ALIASES[rawTag] : rawTag;
-                  
-                  const isUserPersona = tag === '{{user}}_persona' || tag.endsWith('_persona');
-                  const key = isUserPersona ? '{{user}}_persona' : tag;
-
-                  if ((KNOWN_SECS.has(key) || isUserPersona) && !seenSections.has(key)) {
-                      seenSections.add(key);
-                      const secLabel = SECTION_LABELS[key] || (isUserPersona ? 'User Persona' : key);
-                      const secId = `scp-ctx-sec-${rawTag}`;
-                      
-                      if (['memory_system','lorebook_management','character_management','chat_messages_editing', 'tool_calls_system'].includes(key)) {
-                          foundModules.push({ key, id: secId, label: secLabel });
-                      } else {
-                          foundMain.push({ key, id: secId, label: secLabel });
-                      }
-                  }
-              }
-
-              const sortFn = (a, b) => {
-                  let idxA = DISPLAY_ORDER.indexOf(a.key);
-                  let idxB = DISPLAY_ORDER.indexOf(b.key);
-                  if (idxA === -1) idxA = 999;
-                  if (idxB === -1) idxB = 999;
-                  return idxA - idxB;
-              };
-
-              foundMain.sort(sortFn);
-              foundModules.sort(sortFn);
-
-              foundMain.forEach(item => {
-                  navHtml += `<button class="scp-ctx-nav-btn scp-ctx-nav-sub" data-t="${item.id}">&nbsp;&nbsp;◦ ${escHtml(item.label)}</button>`;
-              });
-
-              let moduleNavs = '';
-              foundModules.forEach(item => {
-                  moduleNavs += `<button class="scp-ctx-nav-btn scp-ctx-nav-sub" data-t="${item.id}">&nbsp;&nbsp;◦ ${escHtml(item.label)}</button>`;
-              });
-
-              if (moduleNavs) {
-                   navHtml += `<details class="scp-ctx-nav-details" open><summary class="scp-ctx-nav-btn" style="color:var(--scp-text)">▼ Modules</summary>${moduleNavs}</details>`;
-              }
-          }
-
-          const highlighted = _highlightContextText(raw);
-          bodyHtml += `<div class="scp-ctx-block" id="${blockId}">`;
-          bodyHtml += `<div class="scp-ctx-block-header scp-ctx-role-${displayRole}">${escHtml(label)}</div>`;
-          bodyHtml += `<div class="scp-ctx-block-sep"></div>`;
-          bodyHtml += `<div class="scp-ctx-block-body"><pre class="scp-ctx-pre">${highlighted}</pre></div>`;
-          bodyHtml += `</div>`;
-      });
-
-      const styleHtml = `<style>
-        .scp-ctx-hl-tag-d0 { color: #eff6ff !important; }
-        .scp-ctx-hl-tag-d1 { color: #bfdbfe !important; }
-        .scp-ctx-hl-tag-d2 { color: #93c5fd !important; }
-        .scp-ctx-hl-tag-d3 { color: rgb(106, 165, 236) !important; }
-        .scp-ctx-hl-tag-d4 { color: rgb(100, 158, 253) !important; }
-        .scp-ctx-hl-tag-d5 { color: rgb(74, 120, 221) !important; }
-    </style>`;
-
-      return `<div class="scp-ctx-inspector">${styleHtml}<nav class="scp-ctx-nav">${navHtml}</nav><div class="scp-ctx-body" id="scp-ctx-body">${bodyHtml}</div></div>`;
-  }
-
-  let _lastInspectorMessages = [];
-
-  async function openInspector() {
-      const sess = getCurrentSession();
-      const { getEffectiveSettings } = await Promise.resolve().then(function () { return session; });
-      const settings = getEffectiveSettings();
-      const inputEl = document.getElementById('scp-input');
-      const pendingText = inputEl ? inputEl.value.trim() : '';
-      const processedAtts = await _processAttachmentsBeforeSend(state.pendingAttachments, true);
-      
-      const messages = await assembleMessages(sess, settings, pendingText, processedAtts);
-      _lastInspectorMessages = messages;
-
-      const fmtEl = document.getElementById('scp-ctx-formatted');
-      const jsonEl = document.getElementById('scp-ctx-json');
-      const modalEl = document.getElementById('scp-ctx-modal');
-      
-      const modal = modalEl.querySelector('.scp-modal');
-      if (modal) {
-          modal.style.height = '75vh';
-      }
-      
-      const modalBody = modalEl.querySelector('.scp-modal-body');
-      if (modalBody) {
-          modalBody.style.padding = '0';
-          modalBody.style.overflow = 'hidden';
-          modalBody.style.display = 'flex';
-          modalBody.style.flexDirection = 'column';
-          modalBody.style.height = '100%';
-      }
-
-      if (fmtEl) {
-          fmtEl.style.height = '100%';
-          fmtEl.style.flex = '1';
-          fmtEl.style.overflow = 'hidden';
-          fmtEl.style.padding = '0';
-          fmtEl.innerHTML = _buildContextInspectorHTML(messages);
-          
-          fmtEl.querySelectorAll('.scp-ctx-nav-btn[data-t]').forEach(btn => {
-              btn.addEventListener('click', () => {
-                  const t = document.getElementById(btn.dataset.t);
-                  const bodyContainer = document.getElementById('scp-ctx-body');
-                  if (t && bodyContainer) {
-                      const topPos = t.offsetTop;
-                      bodyContainer.scrollTo({ top: topPos, behavior: 'smooth' });
-                  }
-              });
-          });
-      }
-      if (jsonEl) jsonEl.textContent = JSON.stringify(messages, null, 2);
-      modalEl.style.display = 'flex';
-      Promise.resolve().then(function () { return uiWindow; }).then(m => m.bringWindowToFront());
-      
-      setTimeout(() => {
-          const isJsonActive = document.querySelector('.scp-modal-tab.active')?.dataset.tab === 'json';
-          const targetEl = isJsonActive ? jsonEl : document.getElementById('scp-ctx-body');
-          if (targetEl) {
-              const prevBehavior = targetEl.style.scrollBehavior;
-              targetEl.style.scrollBehavior = 'auto';
-              targetEl.scrollTop = targetEl.scrollHeight;
-              targetEl.style.scrollBehavior = prevBehavior;
-          }
-      }, 0);
-  }
-
-  function buildSoundSettingsUI(container) {
-      if (!container) return;
-      container.innerHTML = '';
-      const s = getSettings();
-      if (!s.customSounds) s.customSounds = {};
-
-      if (s.completionSoundData && !s.customSounds['custom_legacy']) {
-          s.customSounds['custom_legacy'] = {
-              name: s.completionSoundFileName || 'Legacy Custom Sound',
-              data: s.completionSoundData
-          };
-          if (s.completionSound === 'custom') {
-              s.completionSound = 'custom_legacy';
-          }
-          delete s.completionSoundData;
-          delete s.completionSoundFileName;
-          saveSettings();
-      }
-
-      const isSP = container.id === 'scp-sp-sound-settings';
-
-      const typeRow = document.createElement('div');
-      typeRow.className = isSP ? 'scp-sp-field' : '';
-      if (!isSP) typeRow.style.marginTop = '10px';
-      
-      const typeLbl = document.createElement(isSP ? 'label' : 'b');
-      typeLbl.className = isSP ? 'scp-sp-label' : '';
-      if (!isSP) typeLbl.style.fontSize = '12px';
-      typeLbl.textContent = 'Completion Sound';
-      
-      const typeWrap = document.createElement('div');
-      typeWrap.style.cssText = 'display:flex;gap:6px;align-items:center';
-      if (!isSP) typeWrap.style.marginTop = '6px';
-      
-      const typeSel = document.createElement('select');
-      typeSel.className = isSP ? 'scp-sp-select text_pole' : 'text_pole';
-      typeSel.style.flex = '1';
-      
-      const renderDropdown = () => {
-          typeSel.innerHTML = '';
-          
-          const groupPreset = document.createElement('optgroup');
-          groupPreset.label = 'Presets';
-          for (const [key, preset] of Object.entries(_SOUND_PRESETS)) {
-              const opt = document.createElement('option');
-              opt.value = key; opt.textContent = preset.label;
-              groupPreset.appendChild(opt);
-          }
-          typeSel.appendChild(groupPreset);
-          
-          if (Object.keys(s.customSounds).length > 0) {
-              const groupCustom = document.createElement('optgroup');
-              groupCustom.label = 'Custom Sounds';
-              for (const [key, snd] of Object.entries(s.customSounds)) {
-                  const opt = document.createElement('option');
-                  opt.value = key; opt.textContent = snd.name;
-                  groupCustom.appendChild(opt);
-              }
-              typeSel.appendChild(groupCustom);
-          }
-          
-          typeSel.value = s.completionSound || 'none';
-          if (!typeSel.value) {
-              typeSel.value = 'none';
-              s.completionSound = 'none';
-              saveSettings();
-          }
-      };
-      renderDropdown();
-
-      const testBtn = document.createElement('button');
-      testBtn.className = isSP ? 'scp-action-btn' : 'menu_button interactable';
-      testBtn.innerHTML = `<i class="fa-solid fa-play"></i><span>Test</span>`;
-      if (!isSP) testBtn.style.flex = '0 0 auto';
-      testBtn.addEventListener('click', () => playCompletionSound(true));
-      
-      typeWrap.appendChild(typeSel);
-      typeWrap.appendChild(testBtn);
-      typeRow.appendChild(typeLbl);
-      typeRow.appendChild(typeWrap);
-      container.appendChild(typeRow);
-
-      const customActionsWrap = document.createElement('div');
-      customActionsWrap.style.cssText = isSP ? 'display:flex;gap:6px;margin-top:6px' : 'display:flex;gap:6px;margin-top:6px;align-items:center';
-      
-      const uploadBtn = document.createElement('button');
-      uploadBtn.className = isSP ? 'scp-action-btn' : 'menu_button interactable';
-      uploadBtn.innerHTML = `<i class="fa-solid fa-upload"></i><span>Upload Custom</span>`;
-      if (!isSP) uploadBtn.style.flex = '1';
-
-      uploadBtn.addEventListener('click', () => {
-          const inp = document.createElement('input');
-          inp.type = 'file'; inp.accept = 'audio/*';
-          inp.onchange = async () => {
-              const file = inp.files?.[0]; if (!file) return;
-              if (file.size > 5 * 1024 * 1024) { toastr.warning('Audio file too large (>5MB).', EXT_DISPLAY); return; }
-              
-              const { _fileToDataUrl } = await Promise.resolve().then(function () { return utilDom; });
-              const dataUrl = await _fileToDataUrl(file).catch(() => null);
-              if (!dataUrl) { toastr.error('Failed to load audio', EXT_DISPLAY); return; }
-              
-              const s2 = getSettings();
-              const id = 'snd_' + Date.now();
-              s2.customSounds[id] = { name: file.name, data: dataUrl };
-              s2.completionSound = id;
-              saveSettings();
-              
-              const allContainers = [document.getElementById('scp-sound-settings'), document.getElementById('scp-sp-sound-settings')].filter(Boolean);
-              allContainers.forEach(c => buildSoundSettingsUI(c));
-          };
-          inp.click();
-      });
-
-      const deleteBtn = document.createElement('button');
-      deleteBtn.className = isSP ? 'scp-action-btn scp-sp-danger-btn' : 'menu_button interactable';
-      deleteBtn.innerHTML = `<i class="fa-solid fa-trash"></i><span>Delete</span>`;
-      if (!isSP) deleteBtn.style.flex = '1';
-
-      deleteBtn.addEventListener('click', async () => {
-          const val = typeSel.value;
-          if (val.startsWith('custom_')) {
-              const ok = await showCustomDialog({ type: 'confirm', title: 'Delete Sound', message: 'Delete this custom sound?' });
-              if (!ok) return;
-              const s2 = getSettings();
-              delete s2.customSounds[val];
-              s2.completionSound = 'none';
-              saveSettings();
-              renderDropdown();
-              updateCustomActions();
-              
-              const otherContainers = [document.getElementById('scp-sound-settings'), document.getElementById('scp-sp-sound-settings')].filter(c => c && c !== container);
-              otherContainers.forEach(c => buildSoundSettingsUI(c));
-          }
-      });
-      
-      customActionsWrap.appendChild(uploadBtn);
-      customActionsWrap.appendChild(deleteBtn);
-      container.appendChild(customActionsWrap);
-
-      const updateCustomActions = () => {
-          deleteBtn.style.display = typeSel.value.startsWith('custom_') ? '' : 'none';
-      };
-      updateCustomActions();
-
-      typeSel.addEventListener('change', () => {
-          getSettings().completionSound = typeSel.value;
-          saveSettings();
-          updateCustomActions();
-          const otherContainers = [document.getElementById('scp-sound-settings'), document.getElementById('scp-sp-sound-settings')].filter(c => c && c !== container);
-          otherContainers.forEach(c => buildSoundSettingsUI(c));
-      });
-
-      const volRow = document.createElement('div');
-      volRow.className = isSP ? 'scp-sp-field' : '';
-      volRow.style.marginTop = isSP ? '6px' : '10px';
-
-      const volLbl = document.createElement(isSP ? 'label' : 'b');
-      volLbl.className = isSP ? 'scp-sp-label' : '';
-      if (!isSP) volLbl.style.fontSize = '12px';
-      volLbl.textContent = 'Volume';
-
-      const volWrap = document.createElement('div');
-      volWrap.className = isSP ? 'scp-sp-row' : '';
-      if (!isSP) {
-          volWrap.style.display = 'flex';
-          volWrap.style.alignItems = 'center';
-          volWrap.style.gap = '10px';
-          volWrap.style.marginTop = '6px';
-      }
-
-      const volSlider = document.createElement('input');
-      volSlider.type = 'range'; 
-      volSlider.className = isSP ? 'scp-slider scp-sp-vol-slider' : 'neo-range-slider scp-sp-vol-slider';
-      volSlider.style.flex = '1'; volSlider.min = '0'; volSlider.max = '100';
-      volSlider.value = s.completionSoundVolume ?? 80;
-
-      const volVal = document.createElement('span');
-      volVal.className = 'scp-sp-vol-val';
-      volVal.style.cssText = isSP 
-          ? 'min-width:32px;text-align:right;font-size:11px;color:var(--scp-accent)' 
-          : 'min-width:34px;text-align:right;font-size:12px;color:var(--SmartThemeQuoteColor,#a99bfb)';
-      volVal.textContent = `${volSlider.value}%`;
-      
-      volSlider.addEventListener('input', () => { volVal.textContent = `${volSlider.value}%`; });
-      volSlider.addEventListener('change', () => { 
-          getSettings().completionSoundVolume = parseInt(volSlider.value); 
-          saveSettings(); 
-          const otherContainers2 = [document.getElementById('scp-sound-settings'), document.getElementById('scp-sp-sound-settings')].filter(c => c && c !== container);
-          otherContainers2.forEach(c => buildSoundSettingsUI(c));
-      });
-      
-      volWrap.appendChild(volSlider); volWrap.appendChild(volVal);
-      volRow.appendChild(volLbl); volRow.appendChild(volWrap);
-      container.appendChild(volRow);
-  }
-
-  var uiWidgets = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    _SOUND_PRESETS: _SOUND_PRESETS,
-    _buildContextInspectorHTML: _buildContextInspectorHTML,
-    _highlightContextText: _highlightContextText,
-    get _lastInspectorMessages () { return _lastInspectorMessages; },
-    _synthSound: _synthSound,
-    buildChangelogHTML: buildChangelogHTML,
-    buildPromptPresetManager: buildPromptPresetManager,
-    buildQPSetManager: buildQPSetManager,
-    buildSoundSettingsUI: buildSoundSettingsUI,
-    checkChangelogAutoShow: checkChangelogAutoShow,
-    closeChangelog: closeChangelog,
-    closeFavoritesPanel: closeFavoritesPanel,
-    closePresetPanel: closePresetPanel,
-    openChangelog: openChangelog,
-    openFavoritesPanel: openFavoritesPanel,
-    openInspector: openInspector,
-    openPresetDropdown: openPresetDropdown,
-    playCompletionSound: playCompletionSound,
-    renderFavoritesPanel: renderFavoritesPanel,
-    renderQuickPromptsBar: renderQuickPromptsBar,
-    setupChangelogListeners: setupChangelogListeners,
-    showQPIconPicker: showQPIconPicker
-  });
-
   registerPersonaPromptBuilder(buildPersonaAIInstructions);
-
-  exports.extVersion = '?';
-  exports.__extPath = 'third-party/ST-Copilot';
-
-  if (document.currentScript && document.currentScript.src) {
-      const match = new URL(document.currentScript.src).pathname.match(/\/scripts\/extensions\/(.+)\/[^/]+\.js$/);
-      if (match) exports.__extPath = match[1];
-  } else {
-      for (let s of document.getElementsByTagName('script')) {
-          if (s.src && s.src.includes('index.js') && s.src.toLowerCase().includes('copilot')) {
-              const match = new URL(s.src).pathname.match(/\/scripts\/extensions\/(.+)\/[^/]+\.js$/);
-              if (match) { exports.__extPath = match[1]; break; }
-          }
-      }
-  }
-
-  async function loadManifestVersion() {
-      try {
-          const res = await fetch(`/scripts/extensions/${exports.__extPath}/manifest.json`);
-          if (res.ok) {
-              const manifest = await res.json();
-              exports.extVersion = manifest.version || CHANGELOG[0]?.version || '?';
-          } else {
-              exports.extVersion = CHANGELOG[0]?.version || '?';
-          }
-      } catch (_) {
-          exports.extVersion = CHANGELOG[0]?.version || '?';
-      }
-  }
 
   async function injectUI() {
       const ctx = SillyTavern.getContext();
@@ -26210,7 +26062,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           return html.replace(/\$\{I\.([a-zA-Z0-9_]+)\}/g, (_, iconName) => I[iconName] || '');
       };
       const loadAndInject = async (templateName) => {
-          const html = await ctx.renderExtensionTemplateAsync(exports.__extPath, templateName);
+          const html = await ctx.renderExtensionTemplateAsync(__extPath, templateName);
           if (html) {
               const wrapper = document.createElement('div');
               wrapper.innerHTML = parseTemplate(html);
@@ -26775,14 +26627,14 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       
       getSettings();
       removeJunkPersona();
-      _dbgSnapshotSettings();
+      _dbgSnapshotSettings(getSettings());
       await injectUI();
       
       const ctx = SillyTavern.getContext();
       const container = document.getElementById('extensions_settings') || document.getElementById('extensions_settings2');
       if (container) {
           try {
-              const html = await ctx.renderExtensionTemplateAsync(exports.__extPath, 'settings');
+              const html = await ctx.renderExtensionTemplateAsync(__extPath, 'settings');
               if (html) container.insertAdjacentHTML('beforeend', html);
           } catch (e) {}
       }
@@ -26826,11 +26678,15 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       const et = ctx.event_types || {};
 
       if (es) {
-          es.on(et.CHAT_CHANGED || 'chat_changed', async () => {
+          const showCurrentChat = async () => {
               await onChatChanged();
               refreshSessionDropdown();
               renderSession(getActiveSession(false));
               renderContextPills();
+          };
+          es.on(et.CHAT_CHANGED || 'chat_changed', showCurrentChat);
+          es.on(et.CHAT_RENAMED || 'chat_renamed', async event => {
+              if (await relinkRenamedChat(event)) await showCurrentChat();
           });
           es.on(et.APP_READY || 'app_ready', () => {
               updateProfilesList();
@@ -27271,6 +27127,94 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
     normalizeChatMessageActionMode: normalizeChatMessageActionMode,
     syncChatMessageActionButtons: syncChatMessageActionButtons,
     togglePickedMessageIndex: togglePickedMessageIndex
+  });
+
+  function dbgDownload() {
+      const ctx = SillyTavern.getContext();
+      
+      let activeId = ctx.extensionSettings?.connectionManager?.selectedProfile;
+      if (!activeId) {
+          const domSelect = document.getElementById('connection_profiles');
+          if (domSelect && domSelect.value) {
+              activeId = domSelect.value;
+          }
+      }
+
+      let profiles = [];
+      if (ctx.ConnectionManagerRequestService && typeof ctx.ConnectionManagerRequestService.getSupportedProfiles === 'function') {
+          profiles = ctx.ConnectionManagerRequestService.getSupportedProfiles();
+      } else {
+          profiles = ctx.extensionSettings?.connectionManager?.profiles || [];
+      }
+
+      let activeProfileName = 'default';
+      let activeProfileData = null;
+      if (activeId && activeId !== 'default' && activeId !== 'gui') {
+          const found = profiles.find(p => p.id === activeId);
+          activeProfileName = found ? found.name : activeId;
+          if (found) {
+              activeProfileData = JSON.parse(JSON.stringify(found));
+              if (activeProfileData['secret-id']) activeProfileData['secret-id'] = '***REDACTED***';
+          }
+      }
+
+      let sessionMsgs = 0;
+      try { sessionMsgs = getCurrentSession()?.messages?.length || 0; } catch(_) {}
+
+      const disabledExts = ctx.extensionSettings?.disabledExtensions || [];
+      const allExts = Object.keys(ctx.extensionSettings || {}).filter(k => k !== 'disabledExtensions' && typeof ctx.extensionSettings[k] === 'object');
+      const enabledExtensions = allExts.filter(ext => !disabledExts.includes(ext));
+
+      const stEnv = {
+          stVersion: document.querySelector('.drawer-version')?.textContent?.trim() || 'unknown',
+          userAgent: navigator.userAgent,
+          mainApi: ctx.mainApi || 'unknown',
+          stMaxContext: ctx.chatCompletionSettings?.openai_max_context || ctx.textCompletionSettings?.max_context || 'unknown',
+          stStreamingEnabled: ctx.textCompletionSettings?.streaming || ctx.chatCompletionSettings?.stream_openai || false,
+          enabledExtensions: enabledExtensions,
+          characterId: ctx.characterId,
+          chatId: ctx.chatId,
+          stChatLength: ctx.chat?.length || 0,
+          copilotSessionMsgs: sessionMsgs,
+          hasActiveSessionOverrides: hasSessionOverrides(),
+          activeConnectionProfile: activeProfileName,
+          activeConnectionProfileData: activeProfileData,
+          connectionProfiles: profiles.map(p => ({
+              id: p.id,
+              name: p.name,
+              type: p.type || p.api || 'unknown',
+          }))
+      };
+
+      const lines = [
+          '=== ST-Copilot Debug Log ===',
+          `Version: ${extVersion} | Session Start: ${DBG_STATE.sessionStart} | Downloaded: ${new Date().toISOString()}`,
+          `Entries: ${DBG_STATE.log.length} / ${DBG_STATE.MAX} max`,
+          '='.repeat(70),
+          '=== SillyTavern Global Environment ===',
+          JSON.stringify(stEnv, null, 2),
+          '='.repeat(70), ''
+      ];
+      for (const e of DBG_STATE.log) {
+          const d = new Date(e.ts);
+          const t = `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}:${String(d.getSeconds()).padStart(2,'0')}.${String(d.getMilliseconds()).padStart(3,'0')}`;
+          lines.push(`[${t}] ── ${e.type}`);
+          lines.push(typeof e.payload === 'string' ? e.payload : JSON.stringify(e.payload, null, 2));
+          lines.push('');
+      }
+      const blob = new Blob([lines.join('\n')], { type: 'text/plain' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `st-copilot-debug-${Date.now()}.txt`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toastr.success('Debug log downloaded.', EXT_DISPLAY);
+  }
+
+  var debugReport = /*#__PURE__*/Object.freeze({
+    __proto__: null,
+    dbgDownload: dbgDownload
   });
 
   exports.refreshSessionDropdown = refreshSessionDropdown;

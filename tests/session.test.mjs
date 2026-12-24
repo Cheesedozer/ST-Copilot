@@ -201,3 +201,28 @@ test('saved prompts equal to an old default are reset to use the current default
         assert.ok(C.KNOWN_DEFAULT_PROMPT_HASHES.includes(promptHash(C[k])), `${k} hash missing from KNOWN_DEFAULT_PROMPT_HASHES`);
     }
 });
+
+test('renaming a chat keeps its sessions, and leaves same-named chats of other characters alone', async () => {
+    S.resetSessionStoreForTests();
+    files.clear();
+    const characters = [{ name: 'Alice', avatar: 'Alice.png' }, { name: 'Bob', avatar: 'Bob.png' }];
+    for (const charIdx of [0, 1]) {
+        openChat('shared name', { charIdx, characters });
+        await S.initChatBucket();
+        S.addMessage(S.createSession(`Session ${charIdx}`), 'user', `hello ${charIdx}`);
+    }
+
+    // The host reloads the chat under its new name first, then announces the rename.
+    openChat('new name', { charIdx: 0, characters });
+    await S.initChatBucket();
+    assert.equal(S.getActiveSession(false), null);
+    const event = { avatarId: 'Alice.png', oldFileName: 'shared name.jsonl', newFileName: 'new: name.jsonl' };
+    assert.equal(await S.relinkRenamedChat(event), true);
+    await S.initChatBucket();
+    assert.equal(S.getActiveSession(false).messages[0].content, 'hello 0');
+
+    const links = Object.fromEntries(S.getSessionIndex().sessions.map(s => [s.name, s.links.chats]));
+    assert.deepEqual(links, { 'Session 0': ['new name'], 'Session 1': ['shared name'] });
+    assert.equal(await S.relinkRenamedChat(event), false);
+    await S.flushAllPendingSaves();
+});

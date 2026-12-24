@@ -1,4 +1,4 @@
-import { EXT_DISPLAY, CHANGELOG, I, WIN_ID, ICON_ID, MODAL_ID, ICON_STORAGE_KEY } from './constants.js';
+import { EXT_DISPLAY, I, WIN_ID, ICON_ID, MODAL_ID, ICON_STORAGE_KEY } from './constants.js';
 import { state } from './state.js';
 import {
     getSettings,
@@ -16,6 +16,7 @@ import {
     togglePinActiveSession,
     isActiveSessionPinned,
     saveSessionsToMetadata,
+    relinkRenamedChat,
 } from './session.js';
 import { _dbgSetupGlobalErrorHandlers, _dbgAdd, _dbgSnapshotSettings } from './utils/util-debug.js';
 import { showCustomDialog, escHtml, autoResize, copyText } from './utils/util-dom.js';
@@ -28,44 +29,17 @@ import { setupSettingsPanelListeners, setupSettingsHandlers, updateSettingsUI, u
 import { setupLorebookManagerListeners, openLorebookManager } from './features/feature-lorebook-ui.js';
 import { setupCharacterManagerListeners, openCharacterManager } from './features/feature-character-manager-ui.js';
 import { updateMemoryDot } from './features/feature-memory.js';
-import { setupChatPickerListeners, onChatChanged, updateDepthSlidersMax, renderSession, openSearch, navigateSearch, performSearch, closeSearch, openChatPicker, toggleSearchWholeWord, setupDepthClickEdit, updateMsgCount, setupSearchHotkey, setupMessagesScrollTracking } from './ui/ui-chat.js';
+import { setupChatPickerListeners, onChatChanged, updateDepthSlidersMax, renderSession, openSearch, navigateSearch, performSearch, closeSearch, openChatPicker, toggleSearchWholeWord, setupDepthClickEdit, setupSearchHotkey, setupMessagesScrollTracking } from './ui/ui-chat.js';
+import { updateMsgCount } from './ui/token-meter.js';
 import { checkChangelogAutoShow, setupChangelogListeners, openFavoritesPanel, closeFavoritesPanel, openInspector } from './ui/ui-widgets.js';
 import { setupComposerListeners, renderContextPills, isAutocompleteOpen } from './ui/ui-composer.js';
 import { _setupAttachButton } from './features/feature-attachments.js';
 import { registerPersonaPromptBuilder } from './llm/prompt-builder.js';
 import { buildPersonaAIInstructions } from './features/persona-engine.js';
 
+import { __extPath, loadManifestVersion } from './version.js';
 import * as apiMod from './api.js';
 registerPersonaPromptBuilder(buildPersonaAIInstructions);
-
-export let extVersion = '?';
-export let __extPath = 'third-party/ST-Copilot';
-
-if (document.currentScript && document.currentScript.src) {
-    const match = new URL(document.currentScript.src).pathname.match(/\/scripts\/extensions\/(.+)\/[^/]+\.js$/);
-    if (match) __extPath = match[1];
-} else {
-    for (let s of document.getElementsByTagName('script')) {
-        if (s.src && s.src.includes('index.js') && s.src.toLowerCase().includes('copilot')) {
-            const match = new URL(s.src).pathname.match(/\/scripts\/extensions\/(.+)\/[^/]+\.js$/);
-            if (match) { __extPath = match[1]; break; }
-        }
-    }
-}
-
-async function loadManifestVersion() {
-    try {
-        const res = await fetch(`/scripts/extensions/${__extPath}/manifest.json`);
-        if (res.ok) {
-            const manifest = await res.json();
-            extVersion = manifest.version || CHANGELOG[0]?.version || '?';
-        } else {
-            extVersion = CHANGELOG[0]?.version || '?';
-        }
-    } catch (_) {
-        extVersion = CHANGELOG[0]?.version || '?';
-    }
-}
 
 async function injectUI() {
     const ctx = SillyTavern.getContext();
@@ -639,7 +613,7 @@ async function init() {
     
     getSettings();
     removeJunkPersona();
-    _dbgSnapshotSettings();
+    _dbgSnapshotSettings(getSettings());
     await injectUI();
     
     const ctx = SillyTavern.getContext();
@@ -690,11 +664,15 @@ async function init() {
     const et = ctx.event_types || {};
 
     if (es) {
-        es.on(et.CHAT_CHANGED || 'chat_changed', async () => {
+        const showCurrentChat = async () => {
             await onChatChanged();
             refreshSessionDropdown();
             renderSession(getActiveSession(false));
             renderContextPills();
+        };
+        es.on(et.CHAT_CHANGED || 'chat_changed', showCurrentChat);
+        es.on(et.CHAT_RENAMED || 'chat_renamed', async event => {
+            if (await relinkRenamedChat(event)) await showCurrentChat();
         });
         es.on(et.APP_READY || 'app_ready', () => {
             updateProfilesList();

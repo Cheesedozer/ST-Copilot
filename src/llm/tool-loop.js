@@ -11,7 +11,10 @@ import { recordStat, SM } from '../features/feature-stats.js';
 import { processMemoryUpdates, stripMemoryBlock } from '../features/feature-memory.js';
 import { parseToolCallsFromText, parseToolCallsLenient, mentionsToolCall, executeTool, getEnabledTools, stripToolCallsFromText } from '../features/feature-tools-engine.js';
 import { setSessionPreset, protectVerbatim } from '../features/feature-preset-engine.js';
-import { updateMsgCount, smartScrollToBottom, setGeneratingState, showGenerationError, _renderMsgBodyContent, _refreshSwipeBars, _refreshContinueBtns, appendMsgEl, extractToolCallPlaceholders, renderMarkdown, postProcessHTMLBlocks } from '../ui/ui-chat.js';
+import { setGeneratingState, showGenerationError, _renderMsgBodyContent, _refreshSwipeBars, _refreshContinueBtns, appendMsgEl } from '../ui/ui-chat.js';
+import { extractToolCallPlaceholders, renderMarkdown, postProcessHTMLBlocks } from '../ui/markdown.js';
+import { updateMsgCount } from '../ui/token-meter.js';
+import { smartScrollToBottom } from '../ui/scroll.js';
 import { postProcessToolCalls, executeAskUser } from '../features/feature-tools-ui.js';
 import { playCompletionSound } from '../ui/ui-widgets.js';
 

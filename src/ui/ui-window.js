@@ -1,7 +1,7 @@
 import { getSettings, saveSettings } from '../session.js';
 import { state } from '../state.js';
 import { THEME_CSS_MAP, THEME_PRESETS, ICON_STORAGE_KEY, WIN_ID, EXT_DISPLAY, I } from '../constants.js';
-import { saveScrollPosition, restoreScrollPosition } from './ui-chat.js';
+import { saveScrollPosition, restoreScrollPosition } from './scroll.js';
 
 const SCP_TOP_Z_INDEX = 2147483000;
 const WIN_POS_STORAGE_KEY = 'scp-win-pos';

@@ -10,8 +10,8 @@ import {
 import { openTextDiffModal } from '../utils/util-diff.js';
 import { createGroupedProposalCard } from '../ui/proposal-card.js';
 
-import { addHistoryToSwipe } from '../ui/ui-chat.js';
-import { appendLBHistoryEl } from './feature-lorebook-ui.js';
+import { addHistoryToSwipe } from '../ui/message-history.js';
+import { appendLBHistoryEl } from '../ui/message-history.js';
 
 export function buildAltGreetingsPicker(container, isOverride = false) {
     if (!container) return;

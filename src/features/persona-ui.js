@@ -16,8 +16,8 @@ import {
     resolvePersonaAvatarId,
 } from './persona-engine.js';
 import { getActivePersonaId } from '../core/st-bridge.js';
-import { addHistoryToSwipe } from '../ui/ui-chat.js';
-import { appendLBHistoryEl } from './feature-lorebook-ui.js';
+import { addHistoryToSwipe } from '../ui/message-history.js';
+import { appendLBHistoryEl } from '../ui/message-history.js';
 
 export function reconstructPersonaChangesBlock(pending) {
     if (!pending || !pending.length) return '';
