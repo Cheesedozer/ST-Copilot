@@ -433,6 +433,9 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
               '<strong>Main chat protected</strong> — Copilot no longer changes the provider, model or thinking effort of other requests that run at the same time.',
               '<strong>Personas</strong> — Editing, creating or undoing a persona no longer adds an "undefined" persona, and existing ones are removed. SillyTavern now always reports the persona you are using, not your default one.',
               '<strong>SillyBunny</strong> — Scenario Notes are recognised on current SillyBunny versions, even before you have created one.',
+              '<strong>Chat edits</strong> — Deleting a message through a proposal no longer deletes the one after it as well, and later changes in the same proposal still reach the right message.',
+              '<strong>Renamed chats</strong> — Your Copilot conversation stays with a chat when you rename it.',
+              '<strong>Replies</strong> — A reply that uses tools no longer turns blank when the chat is refreshed while it is being written.',
               '<strong>Changelog</strong> — This window opens again.',
           ],
       },
@@ -14797,6 +14800,131 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
   // stay fast, filterable, reviewable with diffs, and 1-click undoable.
 
 
+  const FILTER_FROM = 6; // items; shorter lists need no filter
+
+  const _el$1 = (tag, className, textContent = '') => Object.assign(document.createElement(tag), { className, textContent });
+  const _button = (className, label, onClick) => {
+      const button = _el$1('button', className, label);
+      button.addEventListener('click', onClick);
+      return button;
+  };
+  const _actionOf = item => (item.action || 'edit').toLowerCase();
+
+  function _createHeader({ iconHtml, title, headerExtraEl }, bodyWrap) {
+      const header = _el$1('div', 'scp-prop-header');
+      const titleWrap = _el$1('div', 'scp-prop-title-wrap');
+      titleWrap.innerHTML = `<span class="scp-prop-icon">${iconHtml}</span><span class="scp-prop-title">${escHtml(title)}</span>`;
+      const summaryBadge = _el$1('span', 'scp-prop-summary');
+      titleWrap.appendChild(summaryBadge);
+      header.appendChild(titleWrap);
+      if (headerExtraEl) {
+          const extraWrap = _el$1('div', 'scp-prop-header-extra');
+          extraWrap.appendChild(headerExtraEl);
+          header.appendChild(extraWrap);
+      }
+      const collapseBtn = _button('scp-prop-icon-btn', '▾', () => {
+          const collapse = bodyWrap.style.display !== 'none';
+          bodyWrap.style.display = collapse ? 'none' : '';
+          collapseBtn.textContent = collapse ? '▸' : '▾';
+      });
+      collapseBtn.title = 'Collapse / Expand';
+      header.appendChild(collapseBtn);
+      return { header, summaryBadge, collapseBtn };
+  }
+
+  /** Adds an "Edit" button that opens a drawer in the row. The drawer is filled on first use. */
+  function _addEditDrawer(item, row, buttons, renderEditPanel) {
+      let drawer = null;
+      const editBtn = _button('scp-prop-mini-btn', 'Edit', e => {
+          e.stopPropagation();
+          const open = !drawer || drawer.style.display === 'none';
+          if (!drawer) {
+              drawer = _el$1('div', 'scp-prop-edit-drawer');
+              renderEditPanel(item, drawer);
+              row.appendChild(drawer);
+          }
+          drawer.style.display = open ? '' : 'none';
+          editBtn.classList.toggle('active', open);
+      });
+      editBtn.title = 'Modify before applying';
+      buttons.appendChild(editBtn);
+  }
+
+  function _createItemRow(item, { onDiff, renderEditPanel, onToggle }) {
+      const row = _el$1('div', `scp-prop-item${item._error ? ' scp-prop-item-error' : ''}`);
+      const top = _el$1('div', 'scp-prop-item-top');
+
+      const checkbox = _el$1('input', 'scp-prop-cb');
+      checkbox.type = 'checkbox';
+      checkbox.checked = item._selected;
+      checkbox.addEventListener('change', () => { item._selected = checkbox.checked; onToggle(); });
+
+      const badge = _el$1('span', `scp-prop-badge scp-prop-badge-${_actionOf(item).replace(/[^a-z0-9_-]/g, '')}`, item.actionLabel || _actionOf(item).toUpperCase());
+      const info = _el$1('div', 'scp-prop-item-info');
+      info.appendChild(_el$1('div', 'scp-prop-item-title', item.title || ''));
+      if (item.subtitle) info.appendChild(_el$1('div', 'scp-prop-item-sub', item.subtitle));
+
+      const buttons = _el$1('div', 'scp-prop-item-btns');
+      if (onDiff && item.hasDiff !== false) {
+          const diffBtn = _button('scp-prop-mini-btn', 'Diff', e => { e.stopPropagation(); onDiff(item); });
+          diffBtn.title = 'Compare before & after';
+          buttons.appendChild(diffBtn);
+      }
+      if (renderEditPanel) _addEditDrawer(item, row, buttons, renderEditPanel);
+
+      top.append(checkbox, badge, info, buttons);
+      row.appendChild(top);
+      if (item.preview) row.appendChild(_el$1('div', 'scp-prop-item-preview', item.preview));
+      if (item._error) row.appendChild(_el$1('div', 'scp-prop-item-err-msg', `⚠ ${item._error}`));
+      return row;
+  }
+
+  /** Filter buttons per action and a search box. Hidden while the list is short. */
+  function _renderFilterBar(bar, items, filter, onChange) {
+      bar.style.display = items.length < FILTER_FROM ? 'none' : 'flex';
+      if (items.length < FILTER_FROM) return;
+      bar.innerHTML = '';
+      const pills = _el$1('div', 'scp-prop-pills');
+      for (const action of ['all', ...new Set(items.map(_actionOf))]) {
+          const count = action === 'all' ? items.length : items.filter(it => _actionOf(it) === action).length;
+          pills.appendChild(_button(`scp-prop-pill${filter.action === action ? ' active' : ''}`, `${action === 'all' ? 'All' : action.toUpperCase()} (${count})`, () => {
+              filter.action = action;
+              _renderFilterBar(bar, items, filter, onChange);
+              onChange();
+          }));
+      }
+      const search = Object.assign(_el$1('input', 'scp-prop-search'), { type: 'text', placeholder: 'Filter items…', value: filter.query });
+      search.addEventListener('input', () => { filter.query = search.value; onChange(); });
+      bar.append(pills, search);
+  }
+
+  function _matchesFilter(item, filter) {
+      if (filter.action !== 'all' && _actionOf(item) !== filter.action) return false;
+      const text = `${item.group || ''} ${item.title || ''} ${item.subtitle || ''} ${item.preview || ''}`;
+      return text.toLowerCase().includes(filter.query.trim().toLowerCase());
+  }
+
+  /** Says what was applied and offers to undo it. */
+  function _showResult(banner, { appliedCount, failedCount, backupId, onUndo, undoLabel }) {
+      const failedNote = failedCount ? ` (${failedCount} failed — kept below)` : '';
+      const text = _el$1('span', 'scp-prop-result-text', `✓ Applied ${appliedCount} change${appliedCount === 1 ? '' : 's'}${failedNote}.`);
+      banner.replaceChildren(text);
+      banner.style.display = 'flex';
+      if (!backupId || !onUndo) return;
+      const undoBtn = _button('scp-prop-btn scp-prop-btn-undo', undoLabel, async () => {
+          undoBtn.disabled = true;
+          undoBtn.textContent = 'Undoing…';
+          if (await onUndo(backupId)) {
+              text.textContent = '↺ Changes undone and previous state restored.';
+              undoBtn.remove();
+          } else {
+              undoBtn.disabled = false;
+              undoBtn.textContent = 'Undo failed — retry';
+          }
+      });
+      banner.appendChild(undoBtn);
+  }
+
   /**
    * Render a grouped, filterable, checkbox-selectable Proposal Card with lazy edit drawers,
    * Diff Modal hooks, partial-failure retention, and 1-click Undo.
@@ -14834,386 +14962,109 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
    */
   function createGroupedProposalCard(opts) {
       const {
-          cardClass = '',
-          msgId = '',
-          iconHtml = I.edit,
-          title = 'Proposed Changes',
-          headerExtraEl = null,
-          warningText = null,
-          items: initialItems = [],
-          onDiff = null,
-          renderEditPanel = null,
-          onApply,
-          onUndo = null,
-          undoLabel = 'Undo',
-          onDismiss = null,
+          cardClass = '', msgId = '', iconHtml = I.edit, title = 'Proposed Changes', headerExtraEl = null, warningText = null,
+          onDiff = null, renderEditPanel = null, onApply, onUndo = null, undoLabel = 'Undo', onDismiss = null,
       } = opts;
 
-      let activeItems = initialItems.map((it, idx) => ({
+      let items = (opts.items || []).map((it, idx) => ({
           ...it,
           _key: it.id || `item_${idx}`,
           _selected: it.selected !== false,
           _error: null,
       }));
-
-      let activeFilter = 'all';
-      let searchQuery = '';
-      let collapsed = false;
+      const filter = { action: 'all', query: '' };
       let applying = false;
 
-      const card = document.createElement('div');
-      card.className = `scp-prop-card ${cardClass}`.trim();
+      const card = _el$1('div', `scp-prop-card ${cardClass}`.trim());
       if (msgId) card.dataset.for = msgId;
-
-      // ── Header ──
-      const header = document.createElement('div');
-      header.className = 'scp-prop-header';
-
-      const titleWrap = document.createElement('div');
-      titleWrap.className = 'scp-prop-title-wrap';
-      titleWrap.innerHTML = `<span class="scp-prop-icon">${iconHtml}</span><span class="scp-prop-title">${escHtml(title)}</span>`;
-
-      const summaryBadge = document.createElement('span');
-      summaryBadge.className = 'scp-prop-summary';
-      titleWrap.appendChild(summaryBadge);
-
-      const collapseBtn = document.createElement('button');
-      collapseBtn.className = 'scp-prop-icon-btn';
-      collapseBtn.title = 'Collapse / Expand';
-      collapseBtn.textContent = '▾';
-
-      header.append(titleWrap);
-      if (headerExtraEl) {
-          const extraWrap = document.createElement('div');
-          extraWrap.className = 'scp-prop-header-extra';
-          extraWrap.appendChild(headerExtraEl);
-          header.appendChild(extraWrap);
-      }
-      header.appendChild(collapseBtn);
-      card.appendChild(header);
-
-      const bodyWrap = document.createElement('div');
-      bodyWrap.className = 'scp-prop-body';
-      card.appendChild(bodyWrap);
-
-      if (warningText) {
-          const warn = document.createElement('div');
-          warn.className = 'scp-prop-warning';
-          warn.textContent = warningText;
-          bodyWrap.appendChild(warn);
-      }
-
-      // ── Filter bar (auto-shown for >= 6 items) ──
-      const filterBar = document.createElement('div');
-      filterBar.className = 'scp-prop-filter-bar';
-      bodyWrap.appendChild(filterBar);
-
-      // ── Items container ──
-      const listEl = document.createElement('div');
-      listEl.className = 'scp-prop-list';
-      bodyWrap.appendChild(listEl);
-
-      // ── Footer ──
-      const footer = document.createElement('div');
-      footer.className = 'scp-prop-footer';
-
-      const selControls = document.createElement('div');
-      selControls.className = 'scp-prop-sel-controls';
-      const selAllBtn = document.createElement('button');
-      selAllBtn.className = 'scp-prop-link-btn';
-      selAllBtn.textContent = 'All';
-      const selNoneBtn = document.createElement('button');
-      selNoneBtn.className = 'scp-prop-link-btn';
-      selNoneBtn.textContent = 'None';
-      selControls.append(selAllBtn, selNoneBtn);
-
-      const actionBtns = document.createElement('div');
-      actionBtns.className = 'scp-prop-actions';
-
-      const dismissBtn = document.createElement('button');
-      dismissBtn.className = 'scp-prop-btn scp-prop-btn-ghost';
-      dismissBtn.textContent = 'Dismiss';
-
-      const applyBtn = document.createElement('button');
-      applyBtn.className = 'scp-prop-btn scp-prop-btn-primary';
-
-      actionBtns.append(dismissBtn, applyBtn);
-      footer.append(selControls, actionBtns);
-      bodyWrap.appendChild(footer);
-
-      // ── Result / Undo Banner ──
-      const resultBanner = document.createElement('div');
-      resultBanner.className = 'scp-prop-result';
+      const bodyWrap = _el$1('div', 'scp-prop-body');
+      const { header, summaryBadge, collapseBtn } = _createHeader({ iconHtml, title, headerExtraEl }, bodyWrap);
+      const filterBar = _el$1('div', 'scp-prop-filter-bar');
+      const listEl = _el$1('div', 'scp-prop-list');
+      const footer = _el$1('div', 'scp-prop-footer');
+      const resultBanner = _el$1('div', 'scp-prop-result');
       resultBanner.style.display = 'none';
-      card.appendChild(resultBanner);
 
-      const _updateSummary = () => {
+      const visible = () => items.filter(it => _matchesFilter(it, filter));
+      const selectVisible = selected => {
+          for (const it of visible()) it._selected = selected;
+          renderList();
+      };
+      const selControls = _el$1('div', 'scp-prop-sel-controls');
+      selControls.append(
+          _button('scp-prop-link-btn', 'All', () => selectVisible(true)),
+          _button('scp-prop-link-btn', 'None', () => selectVisible(false)),
+      );
+      const actionBtns = _el$1('div', 'scp-prop-actions');
+      const applyBtn = _button('scp-prop-btn scp-prop-btn-primary', '', applySelected);
+      actionBtns.append(_button('scp-prop-btn scp-prop-btn-ghost', 'Dismiss', () => { onDismiss?.(); card.remove(); }), applyBtn);
+      footer.append(selControls, actionBtns);
+
+      if (warningText) bodyWrap.appendChild(_el$1('div', 'scp-prop-warning', warningText));
+      bodyWrap.append(filterBar, listEl, footer);
+      card.append(header, bodyWrap, resultBanner);
+
+      function updateSummary() {
           const counts = {};
-          for (const it of activeItems) {
-              const k = (it.action || 'edit').toLowerCase();
-              counts[k] = (counts[k] || 0) + 1;
-          }
-          const breakdown = Object.entries(counts).map(([k, n]) => `${n} ${k}`).join(', ');
-          summaryBadge.textContent = `${activeItems.length} item${activeItems.length === 1 ? '' : 's'}${breakdown ? ` · ${breakdown}` : ''}`;
+          for (const it of items) counts[_actionOf(it)] = (counts[_actionOf(it)] || 0) + 1;
+          const breakdown = Object.entries(counts).map(([action, n]) => `${n} ${action}`).join(', ');
+          summaryBadge.textContent = `${items.length} item${items.length === 1 ? '' : 's'}${breakdown ? ` · ${breakdown}` : ''}`;
+          const selected = items.filter(it => it._selected).length;
+          applyBtn.textContent = `Apply Selected (${selected})`;
+          applyBtn.disabled = applying || selected === 0;
+          selControls.style.display = items.length > 1 ? 'flex' : 'none';
+      }
 
-          const selectedCount = activeItems.filter(it => it._selected).length;
-          applyBtn.textContent = `Apply Selected (${selectedCount})`;
-          applyBtn.disabled = applying || selectedCount === 0;
-          selControls.style.display = activeItems.length > 1 ? 'flex' : 'none';
-      };
-
-      const _renderFilterBar = () => {
-          if (activeItems.length < 6) {
-              filterBar.style.display = 'none';
-              return;
-          }
-          filterBar.style.display = 'flex';
-          filterBar.innerHTML = '';
-
-          const actions = ['all', ...new Set(activeItems.map(it => (it.action || 'edit').toLowerCase()))];
-          const pillsWrap = document.createElement('div');
-          pillsWrap.className = 'scp-prop-pills';
-          for (const act of actions) {
-              const pill = document.createElement('button');
-              pill.className = `scp-prop-pill${activeFilter === act ? ' active' : ''}`;
-              const cnt = act === 'all' ? activeItems.length : activeItems.filter(i => (i.action || 'edit').toLowerCase() === act).length;
-              pill.textContent = `${act === 'all' ? 'All' : act.toUpperCase()} (${cnt})`;
-              pill.addEventListener('click', () => {
-                  activeFilter = act;
-                  _renderFilterBar();
-                  _renderList();
-              });
-              pillsWrap.appendChild(pill);
-          }
-
-          const searchInp = document.createElement('input');
-          searchInp.type = 'text';
-          searchInp.className = 'scp-prop-search';
-          searchInp.placeholder = 'Filter items…';
-          searchInp.value = searchQuery;
-          searchInp.addEventListener('input', () => {
-              searchQuery = searchInp.value;
-              _renderList();
-          });
-
-          filterBar.append(pillsWrap, searchInp);
-      };
-
-      const _getVisibleItems = () => {
-          const lq = searchQuery.trim().toLowerCase();
-          return activeItems.filter(it => {
-              if (activeFilter !== 'all' && (it.action || 'edit').toLowerCase() !== activeFilter) return false;
-              if (lq) {
-                  const hay = `${it.group || ''} ${it.title || ''} ${it.subtitle || ''} ${it.preview || ''}`.toLowerCase();
-                  if (!hay.includes(lq)) return false;
-              }
-              return true;
-          });
-      };
-
-      const _renderList = () => {
+      function renderList() {
           listEl.innerHTML = '';
-          const visible = _getVisibleItems();
-          if (!visible.length) {
-              const empty = document.createElement('div');
-              empty.className = 'scp-prop-empty';
-              empty.textContent = activeItems.length ? 'No items match this filter.' : 'All items processed.';
-              listEl.appendChild(empty);
-              _updateSummary();
-              return;
-          }
-
-          const frag = document.createDocumentFragment();
+          const shown = visible();
+          if (!shown.length) listEl.appendChild(_el$1('div', 'scp-prop-empty', items.length ? 'No items match this filter.' : 'All items processed.'));
           let lastGroup = null;
-          for (const it of visible) {
+          for (const it of shown) {
               if (it.group && it.group !== lastGroup) {
                   lastGroup = it.group;
-                  const grpEl = document.createElement('div');
-                  grpEl.className = 'scp-prop-group-hdr';
-                  grpEl.textContent = it.group;
-                  frag.appendChild(grpEl);
+                  listEl.appendChild(_el$1('div', 'scp-prop-group-hdr', it.group));
               }
-              const row = document.createElement('div');
-              const actCls = (it.action || 'edit').toLowerCase().replace(/[^a-z0-9_-]/g, '');
-              row.className = `scp-prop-item${it._error ? ' scp-prop-item-error' : ''}`;
-
-              const top = document.createElement('div');
-              top.className = 'scp-prop-item-top';
-
-              const cb = document.createElement('input');
-              cb.type = 'checkbox';
-              cb.className = 'scp-prop-cb';
-              cb.checked = it._selected;
-              cb.addEventListener('change', () => {
-                  it._selected = cb.checked;
-                  _updateSummary();
-              });
-
-              const badge = document.createElement('span');
-              badge.className = `scp-prop-badge scp-prop-badge-${actCls}`;
-              badge.textContent = it.actionLabel || (it.action || 'edit').toUpperCase();
-
-              const info = document.createElement('div');
-              info.className = 'scp-prop-item-info';
-              const tEl = document.createElement('div');
-              tEl.className = 'scp-prop-item-title';
-              tEl.textContent = it.title || '';
-              info.appendChild(tEl);
-              if (it.subtitle) {
-                  const subEl = document.createElement('div');
-                  subEl.className = 'scp-prop-item-sub';
-                  subEl.textContent = it.subtitle;
-                  info.appendChild(subEl);
-              }
-
-              const itemBtns = document.createElement('div');
-              itemBtns.className = 'scp-prop-item-btns';
-
-              if (onDiff && it.hasDiff !== false) {
-                  const diffBtn = document.createElement('button');
-                  diffBtn.className = 'scp-prop-mini-btn';
-                  diffBtn.textContent = 'Diff';
-                  diffBtn.title = 'Compare before & after';
-                  diffBtn.addEventListener('click', e => { e.stopPropagation(); onDiff(it); });
-                  itemBtns.appendChild(diffBtn);
-              }
-
-              let editDrawer = null;
-              if (renderEditPanel) {
-                  const editBtn = document.createElement('button');
-                  editBtn.className = 'scp-prop-mini-btn';
-                  editBtn.textContent = 'Edit';
-                  editBtn.title = 'Modify before applying';
-                  editBtn.addEventListener('click', e => {
-                      e.stopPropagation();
-                      if (!editDrawer) {
-                          editDrawer = document.createElement('div');
-                          editDrawer.className = 'scp-prop-edit-drawer';
-                          renderEditPanel(it, editDrawer);
-                          row.appendChild(editDrawer);
-                          editBtn.classList.add('active');
-                      } else {
-                          const hidden = editDrawer.style.display === 'none';
-                          editDrawer.style.display = hidden ? '' : 'none';
-                          editBtn.classList.toggle('active', hidden);
-                      }
-                  });
-                  itemBtns.appendChild(editBtn);
-              }
-
-              top.append(cb, badge, info, itemBtns);
-              row.appendChild(top);
-
-              if (it.preview) {
-                  const prev = document.createElement('div');
-                  prev.className = 'scp-prop-item-preview';
-                  prev.textContent = it.preview;
-                  row.appendChild(prev);
-              }
-
-              if (it._error) {
-                  const errEl = document.createElement('div');
-                  errEl.className = 'scp-prop-item-err-msg';
-                  errEl.textContent = `⚠ ${it._error}`;
-                  row.appendChild(errEl);
-              }
-
-              frag.appendChild(row);
+              listEl.appendChild(_createItemRow(it, { onDiff, renderEditPanel, onToggle: updateSummary }));
           }
-          listEl.appendChild(frag);
-          _updateSummary();
-      };
+          updateSummary();
+      }
 
-      collapseBtn.addEventListener('click', () => {
-          collapsed = !collapsed;
-          bodyWrap.style.display = collapsed ? 'none' : '';
-          collapseBtn.textContent = collapsed ? '▸' : '▾';
-      });
+      function render() {
+          _renderFilterBar(filterBar, items, filter, renderList);
+          renderList();
+      }
 
-      selAllBtn.addEventListener('click', () => {
-          for (const it of _getVisibleItems()) it._selected = true;
-          _renderList();
-      });
-      selNoneBtn.addEventListener('click', () => {
-          for (const it of _getVisibleItems()) it._selected = false;
-          _renderList();
-      });
-
-      dismissBtn.addEventListener('click', () => {
-          if (onDismiss) onDismiss();
-          card.remove();
-      });
-
-      applyBtn.addEventListener('click', async () => {
-          if (applying) return;
-          const selected = activeItems.filter(it => it._selected);
-          if (!selected.length) return;
+      async function applySelected() {
+          const selected = items.filter(it => it._selected);
+          if (applying || !selected.length) return;
           applying = true;
           applyBtn.disabled = true;
           applyBtn.textContent = 'Applying…';
-
           try {
-              const res = await onApply(selected);
-              const appliedList = Array.isArray(res?.applied) ? res.applied : [];
-              const failedList = Array.isArray(res?.failed) ? res.failed : [];
-              const backupId = res?.backupId || null;
-
-              const appliedKeys = new Set(appliedList.map(a => a.item?._key));
-              const failedMap = new Map(failedList.map(f => [f.item?._key, f.error || 'Failed to apply']));
-
-              // Retain unselected items AND failed items (with error banners) so nothing is silently lost.
-              activeItems = activeItems
-                  .filter(it => !appliedKeys.has(it._key))
-                  .map(it => failedMap.has(it._key) ? { ...it, _error: failedMap.get(it._key), _selected: true } : it);
-
-              // Show result + 1-click Undo banner when anything was applied
-              if (appliedList.length > 0) {
-                  resultBanner.style.display = 'flex';
-                  resultBanner.innerHTML = '';
-                  const msgSpan = document.createElement('span');
-                  msgSpan.className = 'scp-prop-result-text';
-                  msgSpan.textContent = `✓ Applied ${appliedList.length} change${appliedList.length === 1 ? '' : 's'}${failedList.length ? ` (${failedList.length} failed — kept below)` : ''}.`;
-                  resultBanner.appendChild(msgSpan);
-
-                  if (backupId && onUndo) {
-                      const undoBtn = document.createElement('button');
-                      undoBtn.className = 'scp-prop-btn scp-prop-btn-undo';
-                      undoBtn.textContent = undoLabel;
-                      undoBtn.addEventListener('click', async () => {
-                          undoBtn.disabled = true;
-                          undoBtn.textContent = 'Undoing…';
-                          const ok = await onUndo(backupId);
-                          if (ok) {
-                              msgSpan.textContent = '↺ Changes undone and previous state restored.';
-                              undoBtn.remove();
-                          } else {
-                              undoBtn.disabled = false;
-                              undoBtn.textContent = 'Undo failed — retry';
-                          }
-                      });
-                      resultBanner.appendChild(undoBtn);
-                  }
-              }
-
-              if (activeItems.length === 0) {
-                  bodyWrap.style.display = 'none';
-                  collapseBtn.style.display = 'none';
-                  summaryBadge.textContent = 'Applied';
-              } else {
-                  _renderFilterBar();
-                  _renderList();
-              }
+              const { applied = [], failed = [], backupId = null } = await onApply(selected) || {};
+              const appliedKeys = new Set(applied.map(a => a.item?._key));
+              const errors = new Map(failed.map(f => [f.item?._key, f.error || 'Failed to apply']));
+              // Items that were not selected or that failed stay, so nothing is silently lost.
+              items = items.filter(it => !appliedKeys.has(it._key))
+                  .map(it => errors.has(it._key) ? { ...it, _error: errors.get(it._key), _selected: true } : it);
+              if (applied.length) _showResult(resultBanner, { appliedCount: applied.length, failedCount: failed.length, backupId, onUndo, undoLabel });
+              if (items.length) render();
           } catch (err) {
               resultBanner.style.display = 'flex';
-              resultBanner.innerHTML = `<span class="scp-prop-result-text scp-prop-result-err">⚠ ${escHtml(err?.message || String(err))}</span>`;
+              resultBanner.replaceChildren(_el$1('span', 'scp-prop-result-text scp-prop-result-err', `⚠ ${err?.message || String(err)}`));
           } finally {
               applying = false;
-              _updateSummary();
+              updateSummary();
           }
-      });
+          if (!items.length) {
+              bodyWrap.style.display = 'none';
+              collapseBtn.style.display = 'none';
+              summaryBadge.textContent = 'Applied';
+          }
+      }
 
-      _renderFilterBar();
-      _renderList();
+      render();
       return card;
   }
 

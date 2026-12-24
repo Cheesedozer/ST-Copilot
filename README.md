@@ -134,6 +134,22 @@ Turn on **Use Card Craft Guide** (Settings, Character Card AI Edits) and Copilot
 3. Refresh SillyTavern.
 4. Click the new **ST-Copilot** button (robot icon) in your extensions menu, or use the default hotkey (`Alt+Shift+C`) to open the interface!
 
+Works with current SillyTavern and with SillyBunny, including its `staging` branch.
+
+## Development
+
+The code is in `src/`. The `index.js` in the root is built from it, so don't edit that file by hand.
+
+```bash
+npm ci
+npm run check   # lint and unit tests
+npm run build   # rebuild index.js, then commit it with your change
+```
+
+`HOST_DIR=/path/to/SillyBunny npm run test:browser` tries the extension in a real host with a simulated AI provider. It needs Playwright, and a host with its dependencies installed and without this extension.
+
+GitHub runs the lint, the unit tests and a check that `index.js` is up to date on every push and pull request. Every night it also runs the browser test on SillyBunny `staging` and SillyTavern `release`.
+
 ---
 
 ## 📜 Changelog History
