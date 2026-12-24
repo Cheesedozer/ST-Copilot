@@ -95,7 +95,7 @@ test('Include User Persona ON emits structured <user_persona> separating base de
     assert.match(sys, /<user_persona name="Alex">/);
     assert.match(sys, /<base_description>\nNorthern courier\.\n<\/base_description>/);
     assert.match(sys, /<active_scenario_notes scope="Seraphina\.png">/);
-    assert.match(sys, /<scenario_note id="five-years" name="5 Years Later">\nVeteran of the siege\.\n  <\/scenario_note>/);
+    assert.match(sys, /<scenario_note id="five-years" name="5 Years Later">\nVeteran of the siege\.\n {2}<\/scenario_note>/);
     assert.match(sys, /<inactive_scenario_notes>/);
     assert.match(sys, /"Cyberpunk AU" \(id="cyber-au"/);
     assert.doesNotMatch(sys, /Netrunner in Neo-Kyoto/);

@@ -4,12 +4,20 @@ import { getSettings, saveSettings, getCurrentSession, addMessage, deleteMsg, sa
 import { _dbgAdd } from '../utils/util-debug.js';
 import { escHtml, showCustomDialog, copyText } from '../utils/util-dom.js';
 import {
-    fetchWorldInfoBook, saveWorldInfoBook, wiEntriesToArray, getDisplayName,
-    getActiveLorebookNames, getEntryOverrideKey, buildLorebookContextBlock,
-    stripLBChangesBlock, resolveLBChangeTarget, applyLBChangesEngine,
-    undoLorebookEdit, wiCache, lastActiveEntries,
+    fetchWorldInfoBook,
+    saveWorldInfoBook,
+    wiEntriesToArray,
+    getDisplayName,
+    getActiveLorebookNames,
+    getEntryOverrideKey,
+    buildLorebookContextBlock,
+    stripLBChangesBlock,
+    resolveLBChangeTarget,
+    applyLBChangesEngine,
+    wiCache,
+    lastActiveEntries,
 } from './feature-lorebook-engine.js';
-import { getActivePersonaId, getHostWorldInfoModule, getHostUtilsModule, getWorldNames, createWorldInfoBook } from '../core/st-bridge.js';
+import { getCharacterLorebookBindings, getChatLorebook, getGlobalLorebooks, getPersonaLorebook, getWorldNames, createWorldInfoBook } from '../core/st-bridge.js';
 import { createChangeset, undoChangeset } from '../core/backup.js';
 import { attachToWorkspace, getEffectiveWorkspaceItems, attachWorkspaceItem, setWorkspaceItemMode, detachWorkspaceItem } from '../core/workspace.js';
 import { applySearchReplaceToField } from '../utils/util-text.js';
@@ -18,7 +26,7 @@ import { createGroupedProposalCard } from '../ui/proposal-card.js';
 import { renderContextPills } from '../ui/ui-composer.js';
 
 import { applyCustomTheme, bringWindowToFront } from '../ui/ui-window.js';
-import { updateMsgCount, scrollToBottom, _renderMsgBodyContent, addHistoryToSwipe } from '../ui/ui-chat.js';
+import { updateMsgCount, scrollToBottom, addHistoryToSwipe } from '../ui/ui-chat.js';
 import { recordStat, SM } from './feature-stats.js';
 
 export function reconstructLBChangesBlock(pendingChanges) {
@@ -658,24 +666,12 @@ export async function refreshLorebookList() {
 
     await Promise.all(visibleNames.slice(0, 40).map(name => fetchWorldInfoBook(name).catch(() => null)));
 
-    const ST_WorldInfo = getHostWorldInfoModule();
-    const ST_Utils = getHostUtilsModule();
-
-    const globalBooks = ST_WorldInfo?.selected_world_info || (ctx.worldInfoSettings?.globalSelect || []);
-    const chatMetadata = window.chat_metadata || ctx.chatMetadata || {};
-    const chatBook = chatMetadata.world_info || null;
-
-    const pu = window.power_user || ctx.powerUserSettings || {};
-    let personaBook = pu.persona_description_lorebook || null;
-    if (!personaBook) {
-        const personaId = getActivePersonaId();
-        if (personaId && pu.persona_descriptions?.[personaId]?.lorebook) {
-            personaBook = pu.persona_descriptions[personaId].lorebook;
-        }
-    }
+    const globalBooks = getGlobalLorebooks();
+    const chatBook = getChatLorebook();
+    const personaBook = getPersonaLorebook();
 
     const charBooks = new Set();
-    const chars = window.characters || ctx.characters || [];
+    const chars = ctx.characters || [];
     const targetIndices = [];
     if (ctx.groupId && Array.isArray(ctx.groups)) {
         const grp = ctx.groups.find(g => g.id === ctx.groupId);
@@ -688,17 +684,9 @@ export async function refreshLorebookList() {
     for (const idx of targetIndices) {
         const char = chars[idx];
         if (!char) continue;
-        if (char.data?.extensions?.world) charBooks.add(char.data.extensions.world);
-        if (ST_WorldInfo?.world_info?.charLore && Array.isArray(ST_WorldInfo.world_info.charLore)) {
-            let fileName = char.avatar ? char.avatar.replace(/\.[^/.]+$/, '') : null;
-            if (ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
-                fileName = ST_Utils.getCharaFilename(idx);
-            }
-            const charLore = ST_WorldInfo.world_info.charLore.find(e => e.name === fileName);
-            if (charLore && Array.isArray(charLore.extraBooks)) {
-                charLore.extraBooks.forEach(b => charBooks.add(b));
-            }
-        }
+        const { primary, extraBooks } = getCharacterLorebookBindings(char) || {};
+        if (primary) charBooks.add(primary);
+        extraBooks?.forEach(b => charBooks.add(b));
     }
 
     const getSourceInfo = (name) => {
@@ -808,7 +796,6 @@ export async function renderEntryList(bookName, search = '') {
     const entries = wiEntriesToArray(data);
     const s = getSettings();
     const overrides = s.lorebookEntryOverrides || {};
-    const isBookSelected = (s.lorebookSelectedBooks || []).includes(bookName);
     const activeEntryUids = new Set(
         lastActiveEntries.filter(e => e.bookName === bookName).map(e => e.uid)
     );
@@ -1116,8 +1103,8 @@ export function setupLorebookManagerListeners() {
     });
 
     const ctx = SillyTavern.getContext();
-    const es = ctx.eventSource || window.eventSource;
-    const et = ctx.event_types || window.event_types || {};
+    const es = ctx.eventSource;
+    const et = ctx.event_types || {};
     es?.on?.(et.WORLDINFO_UPDATED || 'worldinfo_updated', (name) => {
         const overlay = document.getElementById('scp-lb-overlay');
         if (!overlay || overlay.style.display === 'none') return;

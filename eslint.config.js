@@ -6,7 +6,10 @@ export default [
     js.configs.recommended,
     {
         rules: {
-            'no-unused-vars': ['error', { args: 'none', caughtErrors: 'none', varsIgnorePattern: '^_$' }],
+            'no-unused-vars': ['error', { args: 'none', caughtErrors: 'none', ignoreRestSiblings: true, varsIgnorePattern: '^_(content|patches|payload|file)$' }],
+            // Control characters delimit placeholders in the Markdown renderer; a BOM is matched on purpose.
+            'no-control-regex': 'off',
+            'no-irregular-whitespace': ['error', { skipRegExps: true }],
             'no-empty': ['error', { allowEmptyCatch: true }],
         },
     },

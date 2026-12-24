@@ -215,8 +215,8 @@ export function resolveCurrentContextIds() {
     } else {
         const chIdx = (ctx.characterId !== undefined && ctx.characterId !== null && String(ctx.characterId) !== '')
             ? ctx.characterId
-            : (typeof window !== 'undefined' && window.this_chid !== undefined && window.this_chid !== null ? window.this_chid : null);
-        const chars = ctx.characters || (typeof window !== 'undefined' ? window.characters : null);
+            : null;
+        const chars = ctx.characters;
         const ch = chIdx !== null ? chars?.[chIdx] : null;
         if (ch?.avatar) {
             charId = String(ch.avatar);
@@ -475,7 +475,7 @@ export async function syncContextBucket({ forceReset = false, getSettingsFn = nu
     const gen = ++_initGeneration;
     const ctx = SillyTavern.getContext();
     const ctxIds = resolveCurrentContextIds();
-    const { charId, charAvatars, chatId, chatMeta } = ctxIds;
+    const { charId, chatId, chatMeta } = ctxIds;
     const superseded = () => gen !== _initGeneration || (chatMeta && SillyTavern.getContext().chatMetadata !== chatMeta);
 
     // Same-context re-entrant CHAT_CHANGED check (keeps unsaved in-memory edits intact).

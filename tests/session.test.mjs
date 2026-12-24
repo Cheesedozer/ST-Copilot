@@ -6,7 +6,6 @@ import assert from 'node:assert/strict';
 const files = new Map();
 let readDelays = [];
 let uploadCount = 0;
-let deleteCount = 0;
 let saveMetaCount = 0;
 globalThis.btoa = s => Buffer.from(s, 'binary').toString('base64');
 globalThis.atob = s => Buffer.from(s, 'base64').toString('binary');
@@ -18,7 +17,6 @@ globalThis.fetch = async (url, opts = {}) => {
         return { ok: true, status: 200 };
     }
     if (url === '/api/files/delete') {
-        deleteCount++;
         const { path } = JSON.parse(opts.body);
         const name = String(path).replace(/^\/?user\/files\//, '');
         files.delete(name);

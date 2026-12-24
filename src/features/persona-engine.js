@@ -3,7 +3,6 @@
 // chat/character locks, and uploads new avatars via POST /api/avatars/upload.
 // NEVER calls /api/avatars/delete so user avatar files are never destroyed.
 
-import { EXT_DISPLAY } from '../constants.js';
 import {
     getSTContext,
     getPowerUserSettings,
@@ -73,15 +72,10 @@ const MINIMAL_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lE
 
 function _base64ToBlob(base64, mime = 'image/png') {
     const clean = String(base64 || MINIMAL_PNG_BASE64).replace(/^data:[^;]+;base64,/, '');
-    if (typeof atob === 'function') {
-        const bin = atob(clean);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        return new Blob([bytes], { type: mime });
-    }
-    // Node.js fallback
-    const buf = Buffer.from(clean, 'base64');
-    return new Blob([buf], { type: mime });
+    const bin = atob(clean);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: mime });
 }
 
 let _noteIdSeq = 0;
@@ -288,7 +282,6 @@ export function buildStructuredUserPersonaXml(identifier = null, fallbackText = 
 function _savePowerUser() {
     const ctx = getSTContext();
     if (typeof ctx.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
-    else if (typeof window !== 'undefined' && typeof window.saveSettingsDebounced === 'function') window.saveSettingsDebounced();
 }
 
 function _syncActivePersonaMirrors(avatarId, name, descObj) {
@@ -532,14 +525,7 @@ export async function createPersona({
 
     if (switchTo === true) {
         try {
-            if (typeof hostMod?.setUserAvatar === 'function') {
-                await hostMod.setUserAvatar(avatarId);
-            } else {
-                const ctx = getSTContext();
-                if (typeof window !== 'undefined') window.user_avatar = avatarId;
-                ctx.name1 = cleanName;
-                _syncActivePersonaMirrors(avatarId, cleanName, pu.persona_descriptions[avatarId]);
-            }
+            await hostMod.setUserAvatar(avatarId);
         } catch (e) {
             _dbgAdd('PERSONA_SWITCH_FAILED', { avatarId, error: e.message });
         }

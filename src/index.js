@@ -1,23 +1,35 @@
-import { EXT_NAME, EXT_DISPLAY, CHANGELOG, I, WIN_ID, ICON_ID, MODAL_ID, ICON_STORAGE_KEY } from './constants.js';
+import { EXT_DISPLAY, CHANGELOG, I, WIN_ID, ICON_ID, MODAL_ID, ICON_STORAGE_KEY } from './constants.js';
 import { state } from './state.js';
 import {
-    getSettings, saveSettings, initChatBucket, getChatBucket, setActiveSession,
-    deleteCurrentSession, getCurrentSession, getActiveSession, exportCurrentSession,
-    importSession, showSessionDialog, listCentralSessions, loadAndActivateSession,
-    togglePinActiveSession, isActiveSessionPinned, saveSessionsToMetadata,
+    getSettings,
+    saveSettings,
+    getChatBucket,
+    setActiveSession,
+    deleteCurrentSession,
+    getCurrentSession,
+    getActiveSession,
+    exportCurrentSession,
+    importSession,
+    showSessionDialog,
+    listCentralSessions,
+    loadAndActivateSession,
+    togglePinActiveSession,
+    isActiveSessionPinned,
+    saveSessionsToMetadata,
 } from './session.js';
-import { _dbgSetupGlobalErrorHandlers, _dbgAdd, dbgDownload, _dbgSnapshotSettings } from './utils/util-debug.js';
+import { _dbgSetupGlobalErrorHandlers, _dbgAdd, _dbgSnapshotSettings } from './utils/util-debug.js';
 import { showCustomDialog, escHtml, autoResize, copyText } from './utils/util-dom.js';
+import { initHostModules } from './core/st-bridge.js';
 import { removeJunkPersona } from './features/persona-engine.js';
 import { setupExternalWIChangeListener } from './features/feature-lorebook-engine.js';
 
-import { restoreWindowState, applyCustomTheme, applyWindowBackground, applyWindowMode, toggleWindowMode, syncDockedLayout, hideWindow, showWindow, minimize, toggleVisibility, makeDraggable, makeResizable, makeIconDraggable, updateIconVisibility, toggleGhostMode, setupGhostHotkey, setupHotkey, bringWindowToFront } from './ui/ui-window.js';
+import { restoreWindowState, toggleWindowMode, syncDockedLayout, hideWindow, minimize, toggleVisibility, makeDraggable, makeResizable, makeIconDraggable, updateIconVisibility, toggleGhostMode, setupGhostHotkey, setupHotkey, bringWindowToFront } from './ui/ui-window.js';
 import { setupSettingsPanelListeners, setupSettingsHandlers, updateSettingsUI, updateProfilesList, updateSPConnProfileList, _takeProfileSnapshot, openSettingsPanel, syncOverlayUI } from './ui/ui-settings.js';
 import { setupLorebookManagerListeners, openLorebookManager } from './features/feature-lorebook-ui.js';
 import { setupCharacterManagerListeners, openCharacterManager } from './features/feature-character-manager-ui.js';
 import { updateMemoryDot } from './features/feature-memory.js';
 import { setupChatPickerListeners, onChatChanged, updateDepthSlidersMax, renderSession, openSearch, navigateSearch, performSearch, closeSearch, openChatPicker, toggleSearchWholeWord, setupDepthClickEdit, updateMsgCount, setupSearchHotkey, setupMessagesScrollTracking } from './ui/ui-chat.js';
-import { checkChangelogAutoShow, setupChangelogListeners, openChangelog, openFavoritesPanel, closeFavoritesPanel, openInspector, renderQuickPromptsBar } from './ui/ui-widgets.js';
+import { checkChangelogAutoShow, setupChangelogListeners, openFavoritesPanel, closeFavoritesPanel, openInspector } from './ui/ui-widgets.js';
 import { setupComposerListeners, renderContextPills, isAutocompleteOpen } from './ui/ui-composer.js';
 import { _setupAttachButton } from './features/feature-attachments.js';
 import { registerPersonaPromptBuilder } from './llm/prompt-builder.js';
@@ -26,18 +38,16 @@ import { buildPersonaAIInstructions } from './features/persona-engine.js';
 import * as apiMod from './api.js';
 registerPersonaPromptBuilder(buildPersonaAIInstructions);
 
-export let ST_WorldInfo = null;
-export let ST_Utils = null;
 export let extVersion = '?';
 export let __extPath = 'third-party/ST-Copilot';
 
 if (document.currentScript && document.currentScript.src) {
-    const match = new URL(document.currentScript.src).pathname.match(/\/scripts\/extensions\/(.+)\/[^\/]+\.js$/);
+    const match = new URL(document.currentScript.src).pathname.match(/\/scripts\/extensions\/(.+)\/[^/]+\.js$/);
     if (match) __extPath = match[1];
 } else {
     for (let s of document.getElementsByTagName('script')) {
         if (s.src && s.src.includes('index.js') && s.src.toLowerCase().includes('copilot')) {
-            const match = new URL(s.src).pathname.match(/\/scripts\/extensions\/(.+)\/[^\/]+\.js$/);
+            const match = new URL(s.src).pathname.match(/\/scripts\/extensions\/(.+)\/[^/]+\.js$/);
             if (match) { __extPath = match[1]; break; }
         }
     }
@@ -623,9 +633,7 @@ function attachWindowListeners() {
 async function init() {
     _dbgSetupGlobalErrorHandlers();
     
-    try { ST_WorldInfo = await import('/scripts/world-info.js'); } catch(e) { console.warn('ST-Copilot: Could not import world-info.js'); }
-    try { ST_Utils = await import('/scripts/utils.js'); } catch(e) { console.warn('ST-Copilot: Could not import utils.js'); }
-    try { const br = await import('./core/st-bridge.js'); await br.initHostModules(); } catch(_) {}
+    await initHostModules();
     
     await loadManifestVersion();
     
@@ -678,8 +686,8 @@ async function init() {
     refreshSessionDropdown();
     renderContextPills();
     
-    const es = ctx.eventSource || window.eventSource;
-    const et = ctx.event_types || window.event_types || {};
+    const es = ctx.eventSource;
+    const et = ctx.event_types || {};
 
     if (es) {
         es.on(et.CHAT_CHANGED || 'chat_changed', async () => {

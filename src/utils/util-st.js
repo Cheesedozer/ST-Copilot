@@ -1,3 +1,4 @@
+import { getActivePersonaId } from '../core/st-bridge.js';
 import { expandMacros } from '../session.js';
 
 export function getTagsForCharacter(char) {
@@ -58,23 +59,13 @@ export function getUserPersona() {
         let expanded = '';
         if (typeof ctx.substituteParams === 'function') {
             expanded = ctx.substituteParams('{{persona}}');
-        } else if (typeof window.substituteParams === 'function') {
-            expanded = window.substituteParams('{{persona}}');
         }
         if (expanded && expanded !== '{{persona}}') return expanded;
     } catch (_) {}
 
     try {
-        const pu = window.power_user || ctx.powerUserSettings || {};
-        let personaId = window.user_avatar || ctx.user_avatar || ctx.userAvatar || ctx.personaId || ctx.activePersonaId || ctx.active_persona_id;
-        if (!personaId && typeof document !== 'undefined') {
-            const selected = document.querySelector('#user_avatar_block .avatar-container.selected, #persona_container .avatar-container.selected, .persona_selected');
-            if (selected) personaId = selected.getAttribute('data-avatar-id') || selected.dataset?.avatarId;
-        }
-        if (typeof personaId === 'object' && personaId !== null) {
-            personaId = personaId.avatarId || personaId.avatar_id || personaId.user_avatar || personaId.userAvatar || personaId.id;
-        }
-
+        const pu = ctx.powerUserSettings || {};
+        const personaId = getActivePersonaId();
         if (personaId && pu.persona_descriptions) {
             const pd = pu.persona_descriptions[personaId];
             if (typeof pd === 'string') return pd;
@@ -83,12 +74,12 @@ export function getUserPersona() {
         if (typeof pu.persona_description === 'string' && pu.persona_description) return pu.persona_description;
     } catch (_) {}
 
-    return ctx.persona || ctx.userPersona || ctx.user_persona || '';
+    return '';
 }
 
 export function getAuthorsNote() {
     const ctx = SillyTavern.getContext();
-    return ctx.chatMetadata?.note_prompt || ctx.authorsNote || ctx.authors_note || '';
+    return ctx.chatMetadata?.note_prompt || '';
 }
 
 /**

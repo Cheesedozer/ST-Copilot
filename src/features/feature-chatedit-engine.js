@@ -1,7 +1,8 @@
 import { EXT_DISPLAY, CHAT_EDIT_FORMAT_BLOCK, DEFAULT_CHAT_EDIT_DIRECTIVE } from '../constants.js';
-import { getSettings, getCurrentSession, addMessage } from '../session.js';
+import { getCurrentSession, addMessage } from '../session.js';
 import { applySearchReplaceToField, applyBulkReplacement, _repairJSON } from '../utils/util-text.js';
 import { escHtml } from '../utils/util-dom.js';
+import { getCurrentChatId } from '../core/st-bridge.js';
 
 // Indices of the last `depth` messages; never negative when the chat is shorter than depth.
 function _lastIndices(total, depth) {
@@ -14,7 +15,7 @@ export function buildChatEditAIInstructions(settings) {
     if (!settings.chatEditAIEnabled) return '';
     const ctx = SillyTavern.getContext();
     const stMsgs = ctx.chat || [];
-    const chatDisplayName = ctx.chatMetadata?.name || (typeof window.chat_file_name === 'string' ? window.chat_file_name : '') || 'unknown';
+    const chatDisplayName = ctx.chatMetadata?.name || 'unknown';
     const depth = Math.max(0, parseInt(settings.contextDepth) || 0);
     let slice;
     try {
@@ -131,9 +132,8 @@ export function _resolveStMsgByIndexOrId(change) {
 export async function _saveChatMessage(ctx, idx, msg) {
     try {
         if (typeof ctx.saveChat === 'function') await ctx.saveChat();
-        else if (typeof window.saveChat === 'function') await window.saveChat();
-        const es = ctx.eventSource || window.eventSource;
-        const et = ctx.event_types || window.event_types;
+        const es = ctx.eventSource;
+        const et = ctx.event_types;
         if (es && et?.MESSAGE_UPDATED) {
             es.emit(et.MESSAGE_UPDATED, idx);
         }
@@ -143,17 +143,15 @@ export async function _saveChatMessage(ctx, idx, msg) {
 export async function _saveChatAfterDelete(ctx) {
     try {
         if (typeof ctx.saveChat === 'function') await ctx.saveChat();
-        else if (typeof window.saveChat === 'function') await window.saveChat();
     } catch(e) {}
 }
 
 export function _refreshSTChatDOM(ctx) {
     try {
-        const es = ctx.eventSource || window.eventSource;
-        const et = ctx.event_types || window.event_types;
+        const es = ctx.eventSource;
+        const et = ctx.event_types;
         if (es && et?.CHAT_CHANGED) es.emit(et.CHAT_CHANGED);
-        if (typeof window.printMessages === 'function') window.printMessages();
-        else if (typeof ctx.printMessages === 'function') ctx.printMessages();
+        if (typeof ctx.printMessages === 'function') ctx.printMessages();
     } catch(_) {}
 }
 
@@ -196,20 +194,19 @@ export async function applyChatChanges(changes, afterMsgId = null) {
             if (change.action === 'rename_chat') {
                 const newName = change.name.trim();
                 const ctx2 = SillyTavern.getContext();
-                const oldFileName = window.chat_file_name;
+                const oldChatId = getCurrentChatId();
                 
                 try {
                     if (typeof ctx2.executeSlashCommandsWithOptions === 'function') {
                         await ctx2.executeSlashCommandsWithOptions(`/renamechat ${newName}`);
                     }
                     
-                    if (window.chat_file_name && window.chat_file_name !== oldFileName) {
+                    const newChatId = getCurrentChatId();
+                    if (newChatId && newChatId !== oldChatId) {
                         const sess = getCurrentSession();
-                        if (sess && sess.stChatId === oldFileName) {
-                            sess.stChatId = window.chat_file_name;
-                        }
+                        if (sess?.stChatId === oldChatId) sess.stChatId = newChatId;
                     }
-                    
+
                     if (ctx2.chatMetadata) {
                         ctx2.chatMetadata.name = newName;
                     }

@@ -1,10 +1,9 @@
-import { I, EXT_DISPLAY, THEME_PRESETS, WIN_ID } from '../constants.js';
+import { I, THEME_PRESETS } from '../constants.js';
 import { state } from '../state.js';
-import { getSettings, saveSettings, getCurrentSession, getActiveSession, saveSessionsToMetadata, addMessage, deleteMsg, truncateAfter, truncateFrom, expandMacros, getEffectiveSettings, getBindingKey, initChatBucket, isBucketForCurrentChat, isActiveSessionPinned, isMessageStarred, toggleStarMessage } from '../session.js';
+import { getSettings, saveSettings, getCurrentSession, getActiveSession, saveSessionsToMetadata, deleteMsg, truncateAfter, truncateFrom, expandMacros, getEffectiveSettings, initChatBucket, isBucketForCurrentChat, isActiveSessionPinned, isMessageStarred, toggleStarMessage } from '../session.js';
 import { _dbgAdd } from '../utils/util-debug.js';
 import { escHtml, autoResize, showCustomDialog, copyText, createRenderThrottle } from '../utils/util-dom.js';
 import { getCharInfo } from '../utils/util-st.js';
-import { applyRegexIfEnabled } from '../integrations/integ-regex.js';
 
 import { parseLBChangesFromText, stripLBChangesBlock, clearLastActiveEntries } from '../features/feature-lorebook-engine.js';
 import { renderProposalCard, appendLBHistoryEl } from '../features/feature-lorebook-ui.js';
@@ -12,7 +11,6 @@ import { parseCharChangesFromText, stripCharChangesBlock, parseCharCreationFromT
 import { renderCharProposalCard, renderCharCreationCard } from '../features/feature-character-ui.js';
 import { parsePersonaChangesFromText, stripPersonaChangesBlock } from '../features/persona-engine.js';
 import { renderPersonaProposalCard } from '../features/persona-ui.js';
-import { applySearchReplaceToField } from '../utils/util-text.js';
 import { parseChatChangesFromText, stripChatChangesBlock } from '../features/feature-chatedit-engine.js';
 import { parsePresetChangesFromText, stripPresetChangesBlock } from '../features/feature-preset-engine.js';
 import { renderPresetProposalCard, renderPresetResultCard } from '../features/feature-preset-ui.js';
@@ -21,7 +19,7 @@ import { stripMemoryBlock } from '../features/feature-memory.js';
 import { parseToolCallsFromText, getEnabledTools } from '../features/feature-tools-engine.js';
 import { postProcessToolCalls } from '../features/feature-tools-ui.js';
 import { recordStat, SM } from '../features/feature-stats.js';
-import { _processAttachmentsBeforeSend, _mergeContent, _renderAttachmentPreviews, _openImageLightbox, _openTextLightbox } from '../features/feature-attachments.js';
+import { _renderAttachmentPreviews, _openImageLightbox, _openTextLightbox } from '../features/feature-attachments.js';
 import { shouldUseUnifiedChangesetCard, renderUnifiedChangesetCard } from './changeset-ui.js';
 
 let apiMod = null;
@@ -59,7 +57,7 @@ export function renderMarkdown(text) {
         res = res.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
         res = res.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
         res = res.replace(/~~(.+?)~~/g, '<del>$1</del>');
-        res = res.replace(/\*([^<>\*\n]+)\*/g, '<em>$1</em>');
+        res = res.replace(/\*([^<>*\n]+)\*/g, '<em>$1</em>');
         return res;
     };
 
@@ -235,7 +233,7 @@ if(!hasBg){
     var styleText='';
     var styleEls=document.querySelectorAll('style');
     for(var j=0;j<styleEls.length;j++) styleText+=styleEls[j].textContent;
-    if(/(?:body|html|:root)\s*\{[^}]*background/i.test(styleText)) hasBg=true;
+    if(/(?:body|html|:root)\\s*\\{[^}]*background/i.test(styleText)) hasBg=true;
 }
 if(!hasBg){
     b.style.backgroundColor='#ffffff';
@@ -253,7 +251,7 @@ if(window.ResizeObserver&&document.body){new ResizeObserver(sh).observe(document
 else{var t;try{new MutationObserver(function(){clearTimeout(t);t=setTimeout(sh,80);}).observe(document.documentElement,{childList:true,subtree:true,attributes:true,characterData:true});}catch(e){}}
 });
 window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:String(m)},'*');return true;};
-})();<\/script>`;
+})();</script>`;
     const hasHtml = /<html[\s>]/i.test(code);
     if (hasHtml) {
         return /<\/body>/i.test(code) ? code.replace(/<\/body>/i, cs + '</body>') : code + cs;
@@ -782,17 +780,7 @@ export function getSwipesForMsg(session, msgId) {
     return msg;
 }
 
-export function addSwipe(session, msgId, content, reasoning = null, reasoningMs = null, reasoningRounds = undefined) {
-    const msg = getSwipesForMsg(session, msgId);
-    if (!msg) return;
-    msg.swipes.push({ content, reasoning: reasoning || null, reasoningMs: reasoningMs ?? null, reasoningRounds });
-    msg.swipeIndex = msg.swipes.length - 1;
-    msg.content = content;
-    msg.reasoning = reasoning || null;
-    msg.reasoningMs = reasoningMs ?? null;
-    msg.reasoningRounds = reasoningRounds;
-    saveSessionsToMetadata();
-}
+
 
 export function navigateSwipe(session, msgId, dir) {
     const msg = getSwipesForMsg(session, msgId);
@@ -1055,8 +1043,7 @@ export async function _runSwipeRegen(session, msgId, wrapEl) {
         _renderMsgBodyContent(wrapEl, msgData);
         updateSwipeBar(wrapEl, session, msgId);
 
-        if (state.abortController?.signal?.aborted || err?.message === 'userStopped') {} 
-        else { showGenerationError(err); }
+        if (!state.abortController?.signal?.aborted && err?.message !== 'userStopped') showGenerationError(err);
     } finally {
         state.generating = false;
         setGeneratingState(false);
@@ -1197,7 +1184,6 @@ export function handleCopy(msg) { copyText(msg.content); }
 export function handleEdit(wrapEl, msg) {
     if (wrapEl.classList.contains('is-editing')) return;
     wrapEl.classList.add('is-editing');
-    const { charId, chatId } = getBindingKey();
     const session = getCurrentSession();
     const contentEl = wrapEl.querySelector('.scp-msg-content');
     const original = msg.content;
@@ -1606,7 +1592,7 @@ export function updateMsgCount(session) {
 
 export function updateDepthSlidersMax() {
     const ctx = SillyTavern.getContext();
-    const chat = ctx.chat || window.chat ||[];
+    const chat = ctx.chat ||[];
     const maxVal = Math.max(1, chat.length);
     
     if (state.lastChatLen === -1) {
@@ -2078,9 +2064,6 @@ export function showGenerationError(err) {
         fullError = String(err);
     }
 
-    if (window.last_api_error && errorSummary.includes('userStopped') === false) {
-        fullError += '\n\n--- ST LAST API ERROR ---\n' + (typeof window.last_api_error === 'object' ? JSON.stringify(window.last_api_error, null, 2) : String(window.last_api_error));
-    }
 
     showCustomDialog({
         type: 'alert',

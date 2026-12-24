@@ -18,12 +18,7 @@ export function isCharacterExcluded(settings, charId) {
     return (settings.charMgrExcluded || []).includes(charId);
 }
 
-export function setCharacterExcluded(settings, charId, excluded) {
-    if (!Array.isArray(settings.charMgrExcluded)) settings.charMgrExcluded = [];
-    const idx = settings.charMgrExcluded.indexOf(charId);
-    if (excluded && idx === -1) settings.charMgrExcluded.push(charId);
-    else if (!excluded && idx !== -1) settings.charMgrExcluded.splice(idx, 1);
-}
+
 
 export function getCharFieldOverride(settings, charId, field) {
     return (settings.charMgrFieldOverrides || {})[charId]?.[field];
@@ -122,17 +117,7 @@ export function buildSingleCharacterBlock(settings, entity) {
 
 export const buildSingleCharacterBlockForEntity = buildSingleCharacterBlock;
 
-export function buildCharacterContextBlock(settings) {
-    const entities = getActiveCharacterEntities();
-    if (!entities.length) return '';
-    const excluded = new Set(settings.charMgrExcluded || []);
-    const blocks = entities
-        .filter(ent => !excluded.has(ent.id))
-        .map(ent => buildSingleCharacterBlock(settings, ent))
-        .filter(Boolean);
-    if (!blocks.length) return '';
-    return `<characters>\n${blocks.join('\n\n')}\n</characters>`;
-}
+
 
 export function buildCharEditAIInstructions(settings) {
     if (!settings.charEditAIEnabled) return '';
@@ -602,8 +587,6 @@ export function _repairCharChangesXML(raw) {
     for (const tag of TAGS) {
         const openRe = new RegExp(`<${tag}(\\s[^>]*)?>`, 'g');
         const closeRe = new RegExp(`</${tag}>`, 'g');
-        const parts = [];
-        let lastIdx = 0;
         let openMatch;
         openRe.lastIndex = 0;
         const opens = [];
@@ -617,8 +600,6 @@ export function _repairCharChangesXML(raw) {
 
         if (opens.length <= closes.length) continue;
 
-        const result = [];
-        let cursor = 0;
         for (let i = 0; i < opens.length; i++) {
             const openStart = opens[i];
             const nextOpen = opens[i + 1] ?? Infinity;
@@ -705,8 +686,8 @@ export function getCharFieldValue(char, fieldId) {
 }
 
 function _emitCharacterEdited(ctx, char) {
-    const es = ctx.eventSource || (typeof window !== 'undefined' ? window.eventSource : null);
-    const et = ctx.event_types || (typeof window !== 'undefined' ? window.event_types : null);
+    const es = ctx.eventSource;
+    const et = ctx.event_types;
     if (!es || !et?.CHARACTER_EDITED) return;
     const id = (ctx.characters || []).findIndex(c => c.avatar === char.avatar);
     es.emit(et.CHARACTER_EDITED, { detail: { id: id >= 0 ? id : ctx.characterId, character: char } });
@@ -822,7 +803,6 @@ function _syncTagsInHost(ctx, char, newTagsNames) {
         if (toUnlink.length > 0) {
             ctx.tagMap[avatar] = currentTagIds.filter(id => !toUnlink.includes(id));
             if (typeof ctx.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
-            else if (typeof window !== 'undefined' && typeof window.saveSettingsDebounced === 'function') window.saveSettingsDebounced();
         }
     }
 }
@@ -849,10 +829,8 @@ async function _renameCharacterOnServer(ctx, char, trimmedName) {
     }
     const renameBody = await renameRes.json().catch(() => null);
     if (typeof ctx.getCharacters === 'function') await ctx.getCharacters().catch(() => {});
-    else if (typeof window !== 'undefined' && typeof window.getCharacters === 'function') await window.getCharacters().catch(() => {});
     _adoptRenamedCard(char, renameBody?.avatar || null, trimmedName);
     _emitCharacterEdited(ctx, char);
-    if (typeof window !== 'undefined' && typeof window.PrintCharacterList === 'function') window.PrintCharacterList();
 }
 
 /**
@@ -1291,7 +1269,7 @@ export async function saveCharacterField(char, fieldId, newValue) {
 
     if (fieldId.startsWith('evolutia_user:')) {
         const aeName = fieldId.split('evolutia_user:')[1];
-        const pu = (typeof window !== 'undefined' && window.power_user) || ctx.powerUserSettings || {};
+        const pu = ctx.powerUserSettings || {};
         const personaId = getActivePersonaId();
         const AE_KEY = 'st-description-swap-fields';
         const personaState = pu[AE_KEY]?.personaDynamicFields?.[personaId];
@@ -1307,13 +1285,12 @@ export async function saveCharacterField(char, fieldId, newValue) {
         if (!f) throw new Error(`Aspect persona field "${aeName}" not found`);
         f.content = newValue;
         if (typeof ctx.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
-        else if (typeof window !== 'undefined' && typeof window.saveSettingsDebounced === 'function') window.saveSettingsDebounced();
         return;
     }
 
     if (fieldId === 'user_persona') {
         // Safe persona fallback (no broken /api/characters/merge-attributes call).
-        const pu = (typeof window !== 'undefined' && window.power_user) || ctx.powerUserSettings || {};
+        const pu = ctx.powerUserSettings || {};
         const avatar = getActivePersonaId();
         if (avatar) {
             if (!pu.persona_descriptions || typeof pu.persona_descriptions !== 'object') pu.persona_descriptions = {};
@@ -1326,7 +1303,6 @@ export async function saveCharacterField(char, fieldId, newValue) {
         }
         pu.persona_description = newValue;
         if (typeof ctx.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
-        else if (typeof window !== 'undefined' && typeof window.saveSettingsDebounced === 'function') window.saveSettingsDebounced();
         return;
     }
 
@@ -1449,21 +1425,19 @@ export async function createCharacterAPI(data) {
 
     try {
         if (typeof ctx.getCharacters === 'function') await ctx.getCharacters();
-        else if (typeof window !== 'undefined' && typeof window.getCharacters === 'function') await window.getCharacters();
     } catch (e) {
         _dbgAdd('CHAR_CREATE_RELOAD_ERR', { error: e.message });
     }
 
-    const chars = ctx.characters || (typeof window !== 'undefined' ? window.characters : []) || [];
+    const chars = ctx.characters || [];
     const foundChar = chars.find(c => c.avatar === newAvatar);
     if (foundChar && typeof ctx.importTags === 'function') {
         try { await ctx.importTags(foundChar, { importSetting: 3 }); } catch (_) {}
     }
 
     try {
-        if (typeof window !== 'undefined' && typeof window.PrintCharacterList === 'function') window.PrintCharacterList();
-        const es = ctx.eventSource || (typeof window !== 'undefined' ? window.eventSource : null);
-        const et = ctx.event_types || (typeof window !== 'undefined' ? window.event_types : null);
+        const es = ctx.eventSource;
+        const et = ctx.event_types;
         if (es && et?.CHARACTERS_UPDATED) es.emit(et.CHARACTERS_UPDATED);
     } catch (_) {}
 

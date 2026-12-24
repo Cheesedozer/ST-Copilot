@@ -1,7 +1,7 @@
 import { getSettings, saveSettings } from '../session.js';
 import { state } from '../state.js';
 import { THEME_CSS_MAP, THEME_PRESETS, ICON_STORAGE_KEY, WIN_ID, EXT_DISPLAY, I } from '../constants.js';
-import { scrollToBottom, saveScrollPosition, restoreScrollPosition } from './ui-chat.js';
+import { saveScrollPosition, restoreScrollPosition } from './ui-chat.js';
 
 const SCP_TOP_Z_INDEX = 2147483000;
 const WIN_POS_STORAGE_KEY = 'scp-win-pos';
@@ -777,19 +777,7 @@ export function minimize() {
     syncDockedLayout();
 }
 
-export function restoreFromMinimize() { 
-    const windowEl = document.getElementById(WIN_ID);
-    const iconEl = document.getElementById('scp-dock-icon');
-    const s = getSettings(); 
-    s.minimized = false; 
-    if(windowEl) windowEl.style.display = 'flex'; 
-    state.copilotActive = true;
-    saveSettings(); 
-    updateIconVisibility(iconEl);
-    syncDockedLayout();
-    restoreScrollPosition(); 
-    bringWindowToFront();
-}
+
 
 export function hideWindow() { 
     saveScrollPosition();

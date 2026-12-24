@@ -16,10 +16,10 @@ const CC_MODEL_KEYS = { makersuite: 'google_model' };
 // preset only holds the model it had when it was last saved, so switching e.g. from Claude
 // to Gemini without re-saving it would otherwise keep sending requests to the old model.
 export function _getLiveConnection(ctx) {
-    const mainApi = ctx.mainApi || ctx.main_api || window.main_api
+    const mainApi = ctx.mainApi
         || (typeof document !== 'undefined' ? document.getElementById('main_api')?.value : null) || null;
     if (mainApi === 'openai') {
-        const oai = ctx.chatCompletionSettings || window.oai_settings || {};
+        const oai = ctx.chatCompletionSettings || {};
         const source = oai.chat_completion_source || null;
         let model = null;
         if (typeof ctx.getChatCompletionModel === 'function') {
@@ -29,7 +29,7 @@ export function _getLiveConnection(ctx) {
         return { mainApi, source, model, settings: oai };
     }
     if (mainApi === 'textgenerationwebui') {
-        const tg = ctx.textCompletionSettings || window.textgenerationwebui_settings || {};
+        const tg = ctx.textCompletionSettings || {};
         return { mainApi, source: tg.type || null, model: null, settings: tg };
     }
     return { mainApi, source: null, model: null, settings: null };

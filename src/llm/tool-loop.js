@@ -443,7 +443,7 @@ export async function runGenerate(session, userText, addUserMsg = true, processe
             const atts = (processedAtts || []).map(a => {
                 if (!a.presetPayload) return a;
                 setSessionPreset(session, a.presetPayload);
-                const { presetPayload, file, ...rest } = a;
+                const { presetPayload: _payload, file: _file, ...rest } = a;
                 return rest;
             });
             const msgObj = addMessage(session, 'user', userText, {

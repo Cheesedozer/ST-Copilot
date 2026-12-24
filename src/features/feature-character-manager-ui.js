@@ -12,9 +12,13 @@ import {
     detachWorkspaceItem,
 } from '../core/workspace.js';
 import {
-    getActiveCharacterEntities, getCharFieldValue, saveCharacterField,
-    getEffectiveCharField, getCharFieldOverride, setCharFieldOverride,
-    isCharacterExcluded, setCharacterExcluded, applyCardOpsEngine, undoCardEdit,
+    getActiveCharacterEntities,
+    getCharFieldValue,
+    getEffectiveCharField,
+    getCharFieldOverride,
+    setCharFieldOverride,
+    applyCardOpsEngine,
+    undoCardEdit,
 } from './feature-character-engine.js';
 import { editPersona, undoPersonaEdit, getPersonaScenarioNotes } from './persona-engine.js';
 

@@ -1299,10 +1299,10 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       const enabledExtensions = allExts.filter(ext => !disabledExts.includes(ext));
 
       const stEnv = {
-          stVersion: document.getElementById('st_version')?.textContent?.trim() || document.querySelector('.drawer-version')?.textContent?.trim() || window.system_version || 'unknown',
+          stVersion: document.querySelector('.drawer-version')?.textContent?.trim() || 'unknown',
           userAgent: navigator.userAgent,
-          mainApi: ctx.api_server || document.getElementById('main_api')?.value || 'unknown',
-          stMaxContext: ctx.chatCompletionSettings?.openai_max_context || ctx.textCompletionSettings?.max_context || window.token_max || 'unknown',
+          mainApi: ctx.mainApi || 'unknown',
+          stMaxContext: ctx.chatCompletionSettings?.openai_max_context || ctx.textCompletionSettings?.max_context || 'unknown',
           stStreamingEnabled: ctx.textCompletionSettings?.streaming || ctx.chatCompletionSettings?.stream_openai || false,
           enabledExtensions: enabledExtensions,
           characterId: ctx.characterId,
@@ -1357,15 +1357,15 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
   function _repairJSON(raw) {
       let s = raw;
-      s = s.replace(/,\s*([\}\]])/g, '$1');
+      s = s.replace(/,\s*([}\]])/g, '$1');
       try {
           s = s.replace(/"((?:[^"\\]|\\.)*)"/g, (match, inner) => {
               const fixed = inner.replace(/(?<!\\)"/g, '\\"');
               return `"${fixed}"`;
           });
       } catch (_) {}
-      const opens = (s.match(/[\[{]/g) || []).length;
-      const closes = (s.match(/[\]\}]/g) || []).length;
+      const opens = (s.match(/[[{]/g) || []).length;
+      const closes = (s.match(/[\]}]/g) || []).length;
       if (opens > closes) {
           const stack = [];
           for (const ch of s) {
@@ -1400,7 +1400,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       }
 
       return cleaned.split(',')
-          .map(item => item.replace(/[\[\]"']/g, '').trim())
+          .map(item => item.replace(/[[\]"']/g, '').trim())
           .filter(Boolean)
           .join(', ');
   }
@@ -1826,8 +1826,8 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       } else {
           const chIdx = (ctx.characterId !== undefined && ctx.characterId !== null && String(ctx.characterId) !== '')
               ? ctx.characterId
-              : (typeof window !== 'undefined' && window.this_chid !== undefined && window.this_chid !== null ? window.this_chid : null);
-          const chars = ctx.characters || (typeof window !== 'undefined' ? window.characters : null);
+              : null;
+          const chars = ctx.characters;
           const ch = chIdx !== null ? chars?.[chIdx] : null;
           if (ch?.avatar) {
               charId = String(ch.avatar);
@@ -3020,8 +3020,8 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       } else {
           const chIdx = (ctx.characterId !== undefined && ctx.characterId !== null)
               ? ctx.characterId
-              : (typeof window.this_chid !== 'undefined' && window.this_chid !== null ? window.this_chid : null);
-          const chars = ctx.characters || (typeof window !== 'undefined' ? window.characters : null);
+              : null;
+          const chars = ctx.characters;
           const ch = chIdx !== null ? chars?.[chIdx] : null;
           if (ch?.avatar) {
               charId = String(ch.avatar);
@@ -3030,16 +3030,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           }
       }
 
-      let chatId = _currentChatId(ctx) || 'default';
-      try {
-          if (chatId === 'default' || !chatId) {
-              if (typeof window.chat_file_name === 'string' && window.chat_file_name) {
-                  chatId = String(window.chat_file_name);
-              } else if (typeof window.chat_id !== 'undefined' && window.chat_id !== null) {
-                  chatId = String(window.chat_id);
-              }
-          }
-      } catch (_) {}
+      const chatId = _currentChatId(ctx) || 'default';
 
       return { charId, chatId };
   }
@@ -3082,17 +3073,13 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
   // ─── Storage Subsystem (v5 Centralized Registry) ─────────────────────────────
 
-  async function saveSessionFile(file_id, payload, useKeepalive = false) {
-      return saveUserJsonFile(file_id, payload, useKeepalive);
-  }
+
 
   async function deleteSessionFile(file_id) {
       return deleteUserJsonFile(file_id);
   }
 
-  async function loadSessionFile(file_id) {
-      return loadUserJsonFile(file_id);
-  }
+
 
   function isBucketForCurrentChat() {
       return isContextCurrent();
@@ -3106,9 +3093,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       });
   }
 
-  async function commitBucketChanges(force = false) {
-      return commitActiveSessionChanges(force);
-  }
+
 
   function saveSessionsToMetadata() {
       commitActiveSessionChanges(false);
@@ -3177,20 +3162,9 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       return msg;
   }
 
-  function insertMessageAfter(session, afterMsgId, role, content, extra = {}) {
-      const msg = { id: genId('msg'), role, content, timestamp: Date.now(), ...extra };
-      const idx = afterMsgId ? session.messages.findIndex(m => m.id === afterMsgId) : -1;
-      if (idx !== -1) session.messages.splice(idx + 1, 0, msg);
-      else session.messages.push(msg);
-      if (session.messages.length > 400) session.messages = session.messages.slice(-400);
-      saveSessionsToMetadata();
-      return msg;
-  }
 
-  function updateMessage(session, msgId, newContent) {
-      const msg = session.messages.find(m => m.id === msgId);
-      if (msg) { msg.content = newContent; saveSessionsToMetadata(); }
-  }
+
+
 
   function truncateAfter(session, msgId) {
       const idx = session.messages.findIndex(m => m.id === msgId);
@@ -3215,9 +3189,6 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           const ctx = SillyTavern.getContext();
           if (typeof ctx.substituteParams === 'function') {
               return ctx.substituteParams(text);
-          }
-          if (typeof window.substituteParams === 'function') {
-              return window.substituteParams(text, ctx.name1, ctx.name2);
           }
       } catch (e) {
           console.warn(`[${EXT_DISPLAY}] Macro expansion error:`, e);
@@ -3431,7 +3402,6 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
     addMessage: addMessage,
     clearAllCentralSessions: clearAllCentralSessions,
     clearAllSessionOverrides: clearAllSessionOverrides,
-    commitBucketChanges: commitBucketChanges,
     createSession: createSession,
     deleteCurrentSession: deleteCurrentSession,
     deleteMsg: deleteMsg,
@@ -3454,17 +3424,14 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
     hasSessionOverrides: hasSessionOverrides,
     importSession: importSession,
     initChatBucket: initChatBucket,
-    insertMessageAfter: insertMessageAfter,
     isActiveSessionPinned: isActiveSessionPinned,
     isBucketForCurrentChat: isBucketForCurrentChat,
     isMessageStarred: isMessageStarred,
     linkEntityToSession: linkEntityToSession,
     listCentralSessions: listCentralSessions,
     loadAndActivateSession: loadAndActivateSession,
-    loadSessionFile: loadSessionFile,
     renameSessionById: renameSessionById,
     resetSessionStoreForTests: resetSessionStoreForTests,
-    saveSessionFile: saveSessionFile,
     saveSessionsToMetadata: saveSessionsToMetadata,
     saveSettings: saveSettings,
     setActiveSession: setActiveSession,
@@ -3475,8 +3442,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
     toggleStarMessage: toggleStarMessage,
     truncateAfter: truncateAfter,
     truncateFrom: truncateFrom,
-    unlinkEntityFromSession: unlinkEntityFromSession,
-    updateMessage: updateMessage
+    unlinkEntityFromSession: unlinkEntityFromSession
   });
 
   // Single SillyTavern & SillyBunny API gateway.
@@ -3499,15 +3465,6 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       }
   }
 
-  /** Lets tests stand in for the host's modules, which only exist in the browser. */
-  function _setHostModulesForTests({ worldInfo = null, utils = null, personas = null } = {}) {
-      _stWorldInfo = worldInfo;
-      _stUtils = utils;
-      _stPersonas = personas;
-  }
-
-  function getHostWorldInfoModule() { return _stWorldInfo; }
-  function getHostUtilsModule() { return _stUtils; }
   function getHostPersonasModule() { return _stPersonas; }
 
   function getSTContext() {
@@ -3551,7 +3508,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
   function getPowerUserSettings() {
       const ctx = getSTContext();
-      return ctx.powerUserSettings || (typeof window !== 'undefined' ? window.power_user : null) || {};
+      return ctx.powerUserSettings || {};
   }
 
   function getActiveCharacter() {
@@ -3614,7 +3571,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           return clean;
       }
 
-      const groupId = ctx.groupId || (typeof window !== 'undefined' ? window.selected_group : null);
+      const groupId = ctx.groupId;
       if (groupId) return String(groupId);
 
       const activeChar = getActiveCharacter();
@@ -3625,8 +3582,8 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
   async function emitPersonaUpdated(avatarId) {
       const ctx = getSTContext();
-      const es = ctx.eventSource || (typeof window !== 'undefined' ? window.eventSource : null);
-      const et = ctx.event_types || (typeof window !== 'undefined' ? window.event_types : null) || {};
+      const es = ctx.eventSource;
+      const et = ctx.event_types || {};
       if (es && typeof es.emit === 'function') {
           try { await es.emit(et.PERSONA_UPDATED || 'persona_updated', avatarId); } catch (_) {}
       }
@@ -3664,68 +3621,49 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
   function getWorldNames() {
       const ctx = getSTContext();
-      if (Array.isArray(ctx.world_names)) return [...ctx.world_names];
-      if (Array.isArray(_stWorldInfo?.world_names)) return [..._stWorldInfo.world_names];
-      if (typeof window !== 'undefined' && Array.isArray(window.world_names)) return [...window.world_names];
-      return [];
+      const names = typeof ctx.getWorldInfoNames === 'function' ? ctx.getWorldInfoNames() : _stWorldInfo?.world_names;
+      return Array.isArray(names) ? [...names] : [];
+  }
+
+  /** Lorebooks switched on for every chat. */
+  function getGlobalLorebooks() {
+      const books = _stWorldInfo?.selected_world_info ?? getSTContext().worldInfoSettings?.globalSelect;
+      return Array.isArray(books) ? books.filter(Boolean) : [];
+  }
+
+  /** Lorebook bound to the current chat, or null. */
+  function getChatLorebook() {
+      const name = getSTContext().chatMetadata?.[_stWorldInfo?.METADATA_KEY || 'world_info'];
+      return typeof name === 'string' && name ? name : null;
+  }
+
+  /** Lorebook bound to the active persona, or null. */
+  function getPersonaLorebook() {
+      const pu = getPowerUserSettings();
+      return pu.persona_description_lorebook || pu.persona_descriptions?.[getActivePersonaId()]?.lorebook || null;
   }
 
   async function loadWorldInfoBook(name) {
-      const ctx = getSTContext();
-      if (typeof ctx.loadWorldInfo === 'function') {
-          return await ctx.loadWorldInfo(name);
-      }
-      if (typeof _stWorldInfo?.loadWorldInfo === 'function') {
-          return await _stWorldInfo.loadWorldInfo(name);
-      }
-      const res = await fetch('/api/worldinfo/get', {
-          method: 'POST',
-          headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return await res.json();
+      return await getSTContext().loadWorldInfo(name);
   }
 
   async function saveWorldInfoBook$1(name, data, immediately = true) {
-      const ctx = getSTContext();
       const clean = { ...data };
       delete clean._ts;
       delete clean._embedded;
-      if (typeof ctx.saveWorldInfo === 'function') {
-          await ctx.saveWorldInfo(name, clean, immediately);
-          return true;
-      }
-      if (typeof _stWorldInfo?.saveWorldInfo === 'function') {
-          await _stWorldInfo.saveWorldInfo(name, clean, immediately);
-          return true;
-      }
-      const res = await fetch('/api/worldinfo/edit', {
-          method: 'POST',
-          headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name, data: clean }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text().catch(() => '')}`);
+      await getSTContext().saveWorldInfo(name, clean, immediately);
       return true;
   }
 
   function createWorldInfoEntry(name, data) {
-      const ctx = getSTContext();
-      if (typeof ctx.createWorldInfoEntry === 'function') {
-          try { return ctx.createWorldInfoEntry(name, data); } catch (_) {}
-      }
-      if (typeof _stWorldInfo?.createWorldInfoEntry === 'function') {
-          try { return _stWorldInfo.createWorldInfoEntry(name, data); } catch (_) {}
-      }
-      return null;
+      const create = getSTContext().createWorldInfoEntry ?? _stWorldInfo?.createWorldInfoEntry;
+      return typeof create === 'function' ? create(name, data) : null;
   }
 
   function reloadWorldInfoEditor(name) {
       const ctx = getSTContext();
       try {
-          if (typeof ctx.reloadEditor === 'function') ctx.reloadEditor(name);
-          else if (typeof ctx.reloadWorldInfoEditor === 'function') ctx.reloadWorldInfoEditor(name, true);
-          else if (typeof _stWorldInfo?.reloadEditor === 'function') _stWorldInfo.reloadEditor(name);
+          ctx.reloadWorldInfoEditor?.(name, true);
       } catch (_) {}
   }
 
@@ -3758,41 +3696,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
   }
 
   function _getWorldInfoSettingsContainer() {
-      const ctx = getSTContext();
-      if (_stWorldInfo?.world_info && typeof _stWorldInfo.world_info === 'object') return _stWorldInfo.world_info;
-      if (typeof window !== 'undefined' && window.world_info && typeof window.world_info === 'object') return window.world_info;
-      if (ctx.world_info && typeof ctx.world_info === 'object') return ctx.world_info;
-      ctx.world_info = { charLore: [] };
-      return ctx.world_info;
-  }
-
-  function _addBookToHostLists(bookName) {
-      const ctx = getSTContext();
-      const lists = [
-          ctx.world_names,
-          _stWorldInfo?.world_names,
-          typeof window !== 'undefined' ? window.world_names : null,
-      ];
-      for (const arr of lists) {
-          if (Array.isArray(arr) && !arr.includes(bookName)) {
-              arr.push(bookName);
-          }
-      }
-  }
-
-  function _removeBookFromHostLists(bookName) {
-      const ctx = getSTContext();
-      const lists = [
-          ctx.world_names,
-          _stWorldInfo?.world_names,
-          typeof window !== 'undefined' ? window.world_names : null,
-      ];
-      for (const arr of lists) {
-          if (Array.isArray(arr)) {
-              const idx = arr.indexOf(bookName);
-              if (idx !== -1) arr.splice(idx, 1);
-          }
-      }
+      return _stWorldInfo?.world_info ?? getSTContext().worldInfoSettings ?? { charLore: [] };
   }
 
   async function createWorldInfoBook(name, initialData = { entries: {} }) {
@@ -3814,9 +3718,6 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           } else if (typeof _stWorldInfo?.createNewWorldInfo === 'function') {
               await _stWorldInfo.createNewWorldInfo(resolvedName, { interactive: false });
               createdViaHost = true;
-          } else if (typeof window !== 'undefined' && typeof window.createNewWorldInfo === 'function') {
-              await window.createNewWorldInfo(resolvedName, { interactive: false });
-              createdViaHost = true;
           }
 
           const payload = {
@@ -3827,7 +3728,6 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           if (!createdViaHost || Object.keys(payload.entries).length > 0) {
               await saveWorldInfoBook$1(resolvedName, payload, true);
           }
-          _addBookToHostLists(resolvedName);
           if (typeof ctx.updateWorldInfoList === 'function') {
               try { await ctx.updateWorldInfoList(); } catch (_) {}
           }
@@ -3843,8 +3743,9 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       if (!bookName) return false;
       const ctx = getSTContext();
       try {
-          if (typeof ctx.deleteWorldInfo === 'function') {
-              await ctx.deleteWorldInfo(bookName);
+          if (typeof _stWorldInfo?.deleteWorldInfo === 'function') {
+              // The host also drops the book from its own caches and editor.
+              if (!await _stWorldInfo.deleteWorldInfo(bookName)) return false;
           } else {
               const res = await fetch('/api/worldinfo/delete', {
                   method: 'POST',
@@ -3853,7 +3754,6 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
               });
               if (!res.ok && res.status !== 404) return false;
           }
-          _removeBookFromHostLists(bookName);
           if (typeof ctx.updateWorldInfoList === 'function') {
               try { await ctx.updateWorldInfoList(); } catch (_) {}
           }
@@ -3888,11 +3788,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           wiSettings.charLore.push({ name: charaFileName, extraBooks: cleanNext });
       }
 
-      if (typeof _stWorldInfo?.saveWorldInfoSettings === 'function') _stWorldInfo.saveWorldInfoSettings();
-      else if (typeof window !== 'undefined' && typeof window.saveWorldInfoSettings === 'function') window.saveWorldInfoSettings();
       ctx.saveSettingsDebounced?.();
-      if (typeof _stWorldInfo?.printWorldInfoCharacters === 'function') _stWorldInfo.printWorldInfoCharacters();
-      else if (typeof window !== 'undefined' && typeof window.printWorldInfoCharacters === 'function') window.printWorldInfoCharacters();
   }
 
   async function _persistPrimaryBookForChar(char, nextPrimary) {
@@ -3984,17 +3880,6 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       return res.ok;
   }
 
-  async function deleteUserFile(fileName) {
-      if (!fileName) return false;
-      const cleanName = String(fileName).replace(/^\/?user\/files\//, '');
-      const res = await fetch('/api/files/delete', {
-          method: 'POST',
-          headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
-          body: JSON.stringify({ path: `user/files/${cleanName}` }),
-      });
-      return res.ok || res.status === 404;
-  }
-
   async function readUserFile(fileName) {
       const cleanName = String(fileName).replace(/^\/?user\/files\//, '');
       const res = await fetch(`/user/files/${cleanName}`);
@@ -4002,43 +3887,6 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return await res.text();
   }
-
-  var stBridge = /*#__PURE__*/Object.freeze({
-    __proto__: null,
-    PERSONA_APPENDICES_DEFAULT_SCOPE_KEY: PERSONA_APPENDICES_DEFAULT_SCOPE_KEY,
-    _setHostModulesForTests: _setHostModulesForTests,
-    bindLorebookToCharacter: bindLorebookToCharacter,
-    createWorldInfoBook: createWorldInfoBook,
-    createWorldInfoEntry: createWorldInfoEntry,
-    deleteUserFile: deleteUserFile,
-    deleteWorldInfoBook: deleteWorldInfoBook,
-    emitPersonaUpdated: emitPersonaUpdated,
-    getActiveCharacter: getActiveCharacter,
-    getActivePersonaId: getActivePersonaId,
-    getAllCharacters: getAllCharacters,
-    getCharaFilenameForAvatar: getCharaFilenameForAvatar,
-    getCharacterLorebookBindings: getCharacterLorebookBindings,
-    getCurrentChatId: getCurrentChatId,
-    getHostPersonasModule: getHostPersonasModule,
-    getHostUtilsModule: getHostUtilsModule,
-    getHostWorldInfoModule: getHostWorldInfoModule,
-    getPersonaAppendixScopeKey: getPersonaAppendixScopeKey,
-    getPowerUserSettings: getPowerUserSettings,
-    getRequestHeaders: getRequestHeaders,
-    getSTContext: getSTContext,
-    getWorldNames: getWorldNames,
-    initHostModules: initHostModules,
-    isSillyBunnyHost: isSillyBunnyHost,
-    loadWorldInfoBook: loadWorldInfoBook,
-    readUserFile: readUserFile,
-    refreshCharacter: refreshCharacter,
-    reloadWorldInfoEditor: reloadWorldInfoEditor,
-    resolveCharacterEntity: resolveCharacterEntity,
-    restoreCharacterLorebookBindings: restoreCharacterLorebookBindings,
-    saveWorldInfoBook: saveWorldInfoBook$1,
-    supportsPersonaScenarioNotes: supportsPersonaScenarioNotes,
-    uploadUserFile: uploadUserFile
-  });
 
   // Pre-write backup ring buffer with lazy server persistence for 1-click Undo.
   // Stores the last MAX_PER_RESOURCE snapshots per resource key:
@@ -4311,15 +4159,10 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
   function _base64ToBlob(base64, mime = 'image/png') {
       const clean = String(base64 || MINIMAL_PNG_BASE64).replace(/^data:[^;]+;base64,/, '');
-      if (typeof atob === 'function') {
-          const bin = atob(clean);
-          const bytes = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-          return new Blob([bytes], { type: mime });
-      }
-      // Node.js fallback
-      const buf = Buffer.from(clean, 'base64');
-      return new Blob([buf], { type: mime });
+      const bin = atob(clean);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new Blob([bytes], { type: mime });
   }
 
   let _noteIdSeq = 0;
@@ -4526,7 +4369,6 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
   function _savePowerUser() {
       const ctx = getSTContext();
       if (typeof ctx.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
-      else if (typeof window !== 'undefined' && typeof window.saveSettingsDebounced === 'function') window.saveSettingsDebounced();
   }
 
   function _syncActivePersonaMirrors(avatarId, name, descObj) {
@@ -4770,14 +4612,7 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
 
       if (switchTo === true) {
           try {
-              if (typeof hostMod?.setUserAvatar === 'function') {
-                  await hostMod.setUserAvatar(avatarId);
-              } else {
-                  const ctx = getSTContext();
-                  if (typeof window !== 'undefined') window.user_avatar = avatarId;
-                  ctx.name1 = cleanName;
-                  _syncActivePersonaMirrors(avatarId, cleanName, pu.persona_descriptions[avatarId]);
-              }
+              await hostMod.setUserAvatar(avatarId);
           } catch (e) {
               _dbgAdd('PERSONA_SWITCH_FAILED', { avatarId, error: e.message });
           }
@@ -5326,8 +5161,8 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
       if (_wiExternalListenerBound) return;
       _wiExternalListenerBound = true;
       const ctx = SillyTavern.getContext();
-      const es = ctx.eventSource || window.eventSource;
-      const et = ctx.event_types || window.event_types || {};
+      const es = ctx.eventSource;
+      const et = ctx.event_types || {};
       if (!es) return;
       es.on(et.WORLDINFO_UPDATED || 'worldinfo_updated', (name) => {
           if (name) delete wiCache[name];
@@ -5343,22 +5178,9 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
       if (wiCache[name] && Date.now() - (wiCache[name]._ts || 0) < 30000) return wiCache[name];
       if (wiPromises[name]) return wiPromises[name];
 
-      const ctx = SillyTavern.getContext();
-      
       wiPromises[name] = (async () => {
           try {
-              let data = null;
-              if (typeof ctx.loadWorldInfo === 'function') {
-                  data = await ctx.loadWorldInfo(name);
-              } else {
-                  const res = await fetch('/api/worldinfo/get', {
-                      method: 'POST',
-                      headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ name }),
-                  });
-                  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                  data = await res.json();
-              }
+              const data = await loadWorldInfoBook(name);
               if (!data) return null;
               data._ts = Date.now();
               wiCache[name] = data;
@@ -5440,35 +5262,15 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
 
   async function saveWorldInfoBook(name, data) {
       if (data._embedded) { toastr.warning('Cannot save embedded character books directly.', EXT_DISPLAY); return; }
-      const ctx = SillyTavern.getContext();
-      const payload = { ...data };
-      delete payload._ts;
       try {
-          if (typeof ctx.saveWorldInfo === 'function') {
-              await ctx.saveWorldInfo(name, payload);
-          } else {
-              const res = await fetch('/api/worldinfo/edit', {
-                  method: 'POST',
-                  headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ name, data: payload }),
-              });
-              if (!res.ok) {
-                  const errText = await res.text().catch(() => res.statusText);
-                  throw new Error(`HTTP ${res.status}: ${errText}`);
-              }
-          }
+          await saveWorldInfoBook$1(name, data, false);
       } catch (e) {
           _dbgAdd('LB_SAVE_FILE_FAILED', { bookName: name, error: e.message });
           console.error(`[${EXT_DISPLAY}] saveWorldInfoBook failed for "${name}":`, e);
           throw e;
       }
       delete wiCache[name];
-      
-      try {
-          if (typeof ctx.reloadWorldInfoEditor === 'function') {
-              ctx.reloadWorldInfoEditor(name, true);
-          }
-      } catch (_) {}
+      reloadWorldInfoEditor(name);
   }
 
   function getDisplayName(name) {
@@ -5480,79 +5282,24 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
       return name;
   }
 
-  function getActiveLorebookNames() {
+  function _activeCharacterBooks() {
       const ctx = SillyTavern.getContext();
-      const ST_WorldInfo = getHostWorldInfoModule();
-      const ST_Utils = getHostUtilsModule();
-      const names = new Set();
+      const char = ctx.characters?.[ctx.characterId];
+      const bindings = char ? getCharacterLorebookBindings(char) : null;
+      return bindings ? [bindings.primary, ...bindings.extraBooks].filter(Boolean) : [];
+  }
 
-      const globalBooks = ST_WorldInfo?.selected_world_info || (typeof window !== 'undefined' && window.selected_world_info) || ctx.worldInfoSettings?.globalSelect || [];
-      if (Array.isArray(globalBooks)) {
-          globalBooks.forEach(n => n && names.add(n));
-      }
-
-      const charId = ctx.characterId;
-      const character = ctx.characters?.[charId];
-      if (character) {
-          const baseWorldName = character.data?.extensions?.world || character.world;
-          if (baseWorldName && typeof baseWorldName === 'string') names.add(baseWorldName);
-
-          let fileName = character.avatar;
-          if (ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
-              fileName = ST_Utils.getCharaFilename(charId);
-          }
-          const charLoreList = ST_WorldInfo?.world_info?.charLore || (typeof window !== 'undefined' && window.world_info?.charLore) || ctx.world_info?.charLore;
-          if (fileName && Array.isArray(charLoreList)) {
-              const extraCharLore = charLoreList.find(e => e.name === fileName);
-              if (extraCharLore && Array.isArray(extraCharLore.extraBooks)) {
-                  extraCharLore.extraBooks.forEach(book => book && names.add(book));
-              }
-          }
-      }
-
-      const wiKey = ST_WorldInfo?.METADATA_KEY || (typeof window !== 'undefined' && window.WI_METADATA_KEY) || 'world_info';
-      const chatWorldName = ctx.chatMetadata?.[wiKey];
-      if (chatWorldName && typeof chatWorldName === 'string') names.add(chatWorldName);
-
-      const personaWorldName = ctx.powerUserSettings?.persona_description_lorebook;
-      if (personaWorldName && typeof personaWorldName === 'string') names.add(personaWorldName);
-
-      return [...names].filter(Boolean);
+  function getActiveLorebookNames() {
+      const names = [...getGlobalLorebooks(), ..._activeCharacterBooks(), getChatLorebook(), getPersonaLorebook()];
+      return [...new Set(names.filter(Boolean))];
   }
 
   function getBookSourceType(name) {
       if (name === EMBEDDED_BOOK_KEY) return 'embedded';
-      const ctx = SillyTavern.getContext();
-      const ST_WorldInfo = getHostWorldInfoModule();
-      const ST_Utils = getHostUtilsModule();
-      
-      const globalBooks = ST_WorldInfo?.selected_world_info || (typeof window !== 'undefined' && window.selected_world_info) || [];
-      if (Array.isArray(globalBooks) && globalBooks.includes(name)) {
-          return 'global';
-      }
-
-      const charId = ctx.characterId;
-      const character = ctx.characters?.[charId];
-      if (character) {
-          const baseWorldName = character.data?.extensions?.world || character.world;
-          if (baseWorldName === name) return 'character';
-
-          let fileName = character.avatar;
-          if (ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
-              fileName = ST_Utils.getCharaFilename(charId);
-          }
-          const charLoreList = ST_WorldInfo?.world_info?.charLore || (typeof window !== 'undefined' && window.world_info?.charLore) || ctx.world_info?.charLore;
-          if (fileName && Array.isArray(charLoreList)) {
-              const extraCharLore = charLoreList.find(e => e.name === fileName);
-              if (extraCharLore?.extraBooks?.includes(name)) return 'character';
-          }
-      }
-
-      const wiKey = ST_WorldInfo?.METADATA_KEY || (typeof window !== 'undefined' && window.WI_METADATA_KEY) || 'world_info';
-      if (ctx.chatMetadata?.[wiKey] === name) return 'chat';
-      
-      if (ctx.powerUserSettings?.persona_description_lorebook === name) return 'persona';
-
+      if (getGlobalLorebooks().includes(name)) return 'global';
+      if (_activeCharacterBooks().includes(name)) return 'character';
+      if (getChatLorebook() === name) return 'chat';
+      if (getPersonaLorebook() === name) return 'persona';
       return 'manual';
   }
 
@@ -5870,77 +5617,7 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
           .trim();
   }
 
-  async function bindNewLorebookToCharacter(bookName) {
-      try {
-          const ctx = SillyTavern.getContext();
-          const ST_WorldInfo = getHostWorldInfoModule();
-          const ST_Utils = getHostUtilsModule();
 
-          const allBooks = (typeof window !== 'undefined' && window.world_names) || ctx.world_names || ST_WorldInfo?.world_names || [];
-          const isNew = !allBooks.includes(bookName);
-
-          if (isNew) {
-              if (typeof ctx.createNewWorldInfo === 'function') {
-                  await ctx.createNewWorldInfo(bookName);
-              } else if (typeof ST_WorldInfo?.createNewWorldInfo === 'function') {
-                  await ST_WorldInfo.createNewWorldInfo(bookName);
-              } else if (typeof window !== 'undefined' && typeof window.createNewWorldInfo === 'function') {
-                  await window.createNewWorldInfo(bookName);
-              } else {
-                  const payload = { entries: {}, extensions: {} };
-                  await fetch('/api/worldinfo/edit', {
-                      method: 'POST',
-                      headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ name: bookName, data: payload }),
-                  });
-                  if (typeof ctx.updateWorldInfoList === 'function') await ctx.updateWorldInfoList();
-                  else if (typeof window !== 'undefined' && typeof window.loadWorldInfoList === 'function') await window.loadWorldInfoList();
-              }
-              if (typeof toastr !== 'undefined') toastr.success(`Lorebook "${bookName}" created successfully.`, EXT_DISPLAY);
-          }
-
-          delete wiCache[bookName];
-
-          const charId = ctx.characterId;
-          if (charId === undefined || charId === null) return;
-
-          let fileName = ctx.characters?.[charId]?.avatar;
-          if (ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
-              fileName = ST_Utils.getCharaFilename(charId);
-          } else if (typeof window !== 'undefined' && typeof window.getCharaFilename === 'function') {
-              fileName = window.getCharaFilename(charId);
-          }
-          if (!fileName) return;
-
-          let wiSettings = (typeof window !== 'undefined' && window.world_info) || ctx.world_info || ST_WorldInfo?.world_info;
-          if (!wiSettings) return;
-
-          if (!Array.isArray(wiSettings.charLore)) wiSettings.charLore = [];
-
-          const charLoreList = wiSettings.charLore;
-          let extraCharLore = charLoreList.find(e => e.name === fileName);
-          if (!extraCharLore) {
-              extraCharLore = { name: fileName, extraBooks: [] };
-              charLoreList.push(extraCharLore);
-          }
-          if (!Array.isArray(extraCharLore.extraBooks)) extraCharLore.extraBooks = [];
-
-          if (!extraCharLore.extraBooks.includes(bookName)) {
-              extraCharLore.extraBooks.push(bookName);
-
-              if (typeof ST_WorldInfo?.saveWorldInfoSettings === 'function') ST_WorldInfo.saveWorldInfoSettings();
-              else if (typeof window !== 'undefined' && typeof window.saveWorldInfoSettings === 'function') window.saveWorldInfoSettings();
-
-              ctx.saveSettingsDebounced?.();
-
-              if (typeof ST_WorldInfo?.printWorldInfoCharacters === 'function') ST_WorldInfo.printWorldInfoCharacters();
-              else if (typeof window !== 'undefined' && typeof window.printWorldInfoCharacters === 'function') window.printWorldInfoCharacters();
-          }
-      } catch (e) {
-          _dbgAdd('LB_AUTO_BIND_NEW_BOOK_FAILED', { bookName, error: e.message });
-          console.error(`[${EXT_DISPLAY}] Exception in bindNewLorebookToCharacter:`, e);
-      }
-  }
 
   async function resolveLBChangeTarget(change, strictBook = false) {
       let bookName = change.worldName || '';
@@ -6391,14 +6068,14 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
                           continue;
                       }
                       origEntry.content = current;
-                      const { content: _c, patches: _p, ...restSettings } = change;
+                      const { content: _content, patches: _patches, ...restSettings } = change;
                       applyEntrySettings(origEntry, restSettings);
                       mutated = true;
                       bookApplied.push({ change, bookName, uid: origEntry.uid, summary: `PATCH "${origEntry.comment || `#${origEntry.uid}`}" (uid ${origEntry.uid}) in "${bookName}"` });
                   } else if (act === 'prepend' || act === 'append') {
                       const current = origEntry.content || '';
                       origEntry.content = act === 'prepend' ? (change.content || '') + current : current + (change.content || '');
-                      const { content: _c, ...restSettings } = change;
+                      const { content: _content, ...restSettings } = change;
                       applyEntrySettings(origEntry, restSettings);
                       mutated = true;
                       bookApplied.push({ change, bookName, uid: origEntry.uid, summary: `${act.toUpperCase()} "${origEntry.comment || `#${origEntry.uid}`}" (uid ${origEntry.uid}) in "${bookName}"` });
@@ -6491,7 +6168,6 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
     _sanitizeLBChanges: _sanitizeLBChanges,
     applyEntrySettings: applyEntrySettings,
     applyLBChangesEngine: applyLBChangesEngine,
-    bindNewLorebookToCharacter: bindNewLorebookToCharacter,
     buildLBAIInstructions: buildLBAIInstructions,
     buildLorebookContextBlock: buildLorebookContextBlock,
     clearLastActiveEntries: clearLastActiveEntries,
@@ -6578,23 +6254,13 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
           let expanded = '';
           if (typeof ctx.substituteParams === 'function') {
               expanded = ctx.substituteParams('{{persona}}');
-          } else if (typeof window.substituteParams === 'function') {
-              expanded = window.substituteParams('{{persona}}');
           }
           if (expanded && expanded !== '{{persona}}') return expanded;
       } catch (_) {}
 
       try {
-          const pu = window.power_user || ctx.powerUserSettings || {};
-          let personaId = window.user_avatar || ctx.user_avatar || ctx.userAvatar || ctx.personaId || ctx.activePersonaId || ctx.active_persona_id;
-          if (!personaId && typeof document !== 'undefined') {
-              const selected = document.querySelector('#user_avatar_block .avatar-container.selected, #persona_container .avatar-container.selected, .persona_selected');
-              if (selected) personaId = selected.getAttribute('data-avatar-id') || selected.dataset?.avatarId;
-          }
-          if (typeof personaId === 'object' && personaId !== null) {
-              personaId = personaId.avatarId || personaId.avatar_id || personaId.user_avatar || personaId.userAvatar || personaId.id;
-          }
-
+          const pu = ctx.powerUserSettings || {};
+          const personaId = getActivePersonaId();
           if (personaId && pu.persona_descriptions) {
               const pd = pu.persona_descriptions[personaId];
               if (typeof pd === 'string') return pd;
@@ -6603,12 +6269,12 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
           if (typeof pu.persona_description === 'string' && pu.persona_description) return pu.persona_description;
       } catch (_) {}
 
-      return ctx.persona || ctx.userPersona || ctx.user_persona || '';
+      return '';
   }
 
   function getAuthorsNote() {
       const ctx = SillyTavern.getContext();
-      return ctx.chatMetadata?.note_prompt || ctx.authorsNote || ctx.authors_note || '';
+      return ctx.chatMetadata?.note_prompt || '';
   }
 
   /**
@@ -6675,36 +6341,6 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
       return `\n\n<active_preset>\n${lines.join('\n')}\n</active_preset>`;
   }
 
-  let _regexModule = false;
-
-  async function loadRegexModule() {
-      if (_regexModule !== false) return _regexModule;
-      try {
-          _regexModule = await import('/scripts/extensions/regex/engine.js');
-      } catch (e) {
-          _regexModule = null;
-      }
-      return _regexModule;
-  }
-
-  async function applyRegexIfEnabled(text, isUser, depth) {
-      if (!getEffectiveSettings().applyRegexToContext) return text;
-      try {
-          const mod = await loadRegexModule();
-          if (!mod?.getRegexedString) return text;
-          const placement = isUser
-              ? (mod.regex_placement?.USER_INPUT ?? 1)
-              : (mod.regex_placement?.AI_OUTPUT ?? 2);
-          const params = { isPrompt: true };
-          if (typeof depth === 'number') params.depth = depth;
-          const result = mod.getRegexedString(text, placement, params);
-          const resolved = (result instanceof Promise) ? await result : result;
-          return (typeof resolved === 'string') ? resolved : text;
-      } catch (e) {
-          return text;
-      }
-  }
-
   function _getAspectEvolutiaCharFields() {
       try {
           const ctx = SillyTavern.getContext();
@@ -6726,13 +6362,8 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
   function _getAspectEvolutiaPersonaFields() {
       try {
           const ctx = SillyTavern.getContext();
-          const pu = window.power_user || ctx.powerUserSettings || {};
-          let personaId = window.user_avatar || ctx.user_avatar || ctx.userAvatar || ctx.personaId || ctx.activePersonaId || ctx.active_persona_id;
-          if (!personaId && typeof document !== 'undefined') {
-              const selected = document.querySelector('#user_avatar_block .avatar-container.selected, #persona_container .avatar-container.selected, .persona_selected');
-              if (selected) personaId = selected.getAttribute('data-avatar-id') || selected.dataset?.avatarId;
-          }
-          if (typeof personaId === 'object' && personaId !== null) personaId = personaId.avatarId || personaId.avatar_id || personaId.user_avatar || personaId.userAvatar || personaId.id;
+          const pu = ctx.powerUserSettings || {};
+          const personaId = getActivePersonaId();
           if (!personaId) return null;
 
           const AE_KEY = 'st-description-swap-fields';
@@ -6758,6 +6389,8 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
   function isCharacterExcluded(settings, charId) {
       return (settings.charMgrExcluded || []).includes(charId);
   }
+
+
 
   function getCharFieldOverride(settings, charId, field) {
       return (settings.charMgrFieldOverrides || {})[charId]?.[field];
@@ -6855,6 +6488,8 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
   }
 
   const buildSingleCharacterBlockForEntity = buildSingleCharacterBlock;
+
+
 
   function buildCharEditAIInstructions(settings) {
       if (!settings.charEditAIEnabled) return '';
@@ -7336,6 +6971,7 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
           while ((cm = closeRe.exec(s)) !== null) closes.push(cm.index);
 
           if (opens.length <= closes.length) continue;
+
           for (let i = 0; i < opens.length; i++) {
               const openStart = opens[i];
               const nextOpen = opens[i + 1] ?? Infinity;
@@ -7422,8 +7058,8 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
   }
 
   function _emitCharacterEdited(ctx, char) {
-      const es = ctx.eventSource || (typeof window !== 'undefined' ? window.eventSource : null);
-      const et = ctx.event_types || (typeof window !== 'undefined' ? window.event_types : null);
+      const es = ctx.eventSource;
+      const et = ctx.event_types;
       if (!es || !et?.CHARACTER_EDITED) return;
       const id = (ctx.characters || []).findIndex(c => c.avatar === char.avatar);
       es.emit(et.CHARACTER_EDITED, { detail: { id: id >= 0 ? id : ctx.characterId, character: char } });
@@ -7539,7 +7175,6 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
           if (toUnlink.length > 0) {
               ctx.tagMap[avatar] = currentTagIds.filter(id => !toUnlink.includes(id));
               if (typeof ctx.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
-              else if (typeof window !== 'undefined' && typeof window.saveSettingsDebounced === 'function') window.saveSettingsDebounced();
           }
       }
   }
@@ -7566,10 +7201,8 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
       }
       const renameBody = await renameRes.json().catch(() => null);
       if (typeof ctx.getCharacters === 'function') await ctx.getCharacters().catch(() => {});
-      else if (typeof window !== 'undefined' && typeof window.getCharacters === 'function') await window.getCharacters().catch(() => {});
       _adoptRenamedCard(char, renameBody?.avatar || null, trimmedName);
       _emitCharacterEdited(ctx, char);
-      if (typeof window !== 'undefined' && typeof window.PrintCharacterList === 'function') window.PrintCharacterList();
   }
 
   /**
@@ -8008,7 +7641,7 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
 
       if (fieldId.startsWith('evolutia_user:')) {
           const aeName = fieldId.split('evolutia_user:')[1];
-          const pu = (typeof window !== 'undefined' && window.power_user) || ctx.powerUserSettings || {};
+          const pu = ctx.powerUserSettings || {};
           const personaId = getActivePersonaId();
           const AE_KEY = 'st-description-swap-fields';
           const personaState = pu[AE_KEY]?.personaDynamicFields?.[personaId];
@@ -8024,13 +7657,12 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
           if (!f) throw new Error(`Aspect persona field "${aeName}" not found`);
           f.content = newValue;
           if (typeof ctx.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
-          else if (typeof window !== 'undefined' && typeof window.saveSettingsDebounced === 'function') window.saveSettingsDebounced();
           return;
       }
 
       if (fieldId === 'user_persona') {
           // Safe persona fallback (no broken /api/characters/merge-attributes call).
-          const pu = (typeof window !== 'undefined' && window.power_user) || ctx.powerUserSettings || {};
+          const pu = ctx.powerUserSettings || {};
           const avatar = getActivePersonaId();
           if (avatar) {
               if (!pu.persona_descriptions || typeof pu.persona_descriptions !== 'object') pu.persona_descriptions = {};
@@ -8043,7 +7675,6 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
           }
           pu.persona_description = newValue;
           if (typeof ctx.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
-          else if (typeof window !== 'undefined' && typeof window.saveSettingsDebounced === 'function') window.saveSettingsDebounced();
           return;
       }
 
@@ -8166,21 +7797,19 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
 
       try {
           if (typeof ctx.getCharacters === 'function') await ctx.getCharacters();
-          else if (typeof window !== 'undefined' && typeof window.getCharacters === 'function') await window.getCharacters();
       } catch (e) {
           _dbgAdd('CHAR_CREATE_RELOAD_ERR', { error: e.message });
       }
 
-      const chars = ctx.characters || (typeof window !== 'undefined' ? window.characters : []) || [];
+      const chars = ctx.characters || [];
       const foundChar = chars.find(c => c.avatar === newAvatar);
       if (foundChar && typeof ctx.importTags === 'function') {
           try { await ctx.importTags(foundChar, { importSetting: 3 }); } catch (_) {}
       }
 
       try {
-          if (typeof window !== 'undefined' && typeof window.PrintCharacterList === 'function') window.PrintCharacterList();
-          const es = ctx.eventSource || (typeof window !== 'undefined' ? window.eventSource : null);
-          const et = ctx.event_types || (typeof window !== 'undefined' ? window.event_types : null);
+          const es = ctx.eventSource;
+          const et = ctx.event_types;
           if (es && et?.CHARACTERS_UPDATED) es.emit(et.CHARACTERS_UPDATED);
       } catch (_) {}
 
@@ -8212,29 +7841,8 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
   }
 
   function getCharacterBoundLorebooks(char) {
-      if (!char) return { primary: null, extra: [] };
-      const ctx = SillyTavern.getContext();
-      const ST_WorldInfo = getHostWorldInfoModule();
-      const ST_Utils = getHostUtilsModule();
-      const primary = char.data?.extensions?.world || char.world || null;
-
-      let fileName = String(char.avatar || '').replace(/\.png$/i, '');
-      const chIdx = (ctx.characters || []).findIndex(c => c?.avatar === char.avatar);
-      if (chIdx >= 0 && ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
-          try { fileName = ST_Utils.getCharaFilename(chIdx); } catch (_) {}
-      }
-
-      const charLoreList = ST_WorldInfo?.world_info?.charLore
-          || (typeof window !== 'undefined' ? window.world_info?.charLore : null)
-          || ctx.world_info?.charLore
-          || [];
-
-      let extra = [];
-      if (Array.isArray(charLoreList)) {
-          const match = charLoreList.find(e => e && (e.name === fileName || e.name === char.avatar));
-          if (Array.isArray(match?.extraBooks)) extra = [...match.extraBooks];
-      }
-      return { primary: primary || null, extra };
+      const bindings = char ? getCharacterLorebookBindings(char) : null;
+      return { primary: bindings?.primary || null, extra: bindings?.extraBooks || [] };
   }
 
   /**
@@ -9361,13 +8969,6 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
   async function _getCaptionViaExtension(file) {
       const ctx = SillyTavern.getContext();
       try {
-          const captionMod = await import('/scripts/extensions/image-captioning/index.js').catch(() => null);
-          if (captionMod && typeof captionMod.getCaptionForFile === 'function') {
-              const caption = await captionMod.getCaptionForFile(file, null, true);
-              return caption || '';
-          }
-      } catch (_) {}
-      try {
           const dataUrl = await _fileToDataUrl(file);
           const base64 = dataUrl.split(',')[1];
           const res = await fetch('/api/extra/caption', {
@@ -10438,6 +10039,36 @@ ${PRESET_CHANGES_FORMAT}
       return null;
   }
 
+  let _regexModule = false;
+
+  async function loadRegexModule() {
+      if (_regexModule !== false) return _regexModule;
+      try {
+          _regexModule = await import('/scripts/extensions/regex/engine.js');
+      } catch (e) {
+          _regexModule = null;
+      }
+      return _regexModule;
+  }
+
+  async function applyRegexIfEnabled(text, isUser, depth) {
+      if (!getEffectiveSettings().applyRegexToContext) return text;
+      try {
+          const mod = await loadRegexModule();
+          if (!mod?.getRegexedString) return text;
+          const placement = isUser
+              ? (mod.regex_placement?.USER_INPUT ?? 1)
+              : (mod.regex_placement?.AI_OUTPUT ?? 2);
+          const params = { isPrompt: true };
+          if (typeof depth === 'number') params.depth = depth;
+          const result = mod.getRegexedString(text, placement, params);
+          const resolved = (result instanceof Promise) ? await result : result;
+          return (typeof resolved === 'string') ? resolved : text;
+      } catch (e) {
+          return text;
+      }
+  }
+
   // Indices of the last `depth` messages; never negative when the chat is shorter than depth.
   function _lastIndices(total, depth) {
       if (depth <= 0) return [];
@@ -10449,7 +10080,7 @@ ${PRESET_CHANGES_FORMAT}
       if (!settings.chatEditAIEnabled) return '';
       const ctx = SillyTavern.getContext();
       const stMsgs = ctx.chat || [];
-      const chatDisplayName = ctx.chatMetadata?.name || (typeof window.chat_file_name === 'string' ? window.chat_file_name : '') || 'unknown';
+      const chatDisplayName = ctx.chatMetadata?.name || 'unknown';
       const depth = Math.max(0, parseInt(settings.contextDepth) || 0);
       let slice;
       try {
@@ -10566,9 +10197,8 @@ ${PRESET_CHANGES_FORMAT}
   async function _saveChatMessage(ctx, idx, msg) {
       try {
           if (typeof ctx.saveChat === 'function') await ctx.saveChat();
-          else if (typeof window.saveChat === 'function') await window.saveChat();
-          const es = ctx.eventSource || window.eventSource;
-          const et = ctx.event_types || window.event_types;
+          const es = ctx.eventSource;
+          const et = ctx.event_types;
           if (es && et?.MESSAGE_UPDATED) {
               es.emit(et.MESSAGE_UPDATED, idx);
           }
@@ -10578,17 +10208,15 @@ ${PRESET_CHANGES_FORMAT}
   async function _saveChatAfterDelete(ctx) {
       try {
           if (typeof ctx.saveChat === 'function') await ctx.saveChat();
-          else if (typeof window.saveChat === 'function') await window.saveChat();
       } catch(e) {}
   }
 
   function _refreshSTChatDOM(ctx) {
       try {
-          const es = ctx.eventSource || window.eventSource;
-          const et = ctx.event_types || window.event_types;
+          const es = ctx.eventSource;
+          const et = ctx.event_types;
           if (es && et?.CHAT_CHANGED) es.emit(et.CHAT_CHANGED);
-          if (typeof window.printMessages === 'function') window.printMessages();
-          else if (typeof ctx.printMessages === 'function') ctx.printMessages();
+          if (typeof ctx.printMessages === 'function') ctx.printMessages();
       } catch(_) {}
   }
 
@@ -10631,20 +10259,19 @@ ${PRESET_CHANGES_FORMAT}
               if (change.action === 'rename_chat') {
                   const newName = change.name.trim();
                   const ctx2 = SillyTavern.getContext();
-                  const oldFileName = window.chat_file_name;
+                  const oldChatId = getCurrentChatId();
                   
                   try {
                       if (typeof ctx2.executeSlashCommandsWithOptions === 'function') {
                           await ctx2.executeSlashCommandsWithOptions(`/renamechat ${newName}`);
                       }
                       
-                      if (window.chat_file_name && window.chat_file_name !== oldFileName) {
+                      const newChatId = getCurrentChatId();
+                      if (newChatId && newChatId !== oldChatId) {
                           const sess = getCurrentSession();
-                          if (sess && sess.stChatId === oldFileName) {
-                              sess.stChatId = window.chat_file_name;
-                          }
+                          if (sess?.stChatId === oldChatId) sess.stChatId = newChatId;
                       }
-                      
+
                       if (ctx2.chatMetadata) {
                           ctx2.chatMetadata.name = newName;
                       }
@@ -12731,29 +12358,7 @@ ${scopeHtml}
           const ctx = SillyTavern.getContext();
 
           try {
-              if (typeof ctx.getTokenCountAsync === 'function') return await ctx.getTokenCountAsync(str);
-              if (typeof window.getTokenCountAsync === 'function') return await window.getTokenCountAsync(str);
-          } catch (_) {}
-
-          await new Promise(resolve => setTimeout(resolve, 0));
-
-          try {
-              if (typeof ctx.getTokenCount === 'function') return ctx.getTokenCount(str);
-              if (typeof window.getTokenCount === 'function') return window.getTokenCount(str);
-          } catch (_) {}
-
-          try {
-              const res = await fetch('/api/tokencount', {
-                  method: 'POST',
-                  headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ text: str })
-              });
-              if (res.ok) {
-                  const data = await res.json();
-                  if (typeof data.length === 'number') return data.length;
-                  if (typeof data.count === 'number') return data.count;
-                  if (typeof data === 'number') return data;
-              }
+              return await ctx.getTokenCountAsync(str);
           } catch (_) {}
 
           return Math.ceil(str.length / 3.5);
@@ -14497,24 +14102,12 @@ ${scopeHtml}
 
       await Promise.all(visibleNames.slice(0, 40).map(name => fetchWorldInfoBook(name).catch(() => null)));
 
-      const ST_WorldInfo = getHostWorldInfoModule();
-      const ST_Utils = getHostUtilsModule();
-
-      const globalBooks = ST_WorldInfo?.selected_world_info || (ctx.worldInfoSettings?.globalSelect || []);
-      const chatMetadata = window.chat_metadata || ctx.chatMetadata || {};
-      const chatBook = chatMetadata.world_info || null;
-
-      const pu = window.power_user || ctx.powerUserSettings || {};
-      let personaBook = pu.persona_description_lorebook || null;
-      if (!personaBook) {
-          const personaId = getActivePersonaId();
-          if (personaId && pu.persona_descriptions?.[personaId]?.lorebook) {
-              personaBook = pu.persona_descriptions[personaId].lorebook;
-          }
-      }
+      const globalBooks = getGlobalLorebooks();
+      const chatBook = getChatLorebook();
+      const personaBook = getPersonaLorebook();
 
       const charBooks = new Set();
-      const chars = window.characters || ctx.characters || [];
+      const chars = ctx.characters || [];
       const targetIndices = [];
       if (ctx.groupId && Array.isArray(ctx.groups)) {
           const grp = ctx.groups.find(g => g.id === ctx.groupId);
@@ -14527,17 +14120,9 @@ ${scopeHtml}
       for (const idx of targetIndices) {
           const char = chars[idx];
           if (!char) continue;
-          if (char.data?.extensions?.world) charBooks.add(char.data.extensions.world);
-          if (ST_WorldInfo?.world_info?.charLore && Array.isArray(ST_WorldInfo.world_info.charLore)) {
-              let fileName = char.avatar ? char.avatar.replace(/\.[^/.]+$/, '') : null;
-              if (ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
-                  fileName = ST_Utils.getCharaFilename(idx);
-              }
-              const charLore = ST_WorldInfo.world_info.charLore.find(e => e.name === fileName);
-              if (charLore && Array.isArray(charLore.extraBooks)) {
-                  charLore.extraBooks.forEach(b => charBooks.add(b));
-              }
-          }
+          const { primary, extraBooks } = getCharacterLorebookBindings(char) || {};
+          if (primary) charBooks.add(primary);
+          extraBooks?.forEach(b => charBooks.add(b));
       }
 
       const getSourceInfo = (name) => {
@@ -14647,7 +14232,6 @@ ${scopeHtml}
       const entries = wiEntriesToArray(data);
       const s = getSettings();
       const overrides = s.lorebookEntryOverrides || {};
-      (s.lorebookSelectedBooks || []).includes(bookName);
       const activeEntryUids = new Set(
           lastActiveEntries.filter(e => e.bookName === bookName).map(e => e.uid)
       );
@@ -14955,8 +14539,8 @@ ${scopeHtml}
       });
 
       const ctx = SillyTavern.getContext();
-      const es = ctx.eventSource || window.eventSource;
-      const et = ctx.event_types || window.event_types || {};
+      const es = ctx.eventSource;
+      const et = ctx.event_types || {};
       es?.on?.(et.WORLDINFO_UPDATED || 'worldinfo_updated', (name) => {
           const overlay = document.getElementById('scp-lb-overlay');
           if (!overlay || overlay.style.display === 'none') return;
@@ -17775,7 +17359,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
           res = res.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
           res = res.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
           res = res.replace(/~~(.+?)~~/g, '<del>$1</del>');
-          res = res.replace(/\*([^<>\*\n]+)\*/g, '<em>$1</em>');
+          res = res.replace(/\*([^<>*\n]+)\*/g, '<em>$1</em>');
           return res;
       };
 
@@ -17951,7 +17535,7 @@ if(!hasBg){
     var styleText='';
     var styleEls=document.querySelectorAll('style');
     for(var j=0;j<styleEls.length;j++) styleText+=styleEls[j].textContent;
-    if(/(?:body|html|:root)\s*\{[^}]*background/i.test(styleText)) hasBg=true;
+    if(/(?:body|html|:root)\\s*\\{[^}]*background/i.test(styleText)) hasBg=true;
 }
 if(!hasBg){
     b.style.backgroundColor='#ffffff';
@@ -17969,7 +17553,7 @@ if(window.ResizeObserver&&document.body){new ResizeObserver(sh).observe(document
 else{var t;try{new MutationObserver(function(){clearTimeout(t);t=setTimeout(sh,80);}).observe(document.documentElement,{childList:true,subtree:true,attributes:true,characterData:true});}catch(e){}}
 });
 window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:String(m)},'*');return true;};
-})();<\/script>`;
+})();</script>`;
       const hasHtml = /<html[\s>]/i.test(code);
       if (hasHtml) {
           return /<\/body>/i.test(code) ? code.replace(/<\/body>/i, cs + '</body>') : code + cs;
@@ -18495,17 +18079,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       return msg;
   }
 
-  function addSwipe(session, msgId, content, reasoning = null, reasoningMs = null, reasoningRounds = undefined) {
-      const msg = getSwipesForMsg(session, msgId);
-      if (!msg) return;
-      msg.swipes.push({ content, reasoning: reasoning || null, reasoningMs: reasoningMs ?? null, reasoningRounds });
-      msg.swipeIndex = msg.swipes.length - 1;
-      msg.content = content;
-      msg.reasoning = reasoning || null;
-      msg.reasoningMs = reasoningMs ?? null;
-      msg.reasoningRounds = reasoningRounds;
-      saveSessionsToMetadata();
-  }
+
 
   function navigateSwipe(session, msgId, dir) {
       const msg = getSwipesForMsg(session, msgId);
@@ -18768,8 +18342,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           _renderMsgBodyContent(wrapEl, msgData);
           updateSwipeBar(wrapEl, session, msgId);
 
-          if (state.abortController?.signal?.aborted || err?.message === 'userStopped') ; 
-          else { showGenerationError(err); }
+          if (!state.abortController?.signal?.aborted && err?.message !== 'userStopped') showGenerationError(err);
       } finally {
           state.generating = false;
           setGeneratingState(false);
@@ -18910,7 +18483,6 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
   function handleEdit(wrapEl, msg) {
       if (wrapEl.classList.contains('is-editing')) return;
       wrapEl.classList.add('is-editing');
-      const { charId, chatId } = getBindingKey();
       const session = getCurrentSession();
       const contentEl = wrapEl.querySelector('.scp-msg-content');
       const original = msg.content;
@@ -19319,7 +18891,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
   function updateDepthSlidersMax() {
       const ctx = SillyTavern.getContext();
-      const chat = ctx.chat || window.chat ||[];
+      const chat = ctx.chat ||[];
       const maxVal = Math.max(1, chat.length);
       
       if (state.lastChatLen === -1) {
@@ -19791,9 +19363,6 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           fullError = String(err);
       }
 
-      if (window.last_api_error && errorSummary.includes('userStopped') === false) {
-          fullError += '\n\n--- ST LAST API ERROR ---\n' + (typeof window.last_api_error === 'object' ? JSON.stringify(window.last_api_error, null, 2) : String(window.last_api_error));
-      }
 
       showCustomDialog({
           type: 'alert',
@@ -19961,7 +19530,6 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
     _updateMsgTokenCount: _updateMsgTokenCount,
     _updatePickerCountEl: _updatePickerCountEl,
     addHistoryToSwipe: addHistoryToSwipe,
-    addSwipe: addSwipe,
     appendMsgEl: appendMsgEl,
     clearSearchHighlights: clearSearchHighlights,
     closeChatPicker: closeChatPicker,
@@ -20785,19 +20353,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       syncDockedLayout();
   }
 
-  function restoreFromMinimize() { 
-      const windowEl = document.getElementById(WIN_ID);
-      const iconEl = document.getElementById('scp-dock-icon');
-      const s = getSettings(); 
-      s.minimized = false; 
-      if(windowEl) windowEl.style.display = 'flex'; 
-      state.copilotActive = true;
-      saveSettings(); 
-      updateIconVisibility(iconEl);
-      syncDockedLayout();
-      restoreScrollPosition(); 
-      bringWindowToFront();
-  }
+
 
   function hideWindow() { 
       saveScrollPosition();
@@ -20898,7 +20454,6 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
     makeIconDraggable: makeIconDraggable,
     makeResizable: makeResizable,
     minimize: minimize,
-    restoreFromMinimize: restoreFromMinimize,
     restoreWindowState: restoreWindowState,
     saveWindowState: saveWindowState,
     setGhostMode: setGhostMode,
@@ -23767,10 +23322,10 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
   // preset only holds the model it had when it was last saved, so switching e.g. from Claude
   // to Gemini without re-saving it would otherwise keep sending requests to the old model.
   function _getLiveConnection(ctx) {
-      const mainApi = ctx.mainApi || ctx.main_api || window.main_api
+      const mainApi = ctx.mainApi
           || (typeof document !== 'undefined' ? document.getElementById('main_api')?.value : null) || null;
       if (mainApi === 'openai') {
-          const oai = ctx.chatCompletionSettings || window.oai_settings || {};
+          const oai = ctx.chatCompletionSettings || {};
           const source = oai.chat_completion_source || null;
           let model = null;
           if (typeof ctx.getChatCompletionModel === 'function') {
@@ -23780,7 +23335,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
           return { mainApi, source, model, settings: oai };
       }
       if (mainApi === 'textgenerationwebui') {
-          const tg = ctx.textCompletionSettings || window.textgenerationwebui_settings || {};
+          const tg = ctx.textCompletionSettings || {};
           return { mainApi, source: tg.type || null, model: null, settings: tg };
       }
       return { mainApi, source: null, model: null, settings: null };
@@ -24764,7 +24319,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
               const atts = (processedAtts || []).map(a => {
                   if (!a.presetPayload) return a;
                   setSessionPreset(session, a.presetPayload);
-                  const { presetPayload, file, ...rest } = a;
+                  const { presetPayload: _payload, file: _file, ...rest } = a;
                   return rest;
               });
               const msgObj = addMessage(session, 'user', userText, {
@@ -26619,18 +26174,16 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
 
   registerPersonaPromptBuilder(buildPersonaAIInstructions);
 
-  exports.ST_WorldInfo = null;
-  exports.ST_Utils = null;
   exports.extVersion = '?';
   exports.__extPath = 'third-party/ST-Copilot';
 
   if (document.currentScript && document.currentScript.src) {
-      const match = new URL(document.currentScript.src).pathname.match(/\/scripts\/extensions\/(.+)\/[^\/]+\.js$/);
+      const match = new URL(document.currentScript.src).pathname.match(/\/scripts\/extensions\/(.+)\/[^/]+\.js$/);
       if (match) exports.__extPath = match[1];
   } else {
       for (let s of document.getElementsByTagName('script')) {
           if (s.src && s.src.includes('index.js') && s.src.toLowerCase().includes('copilot')) {
-              const match = new URL(s.src).pathname.match(/\/scripts\/extensions\/(.+)\/[^\/]+\.js$/);
+              const match = new URL(s.src).pathname.match(/\/scripts\/extensions\/(.+)\/[^/]+\.js$/);
               if (match) { exports.__extPath = match[1]; break; }
           }
       }
@@ -27216,9 +26769,7 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
   async function init() {
       _dbgSetupGlobalErrorHandlers();
       
-      try { exports.ST_WorldInfo = await import('/scripts/world-info.js'); } catch(e) { console.warn('ST-Copilot: Could not import world-info.js'); }
-      try { exports.ST_Utils = await import('/scripts/utils.js'); } catch(e) { console.warn('ST-Copilot: Could not import utils.js'); }
-      try { const br = await Promise.resolve().then(function () { return stBridge; }); await br.initHostModules(); } catch(_) {}
+      await initHostModules();
       
       await loadManifestVersion();
       
@@ -27271,8 +26822,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       refreshSessionDropdown();
       renderContextPills();
       
-      const es = ctx.eventSource || window.eventSource;
-      const et = ctx.event_types || window.event_types || {};
+      const es = ctx.eventSource;
+      const et = ctx.event_types || {};
 
       if (es) {
           es.on(et.CHAT_CHANGED || 'chat_changed', async () => {
@@ -27678,8 +27229,8 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       _initialized = true;
 
       const ctx = getSTContext();
-      const es = ctx.eventSource || (typeof window !== 'undefined' ? window.eventSource : null);
-      const et = ctx.event_types || (typeof window !== 'undefined' ? window.event_types : null) || {};
+      const es = ctx.eventSource;
+      const et = ctx.event_types || {};
       if (es && typeof es.on === 'function') {
           const evts = [
               et.CHAT_CHANGED || 'chat_id_changed',

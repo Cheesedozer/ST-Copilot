@@ -363,29 +363,7 @@ export async function estimateTokens(text) {
         const ctx = SillyTavern.getContext();
 
         try {
-            if (typeof ctx.getTokenCountAsync === 'function') return await ctx.getTokenCountAsync(str);
-            if (typeof window.getTokenCountAsync === 'function') return await window.getTokenCountAsync(str);
-        } catch (_) {}
-
-        await new Promise(resolve => setTimeout(resolve, 0));
-
-        try {
-            if (typeof ctx.getTokenCount === 'function') return ctx.getTokenCount(str);
-            if (typeof window.getTokenCount === 'function') return window.getTokenCount(str);
-        } catch (_) {}
-
-        try {
-            const res = await fetch('/api/tokencount', {
-                method: 'POST',
-                headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-                body: JSON.stringify({ text: str })
-            });
-            if (res.ok) {
-                const data = await res.json();
-                if (typeof data.length === 'number') return data.length;
-                if (typeof data.count === 'number') return data.count;
-                if (typeof data === 'number') return data;
-            }
+            return await ctx.getTokenCountAsync(str);
         } catch (_) {}
 
         return Math.ceil(str.length / 3.5);

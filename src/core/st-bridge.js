@@ -25,8 +25,6 @@ export function _setHostModulesForTests({ worldInfo = null, utils = null, person
     _stPersonas = personas;
 }
 
-export function getHostWorldInfoModule() { return _stWorldInfo; }
-export function getHostUtilsModule() { return _stUtils; }
 export function getHostPersonasModule() { return _stPersonas; }
 
 export function getSTContext() {
@@ -70,7 +68,7 @@ export function getActivePersonaId() {
 
 export function getPowerUserSettings() {
     const ctx = getSTContext();
-    return ctx.powerUserSettings || (typeof window !== 'undefined' ? window.power_user : null) || {};
+    return ctx.powerUserSettings || {};
 }
 
 export function getActiveCharacter() {
@@ -133,7 +131,7 @@ export function getPersonaAppendixScopeKey(targetCharacter = null) {
         return clean;
     }
 
-    const groupId = ctx.groupId || (typeof window !== 'undefined' ? window.selected_group : null);
+    const groupId = ctx.groupId;
     if (groupId) return String(groupId);
 
     const activeChar = getActiveCharacter();
@@ -144,8 +142,8 @@ export function getPersonaAppendixScopeKey(targetCharacter = null) {
 
 export async function emitPersonaUpdated(avatarId) {
     const ctx = getSTContext();
-    const es = ctx.eventSource || (typeof window !== 'undefined' ? window.eventSource : null);
-    const et = ctx.event_types || (typeof window !== 'undefined' ? window.event_types : null) || {};
+    const es = ctx.eventSource;
+    const et = ctx.event_types || {};
     if (es && typeof es.emit === 'function') {
         try { await es.emit(et.PERSONA_UPDATED || 'persona_updated', avatarId); } catch (_) {}
     }
@@ -183,68 +181,49 @@ export async function refreshCharacter(avatar) {
 
 export function getWorldNames() {
     const ctx = getSTContext();
-    if (Array.isArray(ctx.world_names)) return [...ctx.world_names];
-    if (Array.isArray(_stWorldInfo?.world_names)) return [..._stWorldInfo.world_names];
-    if (typeof window !== 'undefined' && Array.isArray(window.world_names)) return [...window.world_names];
-    return [];
+    const names = typeof ctx.getWorldInfoNames === 'function' ? ctx.getWorldInfoNames() : _stWorldInfo?.world_names;
+    return Array.isArray(names) ? [...names] : [];
+}
+
+/** Lorebooks switched on for every chat. */
+export function getGlobalLorebooks() {
+    const books = _stWorldInfo?.selected_world_info ?? getSTContext().worldInfoSettings?.globalSelect;
+    return Array.isArray(books) ? books.filter(Boolean) : [];
+}
+
+/** Lorebook bound to the current chat, or null. */
+export function getChatLorebook() {
+    const name = getSTContext().chatMetadata?.[_stWorldInfo?.METADATA_KEY || 'world_info'];
+    return typeof name === 'string' && name ? name : null;
+}
+
+/** Lorebook bound to the active persona, or null. */
+export function getPersonaLorebook() {
+    const pu = getPowerUserSettings();
+    return pu.persona_description_lorebook || pu.persona_descriptions?.[getActivePersonaId()]?.lorebook || null;
 }
 
 export async function loadWorldInfoBook(name) {
-    const ctx = getSTContext();
-    if (typeof ctx.loadWorldInfo === 'function') {
-        return await ctx.loadWorldInfo(name);
-    }
-    if (typeof _stWorldInfo?.loadWorldInfo === 'function') {
-        return await _stWorldInfo.loadWorldInfo(name);
-    }
-    const res = await fetch('/api/worldinfo/get', {
-        method: 'POST',
-        headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name }),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
+    return await getSTContext().loadWorldInfo(name);
 }
 
 export async function saveWorldInfoBook(name, data, immediately = true) {
-    const ctx = getSTContext();
     const clean = { ...data };
     delete clean._ts;
     delete clean._embedded;
-    if (typeof ctx.saveWorldInfo === 'function') {
-        await ctx.saveWorldInfo(name, clean, immediately);
-        return true;
-    }
-    if (typeof _stWorldInfo?.saveWorldInfo === 'function') {
-        await _stWorldInfo.saveWorldInfo(name, clean, immediately);
-        return true;
-    }
-    const res = await fetch('/api/worldinfo/edit', {
-        method: 'POST',
-        headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, data: clean }),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text().catch(() => '')}`);
+    await getSTContext().saveWorldInfo(name, clean, immediately);
     return true;
 }
 
 export function createWorldInfoEntry(name, data) {
-    const ctx = getSTContext();
-    if (typeof ctx.createWorldInfoEntry === 'function') {
-        try { return ctx.createWorldInfoEntry(name, data); } catch (_) {}
-    }
-    if (typeof _stWorldInfo?.createWorldInfoEntry === 'function') {
-        try { return _stWorldInfo.createWorldInfoEntry(name, data); } catch (_) {}
-    }
-    return null;
+    const create = getSTContext().createWorldInfoEntry ?? _stWorldInfo?.createWorldInfoEntry;
+    return typeof create === 'function' ? create(name, data) : null;
 }
 
 export function reloadWorldInfoEditor(name) {
     const ctx = getSTContext();
     try {
-        if (typeof ctx.reloadEditor === 'function') ctx.reloadEditor(name);
-        else if (typeof ctx.reloadWorldInfoEditor === 'function') ctx.reloadWorldInfoEditor(name, true);
-        else if (typeof _stWorldInfo?.reloadEditor === 'function') _stWorldInfo.reloadEditor(name);
+        ctx.reloadWorldInfoEditor?.(name, true);
     } catch (_) {}
 }
 
@@ -277,41 +256,7 @@ export function getCharaFilenameForAvatar(avatar, charIdx = null) {
 }
 
 function _getWorldInfoSettingsContainer() {
-    const ctx = getSTContext();
-    if (_stWorldInfo?.world_info && typeof _stWorldInfo.world_info === 'object') return _stWorldInfo.world_info;
-    if (typeof window !== 'undefined' && window.world_info && typeof window.world_info === 'object') return window.world_info;
-    if (ctx.world_info && typeof ctx.world_info === 'object') return ctx.world_info;
-    ctx.world_info = { charLore: [] };
-    return ctx.world_info;
-}
-
-function _addBookToHostLists(bookName) {
-    const ctx = getSTContext();
-    const lists = [
-        ctx.world_names,
-        _stWorldInfo?.world_names,
-        typeof window !== 'undefined' ? window.world_names : null,
-    ];
-    for (const arr of lists) {
-        if (Array.isArray(arr) && !arr.includes(bookName)) {
-            arr.push(bookName);
-        }
-    }
-}
-
-function _removeBookFromHostLists(bookName) {
-    const ctx = getSTContext();
-    const lists = [
-        ctx.world_names,
-        _stWorldInfo?.world_names,
-        typeof window !== 'undefined' ? window.world_names : null,
-    ];
-    for (const arr of lists) {
-        if (Array.isArray(arr)) {
-            const idx = arr.indexOf(bookName);
-            if (idx !== -1) arr.splice(idx, 1);
-        }
-    }
+    return _stWorldInfo?.world_info ?? getSTContext().worldInfoSettings ?? { charLore: [] };
 }
 
 export async function createWorldInfoBook(name, initialData = { entries: {} }) {
@@ -333,9 +278,6 @@ export async function createWorldInfoBook(name, initialData = { entries: {} }) {
         } else if (typeof _stWorldInfo?.createNewWorldInfo === 'function') {
             await _stWorldInfo.createNewWorldInfo(resolvedName, { interactive: false });
             createdViaHost = true;
-        } else if (typeof window !== 'undefined' && typeof window.createNewWorldInfo === 'function') {
-            await window.createNewWorldInfo(resolvedName, { interactive: false });
-            createdViaHost = true;
         }
 
         const payload = {
@@ -346,7 +288,6 @@ export async function createWorldInfoBook(name, initialData = { entries: {} }) {
         if (!createdViaHost || Object.keys(payload.entries).length > 0) {
             await saveWorldInfoBook(resolvedName, payload, true);
         }
-        _addBookToHostLists(resolvedName);
         if (typeof ctx.updateWorldInfoList === 'function') {
             try { await ctx.updateWorldInfoList(); } catch (_) {}
         }
@@ -362,8 +303,9 @@ export async function deleteWorldInfoBook(name) {
     if (!bookName) return false;
     const ctx = getSTContext();
     try {
-        if (typeof ctx.deleteWorldInfo === 'function') {
-            await ctx.deleteWorldInfo(bookName);
+        if (typeof _stWorldInfo?.deleteWorldInfo === 'function') {
+            // The host also drops the book from its own caches and editor.
+            if (!await _stWorldInfo.deleteWorldInfo(bookName)) return false;
         } else {
             const res = await fetch('/api/worldinfo/delete', {
                 method: 'POST',
@@ -372,7 +314,6 @@ export async function deleteWorldInfoBook(name) {
             });
             if (!res.ok && res.status !== 404) return false;
         }
-        _removeBookFromHostLists(bookName);
         if (typeof ctx.updateWorldInfoList === 'function') {
             try { await ctx.updateWorldInfoList(); } catch (_) {}
         }
@@ -407,11 +348,7 @@ function _persistExtraBooksForChar(char, nextExtraBooks) {
         wiSettings.charLore.push({ name: charaFileName, extraBooks: cleanNext });
     }
 
-    if (typeof _stWorldInfo?.saveWorldInfoSettings === 'function') _stWorldInfo.saveWorldInfoSettings();
-    else if (typeof window !== 'undefined' && typeof window.saveWorldInfoSettings === 'function') window.saveWorldInfoSettings();
     ctx.saveSettingsDebounced?.();
-    if (typeof _stWorldInfo?.printWorldInfoCharacters === 'function') _stWorldInfo.printWorldInfoCharacters();
-    else if (typeof window !== 'undefined' && typeof window.printWorldInfoCharacters === 'function') window.printWorldInfoCharacters();
 }
 
 async function _persistPrimaryBookForChar(char, nextPrimary) {
@@ -501,17 +438,6 @@ export async function uploadUserFile(fileName, content, { isBase64 = false, keep
         keepalive,
     });
     return res.ok;
-}
-
-export async function deleteUserFile(fileName) {
-    if (!fileName) return false;
-    const cleanName = String(fileName).replace(/^\/?user\/files\//, '');
-    const res = await fetch('/api/files/delete', {
-        method: 'POST',
-        headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: `user/files/${cleanName}` }),
-    });
-    return res.ok || res.status === 404;
 }
 
 export async function readUserFile(fileName) {

@@ -2,7 +2,7 @@ import { DEFAULT_TOOLS_PROMPT, TOOL_CALL_FORMAT_BLOCK, TOOL_DEFINITIONS } from '
 import { getSettings, getCurrentSession, getEffectiveSettings } from '../session.js';
 import { getSessionPreset, readPresetItems } from './feature-preset-engine.js';
 import { _ensureWrapped } from '../utils/util-text.js';
-import { getCharInfo, getTagsForCharacter } from '../utils/util-st.js';
+import { getTagsForCharacter } from '../utils/util-st.js';
 import { getWorldNames, getAllCharacters, getRequestHeaders } from '../core/st-bridge.js';
 import { getWorkspaceLorebookNames, getWorkspaceCharacterEntities, getCharacterBoundLorebooks } from '../core/workspace.js';
 import { fetchWorldInfoBook, getDisplayName, getActiveLorebookNames, wiEntriesToArray, isEntryOutlet, getEntryOutletName, getBookSourceType } from './feature-lorebook-engine.js';

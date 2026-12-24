@@ -321,8 +321,8 @@ export function initChatMessageActions() {
     _initialized = true;
 
     const ctx = getSTContext();
-    const es = ctx.eventSource || (typeof window !== 'undefined' ? window.eventSource : null);
-    const et = ctx.event_types || (typeof window !== 'undefined' ? window.event_types : null) || {};
+    const es = ctx.eventSource;
+    const et = ctx.event_types || {};
     if (es && typeof es.on === 'function') {
         const evts = [
             et.CHAT_CHANGED || 'chat_id_changed',

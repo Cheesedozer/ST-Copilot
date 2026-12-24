@@ -1,9 +1,14 @@
 import { EXT_DISPLAY, EMBEDDED_BOOK_KEY, DEFAULT_LB_MANAGE_PROMPT, LB_FORMAT_BLOCK } from '../constants.js';
-import { getSettings, getActiveSession, expandMacros } from '../session.js';
+import { getActiveSession, expandMacros } from '../session.js';
 import { _dbgAdd } from '../utils/util-debug.js';
 import {
-    getHostWorldInfoModule,
-    getHostUtilsModule,
+    getCharacterLorebookBindings,
+    getChatLorebook,
+    getGlobalLorebooks,
+    getPersonaLorebook,
+    loadWorldInfoBook,
+    reloadWorldInfoEditor,
+    saveWorldInfoBook as saveHostWorldInfoBook,
     createWorldInfoEntry as bridgeCreateWIEntry,
     createWorldInfoBook,
     deleteWorldInfoBook,
@@ -74,8 +79,8 @@ export function setupExternalWIChangeListener() {
     if (_wiExternalListenerBound) return;
     _wiExternalListenerBound = true;
     const ctx = SillyTavern.getContext();
-    const es = ctx.eventSource || window.eventSource;
-    const et = ctx.event_types || window.event_types || {};
+    const es = ctx.eventSource;
+    const et = ctx.event_types || {};
     if (!es) return;
     es.on(et.WORLDINFO_UPDATED || 'worldinfo_updated', (name) => {
         if (name) delete wiCache[name];
@@ -91,22 +96,9 @@ export async function fetchWorldInfoBook(name) {
     if (wiCache[name] && Date.now() - (wiCache[name]._ts || 0) < 30000) return wiCache[name];
     if (wiPromises[name]) return wiPromises[name];
 
-    const ctx = SillyTavern.getContext();
-    
     wiPromises[name] = (async () => {
         try {
-            let data = null;
-            if (typeof ctx.loadWorldInfo === 'function') {
-                data = await ctx.loadWorldInfo(name);
-            } else {
-                const res = await fetch('/api/worldinfo/get', {
-                    method: 'POST',
-                    headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ name }),
-                });
-                if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                data = await res.json();
-            }
+            const data = await loadWorldInfoBook(name);
             if (!data) return null;
             data._ts = Date.now();
             wiCache[name] = data;
@@ -188,35 +180,15 @@ export function getEmbeddedCharBook() {
 
 export async function saveWorldInfoBook(name, data) {
     if (data._embedded) { toastr.warning('Cannot save embedded character books directly.', EXT_DISPLAY); return; }
-    const ctx = SillyTavern.getContext();
-    const payload = { ...data };
-    delete payload._ts;
     try {
-        if (typeof ctx.saveWorldInfo === 'function') {
-            await ctx.saveWorldInfo(name, payload);
-        } else {
-            const res = await fetch('/api/worldinfo/edit', {
-                method: 'POST',
-                headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-                body: JSON.stringify({ name, data: payload }),
-            });
-            if (!res.ok) {
-                const errText = await res.text().catch(() => res.statusText);
-                throw new Error(`HTTP ${res.status}: ${errText}`);
-            }
-        }
+        await saveHostWorldInfoBook(name, data, false);
     } catch (e) {
         _dbgAdd('LB_SAVE_FILE_FAILED', { bookName: name, error: e.message });
         console.error(`[${EXT_DISPLAY}] saveWorldInfoBook failed for "${name}":`, e);
         throw e;
     }
     delete wiCache[name];
-    
-    try {
-        if (typeof ctx.reloadWorldInfoEditor === 'function') {
-            ctx.reloadWorldInfoEditor(name, true);
-        }
-    } catch (_) {}
+    reloadWorldInfoEditor(name);
 }
 
 export function getDisplayName(name) {
@@ -228,79 +200,24 @@ export function getDisplayName(name) {
     return name;
 }
 
-export function getActiveLorebookNames() {
+function _activeCharacterBooks() {
     const ctx = SillyTavern.getContext();
-    const ST_WorldInfo = getHostWorldInfoModule();
-    const ST_Utils = getHostUtilsModule();
-    const names = new Set();
+    const char = ctx.characters?.[ctx.characterId];
+    const bindings = char ? getCharacterLorebookBindings(char) : null;
+    return bindings ? [bindings.primary, ...bindings.extraBooks].filter(Boolean) : [];
+}
 
-    const globalBooks = ST_WorldInfo?.selected_world_info || (typeof window !== 'undefined' && window.selected_world_info) || ctx.worldInfoSettings?.globalSelect || [];
-    if (Array.isArray(globalBooks)) {
-        globalBooks.forEach(n => n && names.add(n));
-    }
-
-    const charId = ctx.characterId;
-    const character = ctx.characters?.[charId];
-    if (character) {
-        const baseWorldName = character.data?.extensions?.world || character.world;
-        if (baseWorldName && typeof baseWorldName === 'string') names.add(baseWorldName);
-
-        let fileName = character.avatar;
-        if (ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
-            fileName = ST_Utils.getCharaFilename(charId);
-        }
-        const charLoreList = ST_WorldInfo?.world_info?.charLore || (typeof window !== 'undefined' && window.world_info?.charLore) || ctx.world_info?.charLore;
-        if (fileName && Array.isArray(charLoreList)) {
-            const extraCharLore = charLoreList.find(e => e.name === fileName);
-            if (extraCharLore && Array.isArray(extraCharLore.extraBooks)) {
-                extraCharLore.extraBooks.forEach(book => book && names.add(book));
-            }
-        }
-    }
-
-    const wiKey = ST_WorldInfo?.METADATA_KEY || (typeof window !== 'undefined' && window.WI_METADATA_KEY) || 'world_info';
-    const chatWorldName = ctx.chatMetadata?.[wiKey];
-    if (chatWorldName && typeof chatWorldName === 'string') names.add(chatWorldName);
-
-    const personaWorldName = ctx.powerUserSettings?.persona_description_lorebook;
-    if (personaWorldName && typeof personaWorldName === 'string') names.add(personaWorldName);
-
-    return [...names].filter(Boolean);
+export function getActiveLorebookNames() {
+    const names = [...getGlobalLorebooks(), ..._activeCharacterBooks(), getChatLorebook(), getPersonaLorebook()];
+    return [...new Set(names.filter(Boolean))];
 }
 
 export function getBookSourceType(name) {
     if (name === EMBEDDED_BOOK_KEY) return 'embedded';
-    const ctx = SillyTavern.getContext();
-    const ST_WorldInfo = getHostWorldInfoModule();
-    const ST_Utils = getHostUtilsModule();
-    
-    const globalBooks = ST_WorldInfo?.selected_world_info || (typeof window !== 'undefined' && window.selected_world_info) || [];
-    if (Array.isArray(globalBooks) && globalBooks.includes(name)) {
-        return 'global';
-    }
-
-    const charId = ctx.characterId;
-    const character = ctx.characters?.[charId];
-    if (character) {
-        const baseWorldName = character.data?.extensions?.world || character.world;
-        if (baseWorldName === name) return 'character';
-
-        let fileName = character.avatar;
-        if (ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
-            fileName = ST_Utils.getCharaFilename(charId);
-        }
-        const charLoreList = ST_WorldInfo?.world_info?.charLore || (typeof window !== 'undefined' && window.world_info?.charLore) || ctx.world_info?.charLore;
-        if (fileName && Array.isArray(charLoreList)) {
-            const extraCharLore = charLoreList.find(e => e.name === fileName);
-            if (extraCharLore?.extraBooks?.includes(name)) return 'character';
-        }
-    }
-
-    const wiKey = ST_WorldInfo?.METADATA_KEY || (typeof window !== 'undefined' && window.WI_METADATA_KEY) || 'world_info';
-    if (ctx.chatMetadata?.[wiKey] === name) return 'chat';
-    
-    if (ctx.powerUserSettings?.persona_description_lorebook === name) return 'persona';
-
+    if (getGlobalLorebooks().includes(name)) return 'global';
+    if (_activeCharacterBooks().includes(name)) return 'character';
+    if (getChatLorebook() === name) return 'chat';
+    if (getPersonaLorebook() === name) return 'persona';
     return 'manual';
 }
 
@@ -618,77 +535,7 @@ export function stripLBChangesBlock(text) {
         .trim();
 }
 
-export async function bindNewLorebookToCharacter(bookName) {
-    try {
-        const ctx = SillyTavern.getContext();
-        const ST_WorldInfo = getHostWorldInfoModule();
-        const ST_Utils = getHostUtilsModule();
 
-        const allBooks = (typeof window !== 'undefined' && window.world_names) || ctx.world_names || ST_WorldInfo?.world_names || [];
-        const isNew = !allBooks.includes(bookName);
-
-        if (isNew) {
-            if (typeof ctx.createNewWorldInfo === 'function') {
-                await ctx.createNewWorldInfo(bookName);
-            } else if (typeof ST_WorldInfo?.createNewWorldInfo === 'function') {
-                await ST_WorldInfo.createNewWorldInfo(bookName);
-            } else if (typeof window !== 'undefined' && typeof window.createNewWorldInfo === 'function') {
-                await window.createNewWorldInfo(bookName);
-            } else {
-                const payload = { entries: {}, extensions: {} };
-                await fetch('/api/worldinfo/edit', {
-                    method: 'POST',
-                    headers: { ...ctx.getRequestHeaders(), 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ name: bookName, data: payload }),
-                });
-                if (typeof ctx.updateWorldInfoList === 'function') await ctx.updateWorldInfoList();
-                else if (typeof window !== 'undefined' && typeof window.loadWorldInfoList === 'function') await window.loadWorldInfoList();
-            }
-            if (typeof toastr !== 'undefined') toastr.success(`Lorebook "${bookName}" created successfully.`, EXT_DISPLAY);
-        }
-
-        delete wiCache[bookName];
-
-        const charId = ctx.characterId;
-        if (charId === undefined || charId === null) return;
-
-        let fileName = ctx.characters?.[charId]?.avatar;
-        if (ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
-            fileName = ST_Utils.getCharaFilename(charId);
-        } else if (typeof window !== 'undefined' && typeof window.getCharaFilename === 'function') {
-            fileName = window.getCharaFilename(charId);
-        }
-        if (!fileName) return;
-
-        let wiSettings = (typeof window !== 'undefined' && window.world_info) || ctx.world_info || ST_WorldInfo?.world_info;
-        if (!wiSettings) return;
-
-        if (!Array.isArray(wiSettings.charLore)) wiSettings.charLore = [];
-
-        const charLoreList = wiSettings.charLore;
-        let extraCharLore = charLoreList.find(e => e.name === fileName);
-        if (!extraCharLore) {
-            extraCharLore = { name: fileName, extraBooks: [] };
-            charLoreList.push(extraCharLore);
-        }
-        if (!Array.isArray(extraCharLore.extraBooks)) extraCharLore.extraBooks = [];
-
-        if (!extraCharLore.extraBooks.includes(bookName)) {
-            extraCharLore.extraBooks.push(bookName);
-
-            if (typeof ST_WorldInfo?.saveWorldInfoSettings === 'function') ST_WorldInfo.saveWorldInfoSettings();
-            else if (typeof window !== 'undefined' && typeof window.saveWorldInfoSettings === 'function') window.saveWorldInfoSettings();
-
-            ctx.saveSettingsDebounced?.();
-
-            if (typeof ST_WorldInfo?.printWorldInfoCharacters === 'function') ST_WorldInfo.printWorldInfoCharacters();
-            else if (typeof window !== 'undefined' && typeof window.printWorldInfoCharacters === 'function') window.printWorldInfoCharacters();
-        }
-    } catch (e) {
-        _dbgAdd('LB_AUTO_BIND_NEW_BOOK_FAILED', { bookName, error: e.message });
-        console.error(`[${EXT_DISPLAY}] Exception in bindNewLorebookToCharacter:`, e);
-    }
-}
 
 export async function resolveLBChangeTarget(change, strictBook = false) {
     let bookName = change.worldName || '';
@@ -1139,14 +986,14 @@ export async function applyLBChangesEngine(changes, { createMissingBook = true }
                         continue;
                     }
                     origEntry.content = current;
-                    const { content: _c, patches: _p, ...restSettings } = change;
+                    const { content: _content, patches: _patches, ...restSettings } = change;
                     applyEntrySettings(origEntry, restSettings);
                     mutated = true;
                     bookApplied.push({ change, bookName, uid: origEntry.uid, summary: `PATCH "${origEntry.comment || `#${origEntry.uid}`}" (uid ${origEntry.uid}) in "${bookName}"` });
                 } else if (act === 'prepend' || act === 'append') {
                     const current = origEntry.content || '';
                     origEntry.content = act === 'prepend' ? (change.content || '') + current : current + (change.content || '');
-                    const { content: _c, ...restSettings } = change;
+                    const { content: _content, ...restSettings } = change;
                     applyEntrySettings(origEntry, restSettings);
                     mutated = true;
                     bookApplied.push({ change, bookName, uid: origEntry.uid, summary: `${act.toUpperCase()} "${origEntry.comment || `#${origEntry.uid}`}" (uid ${origEntry.uid}) in "${bookName}"` });
