@@ -1,0 +1,58 @@
+# Uses the extension inside real hosts. Runs on a schedule rather than on pull requests, so a
+# change in SillyBunny or SillyTavern shows up here without blocking work in this repository.
+name: Host compatibility
+
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: ${{ matrix.host.repo }} (${{ matrix.host.ref }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        host:
+          - { repo: SillyBunnyTeam/SillyBunny, ref: staging }
+          - { repo: SillyTavern/SillyTavern, ref: release }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: extension
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.host.repo }}
+          ref: ${{ matrix.host.ref }}
+          path: host
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the host
+        working-directory: host
+        run: npm ci --no-audit --no-fund --ignore-scripts
+      - name: Install a browser
+        working-directory: extension
+        run: |
+          npm ci
+          npm install --no-save playwright@1
+          npx playwright install --with-deps chromium
+      - name: Use the extension in the host
+        working-directory: extension
+        run: |
+          mkdir -p "$SHOT_DIR"
+          npm run test:browser
+        env:
+          HOST_DIR: ${{ github.workspace }}/host
+          SHOT_DIR: ${{ runner.temp }}/screenshots
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: screenshots-${{ matrix.host.ref }}
+          path: ${{ runner.temp }}/screenshots

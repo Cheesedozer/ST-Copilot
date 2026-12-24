@@ -7,7 +7,9 @@
     "build": "rollup -c",
     "dev": "rollup -c -w",
     "test": "node --import ./tests/setup.mjs --test \"tests/*.test.mjs\"",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "test:browser": "node tests/browser/smoke.mjs",
+    "check": "npm run lint && npm test"
   },
   "keywords": [],
   "author": "",
