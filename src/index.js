@@ -126,7 +126,8 @@ async function init() {
         const showCurrentChat = async () => {
             await onChatChanged();
             refreshSessionDropdown();
-            renderSession(getActiveSession(false));
+            // Hosts also send this for the chat that is already open. A reply being written keeps its place.
+            if (!state.generating) renderSession(getActiveSession(false));
             renderContextPills();
         };
         es.on(et.CHAT_CHANGED || 'chat_changed', showCurrentChat);

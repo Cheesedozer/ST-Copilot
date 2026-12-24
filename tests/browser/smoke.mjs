@@ -78,8 +78,9 @@ try {
     const requests = [];
     await page.route('**/api/backends/chat-completions/generate', async route => {
         requests.push(route.request().postDataJSON());
-        const { content, finish = 'stop', hang = false } = [replies.shift() ?? 'OK'].map(r => typeof r === 'string' ? { content: r } : r)[0];
+        const { content, finish = 'stop', hang = false, during } = [replies.shift() ?? 'OK'].map(r => typeof r === 'string' ? { content: r } : r)[0];
         if (hang) return; // never answers, until the page aborts the request
+        await during?.();
         if (requests.at(-1).stream) {
             const chunk = choice => `data: ${JSON.stringify({ choices: [{ index: 0, ...choice }] })}\n\n`;
             const parts = content.match(/[\s\S]{1,7}/g).map(text => chunk({ delta: { content: text } }));
@@ -200,6 +201,27 @@ try {
         await ask('Edit the chat', `\`\`\`chat-changes\n${JSON.stringify({ changes: [{ action: 'overwrite', msg_index: 0, content: 'Smoke greeting.' }] })}\n\`\`\``);
         await lastReply.locator('button', { hasText: /^(Apply|Accept)/i }).last().evaluate(el => el.click());
         await page.waitForFunction(() => SillyTavern.getContext().chat[0].mes === 'Smoke greeting.');
+
+        const texts = () => ctx(c => c.chat.map(m => m.mes));
+        const accept = () => lastReply.locator('.scp-lb-proposal-item-apply:enabled').first().evaluate(el => el.click());
+        const chatIs = expected => page.waitForFunction(want => JSON.stringify(SillyTavern.getContext().chat.map(m => m.mes)) === want, JSON.stringify(expected))
+            .catch(async () => assert.deepEqual(await texts(), expected));
+        const block = changes => `\`\`\`chat-changes\n${JSON.stringify({ changes })}\n\`\`\``;
+        const [greeting, ...others] = await texts();
+        await ask('Add messages', block(['One', 'Two', 'Three'].map(content => ({ action: 'add', role: 'user', content }))));
+        await lastReply.locator('.scp-lb-proposal-apply').evaluate(el => el.click());
+        await chatIs([greeting, ...others, 'One', 'Two', 'Three']);
+
+        const first = others.length + 1;
+        await ask('Delete and edit', block([{ action: 'delete', msg_index: first }, { action: 'overwrite', msg_index: first + 2, content: 'Last' }]));
+        // Right after each other: the second must wait for the first, and follow its message.
+        await lastReply.evaluate(el => el.querySelectorAll('.scp-lb-proposal-item-apply').forEach(b => b.click()));
+        await chatIs([greeting, ...others, 'Two', 'Last']);
+        await ask('Clean up', block([{ action: 'delete', msg_indices: [first, first + 1] }]));
+        await accept();
+        await chatIs([greeting, ...others]);
+        await page.waitForTimeout(300); // the redraw after an edit
+        assert.equal(await page.locator('#chat .mes').count(), first);
     });
 
     await step('keeps the session linked when the chat is renamed', async () => {
@@ -223,8 +245,16 @@ try {
 
     await step('streams a reply, with thinking and a tool round', async () => {
         await setStreaming('on');
-        await ask('Stream please', '<think>Let me look.</think>Checking.\n```tool_call\n{"name":"get_chat_stats","input":{}}\n```', 'Streamed **answer**.');
+        await ask('Stream please', '<think>Let me look.</think>Checking.\n```tool_call\n{"name":"get_chat_stats","input":{}}\n```', {
+            content: 'Streamed **answer**.',
+            // The host announces the open chat again, which must not disturb the reply.
+            during: async () => {
+                await ctx(c => c.eventSource.emit(c.event_types.CHAT_CHANGED, c.getCurrentChatId()));
+                await page.waitForTimeout(300); // time for a redraw
+            },
+        });
         assert.equal(requests.at(-1).stream, true);
+        assert.equal(await page.getByText('CONTINUE your response').count(), 0);
         assert.match(await lastReply.locator('.scp-msg-content').innerHTML(), /Checking\.[\s\S]*Streamed <strong>answer<\/strong>/);
         assert.match(await lastReply.locator('.scp-reasoning-content').innerHTML(), /Let me look/);
         assert.equal(await page.locator('.scp-stream-cursor').count(), 0);

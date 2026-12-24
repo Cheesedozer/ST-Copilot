@@ -625,7 +625,7 @@ export function handleEdit(wrapEl, msg) {
 
         if (chatChanges?.length) { 
             stripped = stripChatChangesBlock(stripped); 
-            renderChatProposalCard(chatChanges, wrapEl); 
+            renderChatProposalCard(chatChanges, wrapEl, _renderMsgBodyContent); 
         } else document.querySelector(`.scp-chat-proposal-card[data-for="${msg.id}"]`)?.remove();
 
         if (personaChanges?.length) {
@@ -635,7 +635,7 @@ export function handleEdit(wrapEl, msg) {
 
         if (presetChanges?.length) {
             stripped = stripPresetChangesBlock(stripped);
-            renderPresetProposalCard(presetChanges, wrapEl);
+            renderPresetProposalCard(presetChanges, wrapEl, _renderMsgBodyContent);
         } else document.querySelector(`.scp-preset-proposal-card[data-for="${msg.id}"]`)?.remove();
         
         let tcIndex = 0;

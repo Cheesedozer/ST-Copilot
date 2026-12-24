@@ -8466,6 +8466,145 @@ ${PRESET_CHANGES_FORMAT}
     withBookLock: withBookLock
   });
 
+  // What a proposed chat edit means: which messages it targets, what it does to their text,
+  // and whether it can be applied. Used by the engine that applies edits and the card that shows them.
+
+
+  /** Index given to an "add" that does not say where to go. */
+  const END_OF_CHAT = 99999;
+
+  const SEVERAL = ['bulk_replace', 'regex', 'hide', 'unhide'];
+  const hasList = change => Array.isArray(change.msg_indices) && change.msg_indices.length > 0;
+  const anchorOf = patch => patch.search || patch.anchor || '';
+
+  /** The message indexes a change names, or null if it names none. They may be out of bounds. */
+  function targetIndices(change) {
+      if (hasList(change)) return [...change.msg_indices];
+      // Only edits meant for several messages accept a range.
+      if (SEVERAL.includes(change.action) && Array.isArray(change.msg_range)) {
+          const [first, last] = change.msg_range;
+          return Array.from({ length: Math.max(0, last - first + 1) }, (_, i) => first + i);
+      }
+      return typeof change.msg_index === 'number' ? [change.msg_index] : null;
+  }
+
+  function _regexOf(change) {
+      const literal = (change.regex || '').match(/^\/([\s\S]+)\/([a-z]*)$/i);
+      return literal ? new RegExp(literal[1], literal[2]) : new RegExp(change.regex, 'g');
+  }
+
+  /**
+   * The text of a message after a change.
+   * `missing` is the first anchor that was not found, or null. Throws on an invalid regex.
+   */
+  function editMessageText(change, content) {
+      const value = change.content || '';
+      switch (change.action) {
+          case 'overwrite': return { text: value, missing: null };
+          case 'prepend': return { text: value + content, missing: null };
+          case 'append': return { text: content + value, missing: null };
+          case 'regex': return { text: content.replace(_regexOf(change), change.replace || ''), missing: null };
+          case 'replace': case 'bulk_replace': {
+              const isBulk = change.action === 'bulk_replace';
+              const replace = isBulk ? applyBulkReplacement : applySearchReplaceToField;
+              let text = content;
+              let missing = null;
+              for (const patch of (isBulk ? change.replacements : change.patches) || []) {
+                  if (isBulk && !anchorOf(patch)) continue;
+                  const { result, matched } = replace(text, anchorOf(patch), patch.replace || '');
+                  if (matched) text = result;
+                  else missing ??= anchorOf(patch);
+              }
+              return { text, missing };
+          }
+          default: return { text: content, missing: null };
+      }
+  }
+
+  const invalid = reason => ({ valid: false, reason });
+
+  function validateChatChange(change, chat) {
+      if (change.action === 'rename_chat') return change.name?.trim() ? { valid: true } : invalid('Chat name cannot be empty');
+      if (change.action === 'add') {
+          if (!['user', 'assistant', 'system'].includes(change.role)) return invalid('Invalid role');
+          const fits = change.msg_index === END_OF_CHAT || (change.msg_index >= 0 && change.msg_index <= chat.length + 1);
+          return fits ? { valid: true } : invalid('Index out of bounds');
+      }
+
+      const targets = targetIndices(change);
+      if (!targets) return invalid(SEVERAL.includes(change.action) ? 'Target index or range not specified' : `Message not found (Index: ${change.msg_index ?? change.msg_id})`);
+      const outside = targets.filter(i => !chat[i]);
+      if (!targets.length || outside.length) return invalid(`Message not found (Index: ${outside.join(', ') || change.msg_range?.join('-')})`);
+
+      const textOf = i => chat[i].mes || '';
+      if (change.action === 'replace') {
+          for (const i of targets) {
+              const { missing } = editMessageText(change, textOf(i));
+              if (missing !== null) return invalid(`ANCHOR not found in #${i}: "${missing.slice(0, 40)}..."`);
+          }
+      } else if (change.action === 'bulk_replace') {
+          const matches = change.replacements?.length && targets.some(i => editMessageText(change, textOf(i)).missing === null);
+          if (!matches) return invalid('Anchors not found in the specified messages');
+      } else if (change.action === 'regex') {
+          try {
+              if (!targets.some(i => _regexOf(change).test(textOf(i)))) return invalid('Regex matched nothing in the specified messages');
+          } catch (_) { return invalid('Invalid regex syntax'); }
+      }
+      return { valid: true };
+  }
+
+  /** Before and after text of every message a change affects. A single target is always listed. */
+  function previewChatChange(change, chat) {
+      const targets = (targetIndices(change) || []).filter(i => chat[i]);
+      return targets.map(index => {
+          const before = chat[index].mes || '';
+          let after = before;
+          try { after = editMessageText(change, before).text; } catch (_) { /* invalid regex changes nothing */ }
+          return { index, before, after };
+      }).filter(p => p.before !== p.after || targets.length === 1);
+  }
+
+  /** Re-aims waiting changes after a message was deleted. Edits to the deleted message itself become invalid. */
+  function shiftAfterDelete(change, deleted) {
+      const shift = i => i === deleted ? -1 : (i > deleted ? i - 1 : i);
+      if (change.action === 'add') {
+          if (change.msg_index > deleted && change.msg_index !== END_OF_CHAT) change.msg_index--;
+          return;
+      }
+      if (hasList(change)) {
+          const kept = change.msg_indices.map(shift).filter(i => i >= 0);
+          change.msg_indices = kept.length ? kept : [-1];
+      }
+      if (Array.isArray(change.msg_range)) {
+          const [first, last] = change.msg_range;
+          change.msg_range = [first > deleted ? first - 1 : first, last >= deleted ? last - 1 : last];
+      }
+      if (typeof change.msg_index === 'number') change.msg_index = shift(change.msg_index);
+  }
+
+  function describeTarget(change, chat) {
+      if (change.action === 'rename_chat') return 'Current chat';
+      if (change.action === 'add') return `Insert ${change.msg_index === END_OF_CHAT ? 'at the end' : `at #${change.msg_index}`} (${change.role})`;
+      if (hasList(change)) return `msgs [${change.msg_indices.join(', ')}]`;
+      if (SEVERAL.includes(change.action)) return change.msg_range ? `msgs [${change.msg_range[0]}–${change.msg_range[1]}]` : `msg #${change.msg_index}`;
+      const msg = chat[change.msg_index];
+      return msg ? `#${change.msg_index} ${msg.is_user ? '(user)' : '(assistant)'}` : `Index ${change.msg_index ?? change.msg_id}`;
+  }
+
+  function describeChange(change) {
+      const pair = (p, max) => `"${anchorOf(p).slice(0, max)}" → "${(p.replace || '').slice(0, max)}"`;
+      if (change.action === 'rename_chat') return `New Name: ${change.name || ''}`;
+      if (change.action === 'hide') return 'Exclude message(s) from AI prompt context.';
+      if (change.action === 'unhide') return 'Include message(s) back into AI context.';
+      if (change.action === 'regex') return `Regex: ${change.regex}\nReplace: ${change.replace || ''}`;
+      if (change.action === 'bulk_replace' && change.replacements?.length) return change.replacements.map(r => pair(r, 40)).join('\n');
+      if (change.action === 'replace' && change.patches?.length) {
+          const target = hasList(change) ? ` (msgs ${change.msg_indices.join(', ')})` : '';
+          return change.patches.map((p, i) => `Patch ${i + 1}${target}: ${pair(p, 60)}`).join('\n');
+      }
+      return change.content || '';
+  }
+
   // Indices of the last `depth` messages; never negative when the chat is shorter than depth.
   function _lastIndices(total, depth) {
       if (depth <= 0) return [];
@@ -8542,7 +8681,7 @@ ${PRESET_CHANGES_FORMAT}
 
           if (c.action === 'add') {
               if (!c.role) c.role = 'assistant';
-              if (c.msg_index === undefined) c.msg_index = 99999;
+              if (c.msg_index === undefined) c.msg_index = END_OF_CHAT;
           } else if (c.action === 'bulk_replace' || c.action === 'hide' || c.action === 'unhide') {
               if (c.action === 'bulk_replace' && (!Array.isArray(c.replacements) || (!Array.isArray(c.msg_range) && !Array.isArray(c.msg_indices)))) continue;
               if (c.action === 'bulk_replace') {
@@ -8580,250 +8719,123 @@ ${PRESET_CHANGES_FORMAT}
       return '```chat-changes\n{"changes": ' + JSON.stringify(pendingChanges, null, 2) + '}\n```';
   }
 
-  function _resolveStMsgByIndexOrId(change) {
-      const ctx = SillyTavern.getContext();
-      const msgs = ctx.chat || [];
-      if (typeof change.msg_index === 'number') {
-          if (change.msg_index >= 0 && change.msg_index < msgs.length) {
-              return { idx: change.msg_index, msg: msgs[change.msg_index] };
-          }
-      }
-      return null;
-  }
-
-  async function _saveChatMessage(ctx, idx, msg) {
-      try {
-          if (typeof ctx.saveChat === 'function') await ctx.saveChat();
-          const es = ctx.eventSource;
-          const et = ctx.event_types;
-          if (es && et?.MESSAGE_UPDATED) {
-              es.emit(et.MESSAGE_UPDATED, idx);
-          }
-      } catch(e) { console.warn('[ChatEdit] Save error:', e); }
-  }
-
-  async function _saveChatAfterDelete(ctx) {
-      try {
-          if (typeof ctx.saveChat === 'function') await ctx.saveChat();
-      } catch(e) {}
+  /** SillyBunny refuses to save a chat that lost messages unless told that this was intended. */
+  async function _saveChat(ctx, options = {}) {
+      try { await ctx.saveChat?.(options); } catch (e) { console.warn('[ChatEdit] Save error:', e); }
   }
 
   function _refreshSTChatDOM(ctx) {
       try {
-          const es = ctx.eventSource;
-          const et = ctx.event_types;
-          if (es && et?.CHAT_CHANGED) es.emit(et.CHAT_CHANGED);
-          if (typeof ctx.printMessages === 'function') ctx.printMessages();
-      } catch(_) {}
+          if (ctx.event_types?.CHAT_CHANGED) ctx.eventSource?.emit(ctx.event_types.CHAT_CHANGED);
+          ctx.printMessages?.();
+      } catch (_) {}
   }
 
-  /** Applies the changes to the main chat and returns the ones that took effect. */
+  const _warn = text => toastr.warning(`[ChatEdit] ${text}`, EXT_DISPLAY, { timeOut: 8000 });
+
+  async function _renameChat(ctx, change) {
+      const name = change.name.trim();
+      await ctx.executeSlashCommandsWithOptions?.(`/renamechat ${name}`);
+      const { chatMetadata } = SillyTavern.getContext();
+      if (chatMetadata) chatMetadata.name = name;
+      return change;
+  }
+
+  async function _addMessage(ctx, change) {
+      const isSystem = change.role === 'system';
+      const isUser = change.role === 'user';
+      const at = change.msg_index >= 0 ? Math.min(change.msg_index, ctx.chat.length) : ctx.chat.length;
+      ctx.chat.splice(at, 0, {
+          name: isSystem ? 'System' : (isUser ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')),
+          is_user: isUser,
+          is_system: isSystem,
+          send_date: Date.now(),
+          mes: change.content || '',
+          extra: {},
+      });
+      await _saveChat(ctx);
+      return change;
+  }
+
+  async function _setHidden(ctx, change, messages) {
+      for (const msg of messages) {
+          const index = ctx.chat.indexOf(msg);
+          await ctx.executeSlashCommandsWithOptions?.(`/${change.action} ${index}-${index}`);
+      }
+      return { ...change, affectedCount: messages.length };
+  }
+
+  async function _editMessages(ctx, change, messages) {
+      let affected = 0;
+      let failed = false;
+      for (const msg of messages) {
+          const index = ctx.chat.indexOf(msg);
+          const { text, missing } = editMessageText(change, msg.mes || '');
+          if (change.action === 'replace' && missing !== null) {
+              _warn(`ANCHOR not found in #${index}: "${missing.slice(0, 60)}"`);
+              failed = true;
+              continue;
+          }
+          if (text === (msg.mes || '')) continue;
+          msg.mes = text;
+          affected++;
+          await _saveChat(ctx);
+          if (ctx.event_types?.MESSAGE_UPDATED) ctx.eventSource?.emit(ctx.event_types.MESSAGE_UPDATED, index);
+      }
+      if (failed) return null;
+      return ['bulk_replace', 'regex'].includes(change.action) ? { ...change, affectedCount: affected } : change;
+  }
+
+  /**
+   * Applies the changes to the main chat.
+   * Indexes refer to the chat as it was before any of them, so messages are looked up first and
+   * deletes run last.
+   * @returns {Promise<{ applied: object[], deleted: number[] }>} the changes that took effect, and
+   *   the indexes of deleted messages, highest first
+   */
   async function applyChatChanges(changes) {
       const ctx = SillyTavern.getContext();
-      const msgs = ctx.chat;
-      if (!msgs) { toastr.error('[ChatEdit] No active chat.', EXT_DISPLAY); return []; }
-      const successLog = [];
+      if (!ctx.chat) { toastr.error('[ChatEdit] No active chat.', EXT_DISPLAY); return { applied: [], deleted: [] }; }
+      const before = [...ctx.chat];
+      const applied = [];
+      const toDelete = new Set();
 
       for (const change of changes) {
           try {
-              if (change.action === 'rename_chat') {
-                  const newName = change.name.trim();
-                  const ctx2 = SillyTavern.getContext();
-                  try {
-                      if (typeof ctx2.executeSlashCommandsWithOptions === 'function') {
-                          await ctx2.executeSlashCommandsWithOptions(`/renamechat ${newName}`);
-                      }
+              if (change.action === 'rename_chat') { applied.push(await _renameChat(ctx, change)); continue; }
+              if (change.action === 'add') { applied.push(await _addMessage(ctx, change)); continue; }
 
-                      if (ctx2.chatMetadata) {
-                          ctx2.chatMetadata.name = newName;
-                      }
-                      successLog.push(change);
-                  } catch(e) {
-                      console.error('[ChatEdit] Error renaming chat', e);
-                  }
-                  continue;
+              const targets = targetIndices(change) || [];
+              const found = targets.filter(i => before[i]);
+              if (found.length < targets.length || !targets.length) {
+                  _warn(`Message not found: ${targets.filter(i => !before[i]).join(', ') || (change.msg_index ?? change.msg_id ?? 'no index given')}`);
               }
-              if (change.action === 'hide' || change.action === 'unhide') {
-                  const cmd = change.action === 'hide' ? '/hide' : '/unhide';
-                  if (Array.isArray(change.msg_indices) && change.msg_indices.length) {
-                      const valid = change.msg_indices.filter(i => i >= 0 && i < msgs.length);
-                      if (typeof ctx.executeSlashCommandsWithOptions === 'function') {
-                          for (const idx of valid) {
-                              await ctx.executeSlashCommandsWithOptions(`${cmd} ${idx}-${idx}`);
-                          }
-                      }
-                      successLog.push({ ...change, affectedCount: valid.length });
-                  } else {
-                      let startIdx = 0, endIdx = msgs.length - 1;
-                      if (Array.isArray(change.msg_range)) {
-                          startIdx = change.msg_range[0]; endIdx = change.msg_range[1];
-                      } else if (change.msg_index !== undefined) {
-                          startIdx = change.msg_index; endIdx = change.msg_index;
-                      }
-                      if (typeof ctx.executeSlashCommandsWithOptions === 'function') {
-                          await ctx.executeSlashCommandsWithOptions(`${cmd} ${startIdx}-${endIdx}`);
-                      }
-                      successLog.push({ ...change, affectedCount: endIdx - startIdx + 1 });
-                  }
-                  continue;
-              }
+              if (!found.length) continue;
 
-              if (change.action === 'add') {
-                  const isSys = change.role === 'system';
-                  const isUser = change.role === 'user';
-                  const newMsg = {
-                      name: isSys ? 'System' : (isUser ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')),
-                      is_user: isUser,
-                      is_system: isSys,
-                      send_date: Date.now(),
-                      mes: change.content || '',
-                      extra: {}
-                  };
-                  let insertIdx = msgs.length;
-                  if (typeof change.msg_index === 'number' && change.msg_index >= 0) {
-                      insertIdx = Math.min(change.msg_index, msgs.length);
-                  }
-                  msgs.splice(insertIdx, 0, newMsg);
-                  await _saveChatAfterDelete(ctx);
-                  successLog.push(change);
-                  continue;
-              }
-
-              if (change.action === 'bulk_replace' || change.action === 'regex') {
-                  let targetIndices = [];
-                  if (Array.isArray(change.msg_indices) && change.msg_indices.length) {
-                      targetIndices = change.msg_indices.filter(i => i >= 0 && i < msgs.length);
-                  } else {
-                      let startIdx = 0, endIdx = msgs.length - 1;
-                      if (Array.isArray(change.msg_range)) {
-                          startIdx = change.msg_range[0]; endIdx = change.msg_range[1];
-                      } else if (change.msg_index !== undefined) {
-                          startIdx = change.msg_index; endIdx = change.msg_index;
-                      }
-                      for (let i = Math.max(0, startIdx); i <= Math.min(msgs.length - 1, endIdx); i++) targetIndices.push(i);
-                  }
-
-                  let affected = 0;
-                  for (const i of targetIndices) {
-                      const msg = msgs[i];
-                      let content = msg.mes || '';
-                      let changed = false;
-
-                      if (change.action === 'bulk_replace') {
-                          for (const rp of (change.replacements || [])) {
-                              if (!rp.search && !rp.anchor) continue;
-                              const { result, matched } = applyBulkReplacement(content, rp.search || rp.anchor, rp.replace || '');
-                              if (matched) { content = result; changed = true; }
-                          }
-                      } else if (change.action === 'regex') {
-                          try {
-                              const m = (change.regex || '').match(/^\/([\s\S]+)\/([a-z]*)$/i);
-                              const re = m ? new RegExp(m[1], m[2]) : new RegExp(change.regex, 'g');
-                              re.lastIndex = 0;
-                              if (re.test(content)) {
-                                  content = content.replace(re, change.replace || '');
-                                  changed = true;
-                              }
-                          } catch(e) { toastr.error(`[ChatEdit] Invalid regex: ${change.regex}`, EXT_DISPLAY); }
-                      }
-
-                      if (changed) {
-                          msg.mes = content;
-                          await _saveChatMessage(ctx, i, msg);
-                          affected++;
-                      }
-                  }
-                  successLog.push({ ...change, affectedCount: affected });
-                  continue;
-              }
-
-              if (Array.isArray(change.msg_indices) && change.msg_indices.length) {
-                  let allSuccess = true;
-                  const sortedIndices = [...change.msg_indices].sort((a, b) =>
-                      change.action === 'delete' ? b - a : a - b
-                  );
-                  for (const idx of sortedIndices) {
-                      if (idx < 0 || idx >= msgs.length) {
-                          toastr.warning(`[ChatEdit] Message #${idx} not found`, EXT_DISPLAY, { timeOut: 6000 });
-                          allSuccess = false; continue;
-                      }
-                      const msg = msgs[idx];
-                      if (change.action === 'delete') {
-                          msgs.splice(idx, 1);
-                          await _saveChatAfterDelete(ctx);
-                          continue;
-                      }
-                      let content = msg.mes || '';
-                      if (change.action === 'overwrite') {
-                          content = change.content || '';
-                      } else if (change.action === 'prepend') {
-                          content = (change.content || '') + content;
-                      } else if (change.action === 'append') {
-                          content = content + (change.content || '');
-                      } else if (change.action === 'replace') {
-                          let matched = true;
-                          for (const patch of (change.patches || [])) {
-                              const { result, matched: m } = applySearchReplaceToField(content, patch.search || patch.anchor || '', patch.replace || '');
-                              if (!m) { toastr.warning(`[ChatEdit] ANCHOR not found in #${idx}: "${(patch.search || patch.anchor || '').slice(0, 60)}"`, EXT_DISPLAY, { timeOut: 8000 }); matched = false; break; }
-                              content = result;
-                          }
-                          if (!matched) { allSuccess = false; continue; }
-                      }
-                      msg.mes = content;
-                      await _saveChatMessage(ctx, idx, msg);
-                  }
-                  if (allSuccess) successLog.push(change);
-                  continue;
-              }
-
-              const resolved = _resolveStMsgByIndexOrId(change);
-              if (!resolved) {
-                  toastr.warning(`[ChatEdit] Message not found: Index ${change.msg_index ?? change.msg_id}`, EXT_DISPLAY, { timeOut: 6000 });
-                  continue;
-              }
-              const { idx, msg } = resolved;
-
+              const messages = found.map(i => before[i]);
               if (change.action === 'delete') {
-                  msgs.splice(idx, 1);
-                  if (typeof ctx.deleteMessage === 'function') ctx.deleteMessage(idx);
-                  else await _saveChatAfterDelete(ctx);
-                  successLog.push(change);
+                  found.forEach(i => toDelete.add(i));
+                  applied.push(change);
                   continue;
               }
-
-              let content = msg.mes || '';
-              if (change.action === 'overwrite') {
-                  content = change.content || '';
-              } else if (change.action === 'prepend') {
-                  content = (change.content || '') + content;
-              } else if (change.action === 'append') {
-                  content = content + (change.content || '');
-              } else if (change.action === 'replace') {
-                  let allMatched = true;
-                  for (const patch of (change.patches || [])) {
-                      const { result, matched } = applySearchReplaceToField(content, patch.search || patch.anchor || '', patch.replace || '');
-                      if (!matched) {
-                          toastr.warning(`[ChatEdit] ANCHOR not found in message ${change.msg_index ?? change.msg_id}: "${(patch.search || patch.anchor || '').slice(0, 60)}"`, EXT_DISPLAY, { timeOut: 8000 });
-                          allMatched = false; break;
-                      }
-                      content = result;
-                  }
-                  if (!allMatched) continue;
-              }
-              msg.mes = content;
-              await _saveChatMessage(ctx, idx, msg);
-              successLog.push(change);
+              const isVisibility = change.action === 'hide' || change.action === 'unhide';
+              const done = await (isVisibility ? _setHidden : _editMessages)(ctx, change, messages);
+              if (done) applied.push(done);
           } catch (e) {
-              console.error(`[ST-Copilot-Debug] ChatEdit Failed:`, e);
+              console.error('[ST-Copilot] Chat edit failed:', e);
               toastr.error(`[ChatEdit] Failed on change: ${e.message}`, EXT_DISPLAY, { timeOut: 10000 });
           }
       }
 
-      if (successLog.length > 0) {
+      const deleted = [...toDelete].sort((a, b) => b - a);
+      for (const i of deleted) ctx.chat.splice(ctx.chat.indexOf(before[i]), 1);
+      if (deleted.length) await _saveChat(ctx, { allowShrink: true });
+
+      if (applied.length) {
           setTimeout(() => _refreshSTChatDOM(ctx), 100);
-          toastr.success(`[ChatEdit] ${successLog.length} change(s) applied.`, EXT_DISPLAY);
+          toastr.success(`[ChatEdit] ${applied.length} change(s) applied.`, EXT_DISPLAY);
       }
-      return successLog;
+      return { applied, deleted };
   }
 
   const VALID_MEMORY_SCOPES = ['global', 'canon', 'character', 'chat', 'session'];
@@ -18471,6 +18483,112 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       insertCard(card, msgEl);
   }
 
+  // The form for changing a proposed chat edit before it is applied.
+
+
+  function _row(label, el) {
+      const row = document.createElement('div');
+      row.className = 'scp-lb-pe-row';
+      const labelEl = document.createElement('label');
+      labelEl.className = 'scp-lb-pe-label';
+      labelEl.textContent = label;
+      row.append(labelEl, el);
+      return row;
+  }
+
+  /** Fills `panel` with inputs that write to `change`. onEdit runs after every edit. */
+  function renderChatChangeForm(panel, change, onEdit) {
+      panel.innerHTML = '';
+      const rebuild = () => renderChatChangeForm(panel, change, onEdit);
+      const input = (type, value, set) => {
+          const el = Object.assign(document.createElement('input'), { type, className: 'scp-lb-pe-input', value });
+          el.addEventListener('input', () => { set(el.value); onEdit(); });
+          return el;
+      };
+      const textarea = (rows, value, set) => {
+          const el = Object.assign(document.createElement('textarea'), { className: 'scp-lb-pe-textarea', rows, value: value || '' });
+          el.addEventListener('input', () => { set(el.value); onEdit(); });
+          return el;
+      };
+      const add = (label, el) => panel.appendChild(_row(label, el));
+      const addPatch = (patch, rows, anchorLabel) => {
+          add(anchorLabel, textarea(rows[0], patch.search || patch.anchor, v => { patch.search = v; }));
+          add('Replace', textarea(rows[1], patch.replace, v => { patch.replace = v; }));
+      };
+
+      if (change.action === 'rename_chat') {
+          add('New Name', input('text', change.name || '', v => { change.name = v; }));
+          return;
+      }
+      _addTarget(change, add, input);
+
+      switch (change.action) {
+          case 'hide': case 'unhide': break;
+          case 'add': {
+              const role = Object.assign(document.createElement('select'), { className: 'scp-lb-pe-input' });
+              role.append(...['user', 'assistant', 'system'].map(r => new Option(r, r)));
+              role.value = change.role || 'assistant';
+              role.addEventListener('change', () => { change.role = role.value; onEdit(); });
+              add('Role', role);
+              const content = textarea(4, change.content, v => { change.content = v; });
+              content.placeholder = 'Type the message content here...';
+              add('Content', content);
+              break;
+          }
+          case 'replace': {
+              change.patches ??= [];
+              change.patches.forEach((patch, i) => {
+                  panel.appendChild(_patchHeader(i, change.patches.length > 1 && (() => { change.patches.splice(i, 1); rebuild(); onEdit(); })));
+                  addPatch(patch, [2, 3], 'Anchor');
+              });
+              const more = Object.assign(document.createElement('button'), { className: 'scp-action-btn', innerHTML: `${I.plus}<span>Add Patch</span>` });
+              more.style.marginTop = '8px';
+              more.addEventListener('click', () => { change.patches.push({ search: '', replace: '' }); rebuild(); });
+              panel.appendChild(more);
+              break;
+          }
+          case 'bulk_replace':
+              (change.replacements || []).forEach((pair, i) => addPatch(pair, [1, 1], `Replace pair ${i + 1} — Anchor`));
+              break;
+          case 'regex':
+              add('Regex Pattern', textarea(1, change.regex, v => { change.regex = v; }));
+              add('Replace', textarea(2, change.replace, v => { change.replace = v; }));
+              break;
+          default:
+              add('Content', textarea(5, change.content, v => { change.content = v; }));
+      }
+  }
+
+  function _addTarget(change, add, input) {
+      if (Array.isArray(change.msg_indices) && change.msg_indices.length) {
+          const el = input('text', change.msg_indices.join(', '), v => {
+              change.msg_indices = v.split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n));
+          });
+          el.placeholder = 'e.g. 12, 17, 19';
+          add('Message Indices (comma-separated)', el);
+      } else if (change.msg_range) {
+          const range = document.createElement('div');
+          range.style.cssText = 'display:flex;gap:8px;';
+          range.append(...[0, 1].map(i => input('number', change.msg_range[i], v => { change.msg_range[i] = parseInt(v) || 0; })));
+          add('Msg Range (Start - End)', range);
+      } else if (change.msg_index !== undefined || change.msg_id !== undefined) {
+          add('Message Index', input('number', change.msg_index ?? change.msg_id, v => { change.msg_index = parseInt(v) || 0; }));
+      }
+  }
+
+  function _patchHeader(index, onRemove) {
+      const header = document.createElement('div');
+      header.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:4px';
+      header.innerHTML = `<span style="font-size:10px;font-weight:700;color:var(--scp-accent);text-transform:uppercase;letter-spacing:.04em">Patch ${index + 1}</span>`;
+      if (onRemove) {
+          const remove = Object.assign(document.createElement('button'), { textContent: '✕ Remove' });
+          remove.style.cssText = 'background:none;border:none;color:var(--scp-danger);cursor:pointer;font-size:11px;padding:0;font-family:var(--scp-font)';
+          remove.addEventListener('click', onRemove);
+          header.appendChild(remove);
+      }
+      return header;
+  }
+
   function logChatEditHistory(changes, statusStr, afterMsgId = null) {
       if (!changes?.length) return;
       try {
@@ -18494,650 +18612,222 @@ window.onerror=function(m){window.parent.postMessage({type:'scp-iframe-err',msg:
       } catch(_) {}
   }
 
-  async function applyAndLog(changes, msgId) {
-      logChatEditHistory(await applyChatChanges(changes), 'Applied', msgId);
+  const _icon = (name, label) => `<i class="fa-solid fa-${name}" style="margin-right: 4px;"></i> ${label}`;
+  const ACTION_LABELS = {
+      add: _icon('square-plus', 'Add'),
+      replace: _icon('pen-to-square', 'Replace'),
+      overwrite: _icon('rotate', 'Overwrite'),
+      prepend: _icon('arrow-up', 'Prepend'),
+      append: _icon('arrow-down', 'Append'),
+      bulk_replace: _icon('list-check', 'Bulk'),
+      regex: _icon('terminal', 'Regex'),
+      delete: _icon('trash', 'Delete'),
+      hide: _icon('eye-slash', 'Hide'),
+      unhide: _icon('eye', 'Unhide'),
+      rename_chat: _icon('tag', 'Rename Chat'),
+  };
+  const EDITS_TEXT = ['replace', 'overwrite', 'bulk_replace', 'regex'];
+
+  const _chat = () => SillyTavern.getContext().chat || [];
+
+  function _el(tag, className, props = {}) {
+      return Object.assign(document.createElement(tag), { className, ...props });
+  }
+
+  function _openDiff(change) {
+      const chat = _chat();
+      const targets = (targetIndices(change) || []).filter(i => chat[i]);
+      if (!targets.length) {
+          toastr.warning('Message(s) not found — chat may have changed since this proposal was generated.', EXT_DISPLAY, { timeOut: 7000 });
+          return;
+      }
+      const edits = previewChatChange(change, chat);
+      if (!edits.length) {
+          toastr.info('No changes would be made to these messages.', EXT_DISPLAY);
+          return;
+      }
+      const isSingle = targets.length === 1;
+      const join = side => edits.map(e => (isSingle ? '' : `[Message #${e.index}]\n`) + e[side]).join(`\n\n${'—'.repeat(30)}\n\n`);
+      const title = isSingle
+          ? `Diff: ${chat[targets[0]].is_user ? 'User' : 'Copilot/Char'} Message #${targets[0]}`
+          : `Diff: Messages [${targets.join(', ')}]`;
+      openTextDiffModal(title, join('before'), join('after'));
+  }
+
+  /** One proposed change: what it does, and buttons to compare, edit, apply or reject it. */
+  function _createChangeItem(change, { onApply, onReject }) {
+      const kind = change.action === 'delete' ? 'delete' : (['overwrite', 'bulk_replace', 'regex'].includes(change.action) ? 'edit' : 'add');
+      const el = _el('div', `scp-lb-proposal-item scp-lb-proposal-${kind}`);
+
+      const meta = _el('div', '');
+      meta.style.cssText = 'display:flex;align-items:center;gap:8px;flex:1;flex-wrap:wrap;min-width:0';
+      const targetEl = _el('span', 'scp-lb-proposal-name scp-lb-pn-target');
+      const warnEl = _el('div', '', { title: 'Click to open the edit panel and fix manually' });
+      warnEl.style.cssText = 'font-size:10px;color:var(--scp-danger);margin-top:4px;width:100%;display:none;cursor:pointer;';
+      meta.append(_el('span', 'scp-lb-proposal-action', { innerHTML: ACTION_LABELS[change.action] || escHtml(change.action) }), targetEl, warnEl);
+
+      const buttons = _el('div', 'scp-lb-proposal-item-btns');
+      const addButton = (className, title, label, onClick) => {
+          const button = _el('button', className, { title, innerHTML: label });
+          button.addEventListener('click', e => { e.stopPropagation(); onClick(); });
+          buttons.appendChild(button);
+          return button;
+      };
+
+      let expanded = false;
+      const previewEl = _el('div', 'scp-lb-proposal-preview');
+      previewEl.style.cssText = 'white-space:pre-wrap;cursor:pointer';
+      previewEl.addEventListener('click', e => { e.stopPropagation(); expanded = !expanded; refresh(); });
+
+      if (EDITS_TEXT.includes(change.action)) addButton('scp-lb-proposal-diff-btn', 'View diff', I.diff, () => _openDiff(change));
+
+      let form = null;
+      if (change.action !== 'delete') {
+          form = _el('div', 'scp-lb-proposal-edit-panel');
+          form.style.display = 'none';
+          const toggle = addButton('scp-lb-proposal-edit-toggle', 'Edit before applying', '✎', () => {
+              const open = form.style.display === 'none';
+              form.style.display = open ? 'flex' : 'none';
+              previewEl.style.display = open ? 'none' : '';
+              toggle.classList.toggle('active', open);
+              if (open) renderChatChangeForm(form, change, refresh);
+          });
+          warnEl.addEventListener('click', e => { e.stopPropagation(); if (form.style.display === 'none') toggle.click(); });
+      }
+      const applyBtn = addButton('scp-lb-proposal-item-apply', 'Apply', '✓', onApply);
+      addButton('scp-lb-proposal-item-reject', 'Reject', '✕', onReject);
+
+      function refresh() {
+          targetEl.textContent = describeTarget(change, _chat());
+          const text = describeChange(change);
+          previewEl.textContent = !expanded && text.length > 140 ? `${text.slice(0, 140)}…` : text;
+          const { valid, reason } = validateChatChange(change, _chat());
+          applyBtn.disabled = !valid;
+          applyBtn.title = valid ? 'Apply' : reason;
+          el.style.borderLeftColor = valid ? '' : 'var(--scp-danger)';
+          warnEl.textContent = valid ? '' : `⚠ ${reason}`;
+          warnEl.style.display = valid ? 'none' : 'block';
+      }
+
+      const header = _el('div', 'scp-lb-proposal-item-header');
+      header.append(meta, buttons);
+      el.append(header, previewEl);
+      if (form) el.appendChild(form);
+      refresh();
+
+      return {
+          el,
+          refresh,
+          setState(state) {
+              el.classList.toggle('scp-lb-item-applied', state === 'applied');
+              el.classList.toggle('scp-lb-item-rejected', state === 'rejected');
+              el.querySelectorAll('button').forEach(b => { b.disabled = state !== 'pending'; });
+              if (state === 'pending') refresh();
+          },
+      };
+  }
+
+  /** Replaces the changes block in the stored message with the changes still waiting for an answer. */
+  function _storePending(msgId, pending) {
+      const msg = getCurrentSession().messages.find(m => m.id === msgId);
+      if (!msg) return;
+      const text = stripChatChangesBlock(msg.content);
+      msg.content = pending.length ? `${text}\n\n${reconstructChatChangesBlock(pending)}` : text;
+      if (msg.swipes) msg.swipes[msg.swipeIndex || 0].content = msg.content;
+      saveSessionsToMetadata();
   }
 
   function renderChatProposalCard(changes, msgEl, rerenderMessage) {
       if (!changes?.length) return;
-      document.querySelector(`.scp-chat-proposal-card[data-for="${msgEl.dataset.id}"]`)?.remove();
+      const msgId = msgEl.dataset.id;
+      document.querySelector(`.scp-chat-proposal-card[data-for="${msgId}"]`)?.remove();
 
-      const ctx = SillyTavern.getContext();
-      const stMsgs = ctx.chat || [];
-      const editableChanges = changes.map(c => JSON.parse(JSON.stringify(c)));
-      const itemStates = editableChanges.map(() => 'pending');
-
-      const ACTION_LABELS = { 
-          add: '<i class="fa-solid fa-square-plus" style="margin-right: 4px;"></i> Add', 
-          replace: '<i class="fa-solid fa-pen-to-square" style="margin-right: 4px;"></i> Replace', 
-          overwrite: '<i class="fa-solid fa-rotate" style="margin-right: 4px;"></i> Overwrite', 
-          prepend: '<i class="fa-solid fa-arrow-up" style="margin-right: 4px;"></i> Prepend', 
-          append: '<i class="fa-solid fa-arrow-down" style="margin-right: 4px;"></i> Append', 
-          bulk_replace: '<i class="fa-solid fa-list-check" style="margin-right: 4px;"></i> Bulk', 
-          regex: '<i class="fa-solid fa-terminal" style="margin-right: 4px;"></i> Regex', 
-          delete: '<i class="fa-solid fa-trash" style="margin-right: 4px;"></i> Delete', 
-          hide: '<i class="fa-solid fa-eye-slash" style="margin-right: 4px;"></i> Hide', 
-          unhide: '<i class="fa-solid fa-eye" style="margin-right: 4px;"></i> Unhide',
-          rename_chat: '<i class="fa-solid fa-tag" style="margin-right: 4px;"></i> Rename Chat' 
-      };
-      
-      const card = document.createElement('div');
-      card.className = 'scp-lb-proposal-card scp-chat-proposal-card';
-      card.dataset.for = msgEl.dataset.id;
+      const card = _el('div', 'scp-lb-proposal-card scp-chat-proposal-card');
+      card.dataset.for = msgId;
       card.style.margin = '8px 0 0 0';
 
-      const stripAndSave = () => {
-          const session = getCurrentSession();
-          const msg = session.messages.find(m => m.id === card.dataset.for);
-          if (msg) { 
-              msg.content = stripChatChangesBlock(msg.content); 
-              if (msg.swipes) msg.swipes[msg.swipeIndex || 0].content = msg.content;
-              saveSessionsToMetadata(); 
-          }
-      };
-      const getPending = () => itemStates.filter(s => s === 'pending').length;
-      const checkAllResolved = () => { 
-          if (getPending() === 0) { 
-              stripAndSave(); 
-              card.remove(); 
-              const msg = getCurrentSession().messages.find(m => m.id === msgEl.dataset.id);
-              if (msg) rerenderMessage(msgEl, msg);
-          } 
-      };
-
-      const validateChatChange = (change) => {
-          const stMsgs = SillyTavern.getContext().chat || [];
-          if (change.action === 'rename_chat') {
-              return { valid: !!(change.name && change.name.trim()), reason: 'Chat name cannot be empty' };
-          }
-          if (change.action === 'add') {
-              if (!['user', 'assistant', 'system'].includes(change.role)) return { valid: false, reason: 'Invalid role' };
-              if (change.msg_index < 0 || change.msg_index > stMsgs.length + 1) return { valid: false, reason: 'Index out of bounds' };
-              return { valid: true };
-          }
-          let startIdx, endIdx;
-          if (['bulk_replace', 'regex', 'hide', 'unhide'].includes(change.action)) {
-              if (Array.isArray(change.msg_indices) && change.msg_indices.length) {
-                  const invalid = change.msg_indices.filter(i => i < 0 || i >= stMsgs.length);
-                  if (invalid.length) return { valid: false, reason: `Indices out of bounds: ${invalid.join(', ')}` };
-                  if (change.action === 'hide' || change.action === 'unhide') return { valid: true };
-                  if (change.action === 'bulk_replace') {
-                      let anyMatch = false;
-                      for (const i of change.msg_indices) {
-                          let content = stMsgs[i].mes || '', thisMsgMatch = true;
-                          for (const rp of (change.replacements || [])) {
-                              if (!rp.search && !rp.anchor) continue;
-                              const { matched } = applyBulkReplacement(content, rp.search || rp.anchor, rp.replace || '');
-                              if (!matched) { thisMsgMatch = false; break; }
-                          }
-                          if (thisMsgMatch && change.replacements?.length > 0) anyMatch = true;
-                      }
-                      if (!anyMatch) return { valid: false, reason: 'Anchors not found in the specified messages' };
-                  } else if (change.action === 'regex') {
-                      try {
-                          const m = (change.regex || '').match(/^\/([\s\S]+)\/([a-z]*)$/i);
-                          const re = m ? new RegExp(m[1], m[2]) : new RegExp(change.regex, 'g');
-                          const anyMatch = change.msg_indices.some(i => { re.lastIndex = 0; return re.test(stMsgs[i].mes || ''); });
-                          if (!anyMatch) return { valid: false, reason: 'Regex matched nothing in the specified messages' };
-                      } catch(e) { return { valid: false, reason: 'Invalid regex syntax' }; }
-                  }
-                  return { valid: true };
-              }
-              if (Array.isArray(change.msg_range)) {
-                  startIdx = change.msg_range[0]; endIdx = change.msg_range[1];
-              } else if (change.msg_index !== undefined) {
-                  startIdx = change.msg_index; endIdx = change.msg_index;
-              } else return { valid: false, reason: 'Target index or range not specified' };
-              
-              if (startIdx < 0 || endIdx >= stMsgs.length || startIdx > endIdx) return { valid: false, reason: `Range [${startIdx}-${endIdx}] is out of bounds` };
-
-              if (change.action === 'hide' || change.action === 'unhide') return { valid: true };
-              
-              let anyMatch = false;
-              if (change.action === 'bulk_replace') {
-                  for (let i = startIdx; i <= endIdx; i++) {
-                      let content = stMsgs[i].mes || '';
-                      let thisMsgMatch = true;
-                      for (const rp of (change.replacements || [])) {
-                          if (!rp.search && !rp.anchor) continue;
-                          const { matched } = applyBulkReplacement(content, rp.search || rp.anchor, rp.replace || '');
-                          if (!matched) { thisMsgMatch = false; break; }
-                      }
-                      if (thisMsgMatch && change.replacements?.length > 0) anyMatch = true;
-                  }
-                  if (!anyMatch) return { valid: false, reason: 'Anchors not found in the specified range' };
-              } else if (change.action === 'regex') {
-                  try {
-                      const m = (change.regex || '').match(/^\/([\s\S]+)\/([a-z]*)$/i);
-                      const re = m ? new RegExp(m[1], m[2]) : new RegExp(change.regex, 'g');
-                      for (let i = startIdx; i <= endIdx; i++) {
-                          re.lastIndex = 0;
-                          if (re.test(stMsgs[i].mes || '')) { anyMatch = true; break; }
-                      }
-                      if (!anyMatch) return { valid: false, reason: 'Regex matched nothing in the specified range' };
-                  } catch(e) { return { valid: false, reason: 'Invalid regex syntax' }; }
-              }
-              return { valid: true };
-          } else {
-              if (Array.isArray(change.msg_indices) && change.msg_indices.length) {
-                  const invalid = change.msg_indices.filter(i => i < 0 || i >= stMsgs.length);
-                  if (invalid.length) return { valid: false, reason: `Indices out of bounds: ${invalid.join(', ')}` };
-                  if (change.action === 'replace') {
-                      for (const idx of change.msg_indices) {
-                          let content = stMsgs[idx].mes || '';
-                          for (const patch of (change.patches || [])) {
-                              const { matched } = applySearchReplaceToField(content, patch.search || patch.anchor || '', patch.replace || '');
-                              if (!matched) return { valid: false, reason: `ANCHOR not found in #${idx}: "${(patch.search || patch.anchor || '').slice(0, 40)}..."` };
-                          }
-                      }
-                  }
-                  return { valid: true };
-              }
-              const resolved = _resolveStMsgByIndexOrId(change);
-              if (!resolved) return { valid: false, reason: `Message not found (Index: ${change.msg_index ?? change.msg_id})` };
-
-              if (change.action === 'replace') {
-                  let content = resolved.msg.mes || '';
-                  for (const patch of (change.patches || [])) {
-                      const { matched } = applySearchReplaceToField(content, patch.search || patch.anchor || '', patch.replace || '');
-                      if (!matched) return { valid: false, reason: `ANCHOR not found: "${(patch.search || patch.anchor || '').slice(0, 40)}..."` };
-                  }
-              }
-              return { valid: true };
-          }
-      };
-
-      const getChatChangeResult = (change, content) => {
-          if (change.action === 'overwrite') return change.content || '';
-          if (change.action === 'replace') {
-              let c = content;
-              for (const p of (change.patches || [])) {
-                  const { result } = applySearchReplaceToField(c, p.search || p.anchor || '', p.replace || '');
-                  c = result;
-              }
-              return c;
-          }
-          if (change.action === 'bulk_replace') {
-              let c = content;
-              for (const p of (change.replacements || [])) {
-                  const { result } = applyBulkReplacement(c, p.search || p.anchor || '', p.replace || '');
-                  c = result;
-              }
-              return c;
-          }
-          if (change.action === 'regex') {
-              let c = content;
-              try {
-                  const m = (change.regex || '').match(/^\/([\s\S]+)\/([a-z]*)$/i);
-                  const re = m ? new RegExp(m[1], m[2]) : new RegExp(change.regex, 'g');
-                  c = c.replace(re, change.replace || '');
-              } catch(e) {}
-              return c;
-          }
-          return content;
-      };
-
-      const header = document.createElement('div');
-      header.className = 'scp-lb-proposal-header';
-      const headerLeft = document.createElement('div');
-      headerLeft.style.cssText = 'display:flex;align-items:center;gap:8px;flex:1;min-width:0';
-      const countBadge = document.createElement('span');
-      countBadge.className = 'scp-lb-proposal-count';
-      countBadge.textContent = `${editableChanges.length} pending`;
-      headerLeft.innerHTML = `<span class="scp-lb-proposal-icon" style="color:var(--scp-accent);display:flex">${I.chatEdit}</span><span class="scp-lb-proposal-title">Proposed Chat Edits</span>`;
-      headerLeft.appendChild(countBadge);
-      const dismissBtn = document.createElement('button');
-      dismissBtn.className = 'scp-lb-proposal-dismiss'; dismissBtn.innerHTML = I.x; dismissBtn.title = 'Dismiss all';
-      dismissBtn.addEventListener('click', () => {
-          const pending = editableChanges.filter((_, i) => itemStates[i] === 'pending');
-          if (pending.length > 0) logChatEditHistory(pending, 'Dismissed', card.dataset.for);
-          itemStates.forEach((s, i) => { if (s === 'pending') itemStates[i] = 'dismissed'; });
-          stripAndSave(); card.remove();
-      });
-      header.appendChild(headerLeft); header.appendChild(dismissBtn);
-
-      const list = document.createElement('div');
-      list.className = 'scp-lb-proposal-list';
-
-      const itemEls = editableChanges.map((c, ci) => {
-          const item = document.createElement('div');
-          const actionCls = c.action === 'delete' ? 'scp-lb-proposal-delete' : (c.action === 'overwrite' || c.action === 'bulk_replace' || c.action === 'regex' ? 'scp-lb-proposal-edit' : 'scp-lb-proposal-add');
-          item.className = `scp-lb-proposal-item ${actionCls}`;
-
-          const hdr = document.createElement('div');
-          hdr.className = 'scp-lb-proposal-item-header';
-
-          const meta = document.createElement('div');
-          meta.style.cssText = 'display:flex;align-items:center;gap:8px;flex:1;flex-wrap:wrap;min-width:0';
-          
-          const targetDescEl = document.createElement('span');
-          targetDescEl.className = 'scp-lb-proposal-name scp-lb-pn-target';
-          
-          const updateTargetDesc = () => {
-              const change = editableChanges[ci];
-              let targetDesc = '';
-              if (change.action === 'rename_chat') {
-                  targetDesc = `Current chat`;
-              } else if (change.action === 'add') {
-                  targetDesc = `Insert at #${change.msg_index} (${change.role})`;
-              } else if (Array.isArray(change.msg_indices) && change.msg_indices.length) {
-                  targetDesc = `msgs [${change.msg_indices.join(', ')}]`;
-              } else if (['bulk_replace', 'regex', 'hide', 'unhide'].includes(change.action)) {
-                  if (change.msg_range) targetDesc = `msgs [${change.msg_range[0]}–${change.msg_range[1]}]`;
-                  else targetDesc = `msg #${change.msg_index}`;
-              } else {
-                  const resolved = _resolveStMsgByIndexOrId(change);
-                  targetDesc = resolved ? `#${resolved.idx} ${stMsgs[resolved.idx]?.is_user ? '(user)' : '(assistant)'}` : `Index ${change.msg_index ?? change.msg_id}`;
-              }
-              targetDescEl.textContent = targetDesc;
-          };
-          updateTargetDesc();
-
-          const actionBadge = document.createElement('span');
-          actionBadge.className = 'scp-lb-proposal-action';
-          actionBadge.innerHTML = ACTION_LABELS[c.action] || c.action;
-          
-          meta.appendChild(actionBadge);
-          meta.appendChild(targetDescEl);
-          
-          const warnEl = document.createElement('div');
-          warnEl.style.cssText = 'font-size:10px;color:var(--scp-danger);margin-top:4px;width:100%;display:none;cursor:pointer;';
-          warnEl.title = 'Click to open the edit panel and fix manually';
-          meta.appendChild(warnEl);
-
-          const btns = document.createElement('div');
-          btns.className = 'scp-lb-proposal-item-btns';
-
-          if (['replace', 'overwrite', 'bulk_replace', 'regex'].includes(c.action)) {
-              const diffBtn = document.createElement('button');
-              diffBtn.className = 'scp-lb-proposal-diff-btn'; diffBtn.title = 'View diff'; diffBtn.innerHTML = I.diff;
-              diffBtn.addEventListener('click', e => {
-                  e.stopPropagation();
-                  const ctx = SillyTavern.getContext();
-                  const stMsgs = ctx.chat || [];
-                  const change = editableChanges[ci];
-                  let targetIdxList = [];
-                  if (Array.isArray(change.msg_indices) && change.msg_indices.length) {
-                      targetIdxList = change.msg_indices.filter(i => stMsgs[i]);
-                  } else {
-                      let startIdx = change.msg_index !== undefined ? change.msg_index : (change.msg_range ? change.msg_range[0] : null);
-                      let endIdx = change.msg_index !== undefined ? change.msg_index : (change.msg_range ? change.msg_range[1] : null);
-                      if (startIdx === null || endIdx === null) { toastr.warning('Message index not specified.', EXT_DISPLAY); return; }
-                      for (let i = Math.max(0, startIdx); i <= Math.min(stMsgs.length - 1, endIdx); i++) { if (stMsgs[i]) targetIdxList.push(i); }
-                  }
-
-                  if (!targetIdxList.length) { toastr.warning(`Message(s) not found — chat may have changed since this proposal was generated.`, EXT_DISPLAY, { timeOut: 7000 }); return; }
-                  
-                  let origCombined = [];
-                  let newCombined = [];
-                  let changesFound = 0;
-                  
-                  for (const i of targetIdxList) {
-                      const origText = stMsgs[i].mes || '';
-                      const newText = getChatChangeResult(change, origText);
-                      
-                      if (origText !== newText || targetIdxList.length === 1) {
-                          const prefix = targetIdxList.length > 1 ? `[Message #${i}]\n` : '';
-                          origCombined.push(prefix + origText);
-                          newCombined.push(prefix + newText);
-                          changesFound++;
-                      }
-                  }
-
-                  if (changesFound === 0) {
-                      toastr.info('No changes would be made to these messages.', EXT_DISPLAY);
-                      return;
-                  }
-
-                  const finalOrig = origCombined.join('\n\n' + '—'.repeat(30) + '\n\n');
-                  const finalNew = newCombined.join('\n\n' + '—'.repeat(30) + '\n\n');
-                  const title = targetIdxList.length === 1
-                      ? `Diff: ${stMsgs[targetIdxList[0]]?.is_user ? 'User' : 'Copilot/Char'} Message #${targetIdxList[0]}`
-                      : `Diff: Messages [${targetIdxList.join(', ')}]`;
-
-                  openTextDiffModal(title, finalOrig, finalNew);
-              });
-              btns.appendChild(diffBtn);
-          }
-
-          let editToggleBtn = null;
-          let editPanel = null;
-          if (c.action !== 'delete') {
-              editToggleBtn = document.createElement('button');
-              editToggleBtn.className = 'scp-lb-proposal-edit-toggle'; editToggleBtn.title = 'Edit before applying'; editToggleBtn.textContent = '✎';
-              btns.appendChild(editToggleBtn);
-          }
-
-          const applyBtn = document.createElement('button');
-          applyBtn.className = 'scp-lb-proposal-item-apply'; applyBtn.title = 'Apply'; applyBtn.textContent = '✓';
-          
-          const refreshValidation = () => {
-              const { valid, reason } = validateChatChange(editableChanges[ci]);
-              if (!valid) {
-                  applyBtn.disabled = true; applyBtn.title = reason;
-                  item.style.borderLeftColor = 'var(--scp-danger)';
-                  warnEl.textContent = `⚠ ${reason}`; warnEl.style.display = 'block';
-              } else {
-                  applyBtn.disabled = false; applyBtn.title = 'Apply';
-                  item.style.borderLeftColor = ''; 
-                  warnEl.style.display = 'none';
-              }
-          };
-
-          applyBtn.addEventListener('click', async e => {
-              e.stopPropagation();
-              if (itemStates[ci] !== 'pending' || applyBtn.disabled) return;
-              
-              applyBtn.disabled = true; 
-              applyBtn.textContent = '…';
-              
-              itemStates[ci] = 'applied';
-              item.classList.add('scp-lb-item-applied');
-              btns.querySelectorAll('button').forEach(b => { b.disabled = true; });
-              countBadge.textContent = `${getPending()} pending`; 
-              updateFooterBtns(); 
-              syncBlockToMessage(); 
-
-              try {
-                  await applyAndLog([editableChanges[ci]], card.dataset.for);
-                  checkAllResolved();
-              } catch(err) {
-                  itemStates[ci] = 'pending';
-                  item.classList.remove('scp-lb-item-applied');
-                  btns.querySelectorAll('button').forEach(b => { b.disabled = false; });
-                  countBadge.textContent = `${getPending()} pending`; 
-                  updateFooterBtns(); 
-                  syncBlockToMessage(); 
-
-                  toastr.error(`Failed: ${err.message}`, EXT_DISPLAY);
-                  applyBtn.disabled = false; 
-                  applyBtn.textContent = '✓';
-              }
-          });
-          const rejectBtn = document.createElement('button');
-          rejectBtn.className = 'scp-lb-proposal-item-reject'; rejectBtn.title = 'Reject'; rejectBtn.textContent = '✕';
-          rejectBtn.addEventListener('click', e => {
-              e.stopPropagation();
-              if (itemStates[ci] !== 'pending') return;
-              itemStates[ci] = 'rejected';
-              item.classList.add('scp-lb-item-rejected');
-              btns.querySelectorAll('button').forEach(b => { b.disabled = true; });
-              logChatEditHistory([editableChanges[ci]], 'Rejected', card.dataset.for);
-   countBadge.textContent = `${getPending()} pending`; updateFooterBtns(); syncBlockToMessage(); checkAllResolved();
-          });
-          btns.appendChild(applyBtn); btns.appendChild(rejectBtn);
-          hdr.appendChild(meta); hdr.appendChild(btns);
-          item.appendChild(hdr);
-
-          const buildPreview = () => {
-              const change = editableChanges[ci];
-              if (change.action === 'rename_chat') return `New Name: ${change.name || ''}`;
-              if (change.action === 'hide') return 'Exclude message(s) from AI prompt context.';
-              if (change.action === 'unhide') return 'Include message(s) back into AI context.';
-              if (change.action === 'replace' && change.patches?.length) {
-                  const target = Array.isArray(change.msg_indices) && change.msg_indices.length
-                      ? ` (msgs ${change.msg_indices.join(', ')})` : '';
-                  return change.patches.map((p, pi) => `Patch ${pi+1}${target}: "${(p.search||p.anchor||'').slice(0,60)}" → "${(p.replace||'').slice(0,60)}"`).join('\n');
-              }
-              if (change.action === 'bulk_replace' && change.replacements?.length) {
-                  return change.replacements.map(r => `"${(r.search||r.anchor||'').slice(0,40)}" → "${(r.replace||'').slice(0,40)}"`).join('\n');
-              }
-              if (change.action === 'regex') {
-                  return `Regex: ${change.regex}\nReplace: ${change.replace || ''}`;
-              }
-              return change.content || '';
-          };
-          let _expanded = false;
-          const previewEl = document.createElement('div');
-          previewEl.className = 'scp-lb-proposal-preview';
-          previewEl.style.whiteSpace = 'pre-wrap';
-          const refreshPreview = () => {
-              const raw = buildPreview();
-              previewEl.textContent = (!_expanded && raw.length > 140) ? raw.slice(0, 140) + '…' : raw;
-          };
-          refreshPreview();
-          previewEl.style.cursor = 'pointer';
-          previewEl.addEventListener('click', e => { e.stopPropagation(); _expanded = !_expanded; refreshPreview(); });
-          item.appendChild(previewEl);
-
-          if (c.action !== 'delete') {
-              editPanel = document.createElement('div');
-              editPanel.className = 'scp-lb-proposal-edit-panel';
-              editPanel.style.display = 'none';
-
-              const mkRow = (labelHtml, el) => {
-                  const row = document.createElement('div'); row.className = 'scp-lb-pe-row';
-                  const lbl = document.createElement('label'); lbl.className = 'scp-lb-pe-label'; lbl.innerHTML = labelHtml;
-                  row.appendChild(lbl); row.appendChild(el); return row;
-              };
-
-              const rebuildEditPanel = () => {
-                  editPanel.innerHTML = '';
-                  const change = editableChanges[ci];
-                  
-                  if (change.action === 'rename_chat') {
-                      const nameTa = document.createElement('input');
-                      nameTa.type = 'text'; nameTa.className = 'scp-lb-pe-input';
-                      nameTa.value = change.name || '';
-                      nameTa.addEventListener('input', () => { change.name = nameTa.value; refreshPreview(); });
-                      editPanel.appendChild(mkRow('New Name', nameTa));
-                      return;
-                  }
-                  
-                  if (Array.isArray(change.msg_indices) && change.msg_indices.length) {
-                      const idxInp = document.createElement('input');
-                      idxInp.type = 'text'; idxInp.className = 'scp-lb-pe-input';
-                      idxInp.value = change.msg_indices.join(', ');
-                      idxInp.placeholder = 'e.g. 12, 17, 19';
-                      idxInp.addEventListener('input', () => {
-                          change.msg_indices = idxInp.value.split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n));
-                          refreshPreview(); refreshValidation(); updateTargetDesc();
-                      });
-                      editPanel.appendChild(mkRow('Message Indices (comma-separated)', idxInp));
-                  } else if (change.msg_range) {
-                      const rangeRow = document.createElement('div');
-                      rangeRow.style.cssText = 'display:flex;gap:8px;';
-                      const sInp = document.createElement('input'); sInp.type='number'; sInp.className='scp-lb-pe-input'; sInp.value=change.msg_range[0];
-                      const eInp = document.createElement('input'); eInp.type='number'; eInp.className='scp-lb-pe-input'; eInp.value=change.msg_range[1];
-                      sInp.addEventListener('input', () => { change.msg_range[0] = parseInt(sInp.value)||0; refreshPreview(); refreshValidation(); updateTargetDesc(); });
-                      eInp.addEventListener('input', () => { change.msg_range[1] = parseInt(eInp.value)||0; refreshPreview(); refreshValidation(); updateTargetDesc(); });
-                      rangeRow.append(sInp, eInp);
-                      editPanel.appendChild(mkRow('Msg Range (Start - End)', rangeRow));
-                  } else if (change.msg_index !== undefined || change.msg_id !== undefined) {
-                      const idxInp = document.createElement('input'); idxInp.type='number'; idxInp.className='scp-lb-pe-input'; idxInp.value=change.msg_index ?? change.msg_id;
-                      idxInp.addEventListener('input', () => { change.msg_index = parseInt(idxInp.value)||0; refreshPreview(); refreshValidation(); updateTargetDesc(); });
-                      editPanel.appendChild(mkRow('Message Index', idxInp));
-                  }
-
-                  if (['hide', 'unhide'].includes(change.action)) {
-                      return;
-                  }
-                  if (change.action === 'add') {
-                      const roleSel = document.createElement('select');
-                      roleSel.className = 'scp-lb-pe-input';
-                      ['user', 'assistant', 'system'].forEach(r => {
-                          const opt = document.createElement('option'); opt.value = r; opt.textContent = r;
-                          roleSel.appendChild(opt);
-                      });
-                      roleSel.value = change.role || 'assistant';
-                      roleSel.addEventListener('change', () => { change.role = roleSel.value; refreshValidation(); updateTargetDesc(); });
-                      editPanel.appendChild(mkRow('Role', roleSel));
-
-                      const valueTa = document.createElement('textarea');
-                      valueTa.className = 'scp-lb-pe-textarea'; 
-                      valueTa.rows = 4; 
-                      valueTa.placeholder = 'Type the message content here...';
-                      valueTa.value = change.content || '';
-                      valueTa.addEventListener('input', () => { 
-                          change.content = valueTa.value; 
-                          refreshPreview(); 
-                          refreshValidation(); 
-                      });
-                      editPanel.appendChild(mkRow('Content', valueTa));
-                  } else if (change.action === 'replace') {
-                      (change.patches || []).forEach((patch, pi) => {
-                          const pHdr = document.createElement('div');
-                          pHdr.style.cssText = 'display:flex;align-items:center;justify-content:space-between;margin-bottom:4px';
-                          pHdr.innerHTML = `<span style="font-size:10px;font-weight:700;color:var(--scp-accent);text-transform:uppercase;letter-spacing:.04em">Patch ${pi+1}</span>`;
-                          if (change.patches.length > 1) {
-                              const delP = document.createElement('button');
-                              delP.style.cssText = 'background:none;border:none;color:var(--scp-danger);cursor:pointer;font-size:11px;padding:0;font-family:var(--scp-font)';
-                              delP.textContent = '✕ Remove';
-                              delP.addEventListener('click', () => { change.patches.splice(pi, 1); rebuildEditPanel(); refreshPreview(); refreshValidation(); });
-                              pHdr.appendChild(delP);
-                          }
-                          editPanel.appendChild(pHdr);
-                          const searchTa = document.createElement('textarea');
-                          searchTa.className = 'scp-lb-pe-textarea'; searchTa.rows = 2; searchTa.value = patch.search || patch.anchor || '';
-                          searchTa.addEventListener('input', () => { change.patches[pi].search = searchTa.value; refreshPreview(); refreshValidation(); });
-                          const replaceTa = document.createElement('textarea');
-                          replaceTa.className = 'scp-lb-pe-textarea'; replaceTa.rows = 3; replaceTa.value = patch.replace || '';
-                          replaceTa.addEventListener('input', () => { change.patches[pi].replace = replaceTa.value; refreshPreview(); refreshValidation(); });
-                          editPanel.appendChild(mkRow('Anchor', searchTa));
-                          editPanel.appendChild(mkRow('Replace', replaceTa));
-                      });
-                      const addPatchBtn = document.createElement('button');
-                      addPatchBtn.className = 'scp-action-btn'; addPatchBtn.style.marginTop = '8px';
-                      addPatchBtn.innerHTML = `${I.plus}<span>Add Patch</span>`;
-                      addPatchBtn.addEventListener('click', () => { change.patches.push({ search: '', replace: '' }); rebuildEditPanel(); });
-                      editPanel.appendChild(addPatchBtn);
-                  } else if (change.action === 'bulk_replace') {
-                      (change.replacements || []).forEach((rp, ri) => {
-                          const searchTa = document.createElement('textarea');
-                          searchTa.className = 'scp-lb-pe-textarea'; searchTa.rows = 1; searchTa.value = rp.search || rp.anchor || '';
-                          searchTa.addEventListener('input', () => { change.replacements[ri].search = searchTa.value; refreshPreview(); refreshValidation(); });
-                          const replaceTa = document.createElement('textarea');
-                          replaceTa.className = 'scp-lb-pe-textarea'; replaceTa.rows = 1; replaceTa.value = rp.replace || '';
-                          replaceTa.addEventListener('input', () => { change.replacements[ri].replace = replaceTa.value; refreshPreview(); refreshValidation(); });
-                          editPanel.appendChild(mkRow(`Replace pair ${ri+1} — Anchor`, searchTa));
-                          editPanel.appendChild(mkRow('Replace', replaceTa));
-                      });
-                  } else if (change.action === 'regex') {
-                      const regTa = document.createElement('textarea');
-                      regTa.className = 'scp-lb-pe-textarea'; regTa.rows = 1; regTa.value = change.regex || '';
-                      regTa.addEventListener('input', () => { change.regex = regTa.value; refreshPreview(); refreshValidation(); });
-                      editPanel.appendChild(mkRow('Regex Pattern', regTa));
-                      
-                      const replTa = document.createElement('textarea');
-                      replTa.className = 'scp-lb-pe-textarea'; replTa.rows = 2; replTa.value = change.replace || '';
-                      replTa.addEventListener('input', () => { change.replace = replTa.value; refreshPreview(); refreshValidation(); });
-                      editPanel.appendChild(mkRow('Replace', replTa));
-                  } else {
-                      const valueTa = document.createElement('textarea');
-                      valueTa.className = 'scp-lb-pe-textarea'; valueTa.rows = 5; valueTa.value = change.content || '';
-                      valueTa.addEventListener('input', () => { change.content = valueTa.value; refreshPreview(); refreshValidation(); });
-                      editPanel.appendChild(mkRow('Content', valueTa));
-                  }
-              };
-              rebuildEditPanel();
-              item.appendChild(editPanel);
-
-              if (editToggleBtn) {
-                  const toggleEditPanel = (e) => {
-                      e.stopPropagation();
-                      const isOpen = editPanel.style.display !== 'none';
-                      editPanel.style.display = isOpen ? 'none' : 'flex';
-                      previewEl.style.display = isOpen ? '' : 'none';
-                      editToggleBtn.classList.toggle('active', !isOpen);
-                      if (!isOpen) rebuildEditPanel();
-                  };
-                  editToggleBtn.addEventListener('click', toggleEditPanel);
-                  
-                  warnEl.addEventListener('click', (e) => {
-                      if (editPanel.style.display === 'none') toggleEditPanel(e);
-                  });
-              }
-          }
-
-          refreshValidation();
-
-          list.appendChild(item);
+      const items = changes.map(original => {
+          const item = { change: JSON.parse(JSON.stringify(original)), state: 'pending' };
+          item.view = _createChangeItem(item.change, { onApply: () => apply([item]), onReject: () => reject([item]) });
           return item;
       });
+      const pending = () => items.filter(it => it.state === 'pending');
 
-      itemEls.forEach((el, i) => {
-          if (itemStates[i] === 'applied') {
-              el.classList.add('scp-lb-item-applied');
-              el.querySelectorAll('button').forEach(b => { b.disabled = true; });
-          } else if (itemStates[i] === 'rejected') {
-              el.classList.add('scp-lb-item-rejected');
-              el.querySelectorAll('button').forEach(b => { b.disabled = true; });
-          }
-      });
+      const countBadge = _el('span', 'scp-lb-proposal-count');
+      const applyAllBtn = _el('button', 'scp-lb-proposal-apply', { textContent: 'Apply All' });
+      const rejectAllBtn = _el('button', 'scp-lb-proposal-reject', { textContent: 'Reject All' });
+      applyAllBtn.addEventListener('click', () => apply(pending()));
+      rejectAllBtn.addEventListener('click', () => reject(pending()));
 
-      const syncBlockToMessage = () => {
-          const session = getCurrentSession();
-          const msg = session.messages.find(m => m.id === card.dataset.for);
-          if (!msg) return;
-          const pending = editableChanges.filter((_, i) => itemStates[i] === 'pending');
-          const stripped = stripChatChangesBlock(msg.content);
-          if (pending.length === 0) {
-              msg.content = stripped;
-          } else {
-              msg.content = stripped + '\n\n' + reconstructChatChangesBlock(pending);
+      const updateCount = () => {
+          const count = pending().length;
+          countBadge.textContent = `${count} pending`;
+          applyAllBtn.style.display = rejectAllBtn.style.display = count ? '' : 'none';
+      };
+      const setState = (list, state) => {
+          for (const item of list) {
+              item.state = state;
+              item.view.setState(state);
           }
-          if (msg.swipes) msg.swipes[msg.swipeIndex || 0].content = msg.content;
-          saveSessionsToMetadata();
+          updateCount();
+          _storePending(msgId, pending().map(it => it.change));
+      };
+      const closeIfDone = () => {
+          if (pending().length) return;
+          card.remove();
+          const msg = getCurrentSession().messages.find(m => m.id === msgId);
+          if (msg) rerenderMessage(msgEl, msg);
       };
 
-      const footer = document.createElement('div');
-      footer.className = 'scp-lb-proposal-footer';
-      const applyAllBtn = document.createElement('button');
-      applyAllBtn.className = 'scp-lb-proposal-apply'; applyAllBtn.textContent = 'Apply All';
-      const rejectAllBtn = document.createElement('button');
-      rejectAllBtn.className = 'scp-lb-proposal-reject'; rejectAllBtn.textContent = 'Reject All';
+      // One at a time: a delete moves the messages that the changes after it refer to.
+      let queue = Promise.resolve();
+      function apply(list) {
+          if (!list.length) return;
+          setState(list, 'applied'); // marked first, so a second click can't apply the same change again
+          queue = queue.then(() => applyNow(list));
+      }
 
-      const updateFooterBtns = () => {
-          const p = getPending();
-          applyAllBtn.style.display = p > 0 ? '' : 'none';
-          rejectAllBtn.style.display = p > 0 ? '' : 'none';
-      };
-      updateFooterBtns();
-
-      applyAllBtn.addEventListener('click', async () => {
-          const pendingIndices = [];
-          editableChanges.forEach((_, i) => { if (itemStates[i] === 'pending') pendingIndices.push(i); });
-          const pending = pendingIndices.map(i => editableChanges[i]);
-          if (!pending.length) return;
-          applyAllBtn.disabled = true; applyAllBtn.textContent = 'Applying…';
-          
-          pendingIndices.forEach(i => {
-              itemStates[i] = 'applied';
-              itemEls[i]?.classList.add('scp-lb-item-applied');
-              itemEls[i]?.querySelectorAll('button').forEach(b => { b.disabled = true; });
-          });
-          countBadge.textContent = `${getPending()} pending`; 
-          updateFooterBtns(); 
-          syncBlockToMessage(); 
-
+      async function applyNow(list) {
           try {
-              await applyAndLog(pending, card.dataset.for);
-              checkAllResolved();
-          } catch(e) {
-              pendingIndices.forEach(i => {
-                  itemStates[i] = 'pending';
-                  itemEls[i]?.classList.remove('scp-lb-item-applied');
-                  itemEls[i]?.querySelectorAll('button').forEach(b => { b.disabled = false; });
-              });
-              countBadge.textContent = `${getPending()} pending`; 
-              updateFooterBtns(); 
-              syncBlockToMessage(); 
-              
-              toastr.error(`Failed: ${e.message}`, EXT_DISPLAY);
-              applyAllBtn.disabled = false; 
-              applyAllBtn.textContent = 'Apply All';
+              const { applied, deleted } = await applyChatChanges(list.map(it => it.change));
+              list.forEach(it => { it.isDone = true; });
+              logChatEditHistory(applied, 'Applied', msgId);
+              for (const index of deleted) items.filter(it => !it.isDone).forEach(it => shiftAfterDelete(it.change, index));
+              if (pending().length) setState(pending(), 'pending');
+              if (items.every(it => it.isDone || it.state === 'rejected')) closeIfDone();
+          } catch (err) {
+              setState(list, 'pending');
+              toastr.error(`Failed: ${err.message}`, EXT_DISPLAY);
           }
+      }
+
+      function reject(list) {
+          setState(list, 'rejected');
+          logChatEditHistory(list.map(it => it.change), 'Rejected', msgId);
+          closeIfDone();
+      }
+
+      const title = _el('div', '', {
+          innerHTML: `<span class="scp-lb-proposal-icon" style="color:var(--scp-accent);display:flex">${I.chatEdit}</span><span class="scp-lb-proposal-title">Proposed Chat Edits</span>`,
+      });
+      title.style.cssText = 'display:flex;align-items:center;gap:8px;flex:1;min-width:0';
+      title.appendChild(countBadge);
+      const dismissBtn = _el('button', 'scp-lb-proposal-dismiss', { innerHTML: I.x, title: 'Dismiss all' });
+      dismissBtn.addEventListener('click', () => {
+          logChatEditHistory(pending().map(it => it.change), 'Dismissed', msgId);
+          _storePending(msgId, []);
+          card.remove();
       });
 
-      rejectAllBtn.addEventListener('click', () => {
-          const pending = editableChanges.filter((_, i) => itemStates[i] === 'pending');
-          itemStates.forEach((s, i) => { if (s === 'pending') { itemStates[i] = 'rejected'; itemEls[i]?.classList.add('scp-lb-item-rejected'); itemEls[i]?.querySelectorAll('button').forEach(b => { b.disabled = true; }); } });
-          logChatEditHistory(pending, 'Rejected', card.dataset.for);
-   countBadge.textContent = `${getPending()} pending`; updateFooterBtns(); syncBlockToMessage(); checkAllResolved();
-      });
+      const header = _el('div', 'scp-lb-proposal-header');
+      header.append(title, dismissBtn);
+      const list = _el('div', 'scp-lb-proposal-list');
+      list.append(...items.map(it => it.view.el));
+      const footer = _el('div', 'scp-lb-proposal-footer');
+      footer.append(applyAllBtn, rejectAllBtn);
+      card.append(header, list, footer);
+      updateCount();
 
-      footer.appendChild(applyAllBtn); footer.appendChild(rejectAllBtn);
-      card.appendChild(header); card.appendChild(list); card.appendChild(footer);
       const body = msgEl.querySelector('.scp-msg-body');
       if (body) body.insertBefore(card, body.querySelector('.scp-swipe-bar'));
       else msgEl.after(card);
@@ -21923,7 +21613,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
 
           if (chatChanges?.length) { 
               stripped = stripChatChangesBlock(stripped); 
-              renderChatProposalCard(chatChanges, wrapEl); 
+              renderChatProposalCard(chatChanges, wrapEl, _renderMsgBodyContent); 
           } else document.querySelector(`.scp-chat-proposal-card[data-for="${msg.id}"]`)?.remove();
 
           if (personaChanges?.length) {
@@ -21933,7 +21623,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
 
           if (presetChanges?.length) {
               stripped = stripPresetChangesBlock(stripped);
-              renderPresetProposalCard(presetChanges, wrapEl);
+              renderPresetProposalCard(presetChanges, wrapEl, _renderMsgBodyContent);
           } else document.querySelector(`.scp-preset-proposal-card[data-for="${msg.id}"]`)?.remove();
           
           let tcIndex = 0;
@@ -23996,12 +23686,6 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
           const bar = document.getElementById('scp-thinking-bar');
           if (bar) bar.style.display = 'flex';
 
-          for (const eh of extraHistory) {
-              const tempMsg = { id: `tc_hist_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`, role: eh.role, content: eh.content, timestamp: Date.now(), _tcTemp: true };
-              if (eh.signature) tempMsg.signature = eh.signature;
-              session.messages.push(tempMsg);
-          }
-
           onRoundStart();
           const cursor2 = (contentEl && typeof document !== 'undefined' && typeof document.createElement === 'function')
               ? Object.assign(document.createElement('span'), { className: 'scp-stream-cursor' })
@@ -24009,7 +23693,11 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
 
           const tempSession = {
               ...session,
-              messages: session.messages.filter(m => m.id !== excludeMsgId)
+              // Only in this request: in the real session they could be shown or saved.
+              messages: [
+                  ...session.messages.filter(m => m.id !== excludeMsgId),
+                  ...extraHistory.map((turn, i) => ({ ...turn, id: `tc_hist_${i}`, timestamp: Date.now() })),
+              ],
           };
 
           let nextResult;
@@ -24028,7 +23716,6 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
               });
           } finally {
               liveRender.flush();
-              session.messages = session.messages.filter(m => !m._tcTemp);
               cursor2?.remove();
           }
 
@@ -26143,7 +25830,8 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
           const showCurrentChat = async () => {
               await onChatChanged();
               refreshSessionDropdown();
-              renderSession(getActiveSession(false));
+              // Hosts also send this for the chat that is already open. A reply being written keeps its place.
+              if (!state.generating) renderSession(getActiveSession(false));
               renderContextPills();
           };
           es.on(et.CHAT_CHANGED || 'chat_changed', showCurrentChat);

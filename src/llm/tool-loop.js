@@ -179,12 +179,6 @@ export async function runToolRounds({
         const bar = document.getElementById('scp-thinking-bar');
         if (bar) bar.style.display = 'flex';
 
-        for (const eh of extraHistory) {
-            const tempMsg = { id: `tc_hist_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`, role: eh.role, content: eh.content, timestamp: Date.now(), _tcTemp: true };
-            if (eh.signature) tempMsg.signature = eh.signature;
-            session.messages.push(tempMsg);
-        }
-
         onRoundStart();
         const cursor2 = (contentEl && typeof document !== 'undefined' && typeof document.createElement === 'function')
             ? Object.assign(document.createElement('span'), { className: 'scp-stream-cursor' })
@@ -192,7 +186,11 @@ export async function runToolRounds({
 
         const tempSession = {
             ...session,
-            messages: session.messages.filter(m => m.id !== excludeMsgId)
+            // Only in this request: in the real session they could be shown or saved.
+            messages: [
+                ...session.messages.filter(m => m.id !== excludeMsgId),
+                ...extraHistory.map((turn, i) => ({ ...turn, id: `tc_hist_${i}`, timestamp: Date.now() })),
+            ],
         };
 
         let nextResult;
@@ -211,7 +209,6 @@ export async function runToolRounds({
             });
         } finally {
             liveRender.flush();
-            session.messages = session.messages.filter(m => !m._tcTemp);
             cursor2?.remove();
         }
 
