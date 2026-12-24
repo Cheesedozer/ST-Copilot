@@ -772,4 +772,4 @@ export function buildToolCallsSystemBlock() {
         .replace('{{tool_call_format}}', TOOL_CALL_FORMAT_BLOCK);
 
     return '\n\n' + _ensureWrapped(finalPrompt, 'tool_calls_system');
-}
+}

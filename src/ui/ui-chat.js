@@ -2236,4 +2236,4 @@ export function setupSearchHotkey() {
         else openSearch();
     };
     document.addEventListener('keydown', _searchHotkeyHandler, true);
-}
+}
