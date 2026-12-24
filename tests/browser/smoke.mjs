@@ -78,8 +78,15 @@ try {
     const requests = [];
     await page.route('**/api/backends/chat-completions/generate', async route => {
         requests.push(route.request().postDataJSON());
-        const content = replies.shift() ?? 'OK';
-        await route.fulfill({ json: { choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }] } });
+        const { content, finish = 'stop', hang = false } = [replies.shift() ?? 'OK'].map(r => typeof r === 'string' ? { content: r } : r)[0];
+        if (hang) return; // never answers, until the page aborts the request
+        if (requests.at(-1).stream) {
+            const chunk = choice => `data: ${JSON.stringify({ choices: [{ index: 0, ...choice }] })}\n\n`;
+            const parts = content.match(/[\s\S]{1,7}/g).map(text => chunk({ delta: { content: text } }));
+            await route.fulfill({ contentType: 'text/event-stream', body: `${parts.join('')}${chunk({ delta: {}, finish_reason: finish })}data: [DONE]\n\n` });
+            return;
+        }
+        await route.fulfill({ json: { choices: [{ message: { role: 'assistant', content }, finish_reason: finish }] } });
     });
 
     let shot = 0;
@@ -208,6 +215,43 @@ try {
         replies.push('Another take.');
         await click('#scp-regen-btn');
         await lastReply.getByText('Another take.').waitFor();
+    });
+
+    const setStreaming = mode => ctx((c, value) => {
+        Object.entries(c.extensionSettings).find(([k]) => /copilot/i.test(k))[1].forceStreaming = value;
+    }, mode);
+
+    await step('streams a reply, with thinking and a tool round', async () => {
+        await setStreaming('on');
+        await ask('Stream please', '<think>Let me look.</think>Checking.\n```tool_call\n{"name":"get_chat_stats","input":{}}\n```', 'Streamed **answer**.');
+        assert.equal(requests.at(-1).stream, true);
+        assert.match(await lastReply.locator('.scp-msg-content').innerHTML(), /Checking\.[\s\S]*Streamed <strong>answer<\/strong>/);
+        assert.match(await lastReply.locator('.scp-reasoning-content').innerHTML(), /Let me look/);
+        assert.equal(await page.locator('.scp-stream-cursor').count(), 0);
+    });
+
+    await step('continues a reply that was cut off', async () => {
+        await ask('Write a lot', { content: 'The first half', finish: 'length' });
+        replies.push(' and the second half.');
+        await lastReply.locator('.scp-cutoff-btn').first().evaluate(el => el.click());
+        await lastReply.getByText('The first half and the second half.').waitFor();
+        assert.equal(await lastReply.locator('.scp-cutoff-banner').count(), 0);
+    });
+
+    await step('regenerates while streaming, and goes back when stopped', async () => {
+        replies.push('Streamed swipe.');
+        await lastReply.locator('.scp-swipe-next').evaluate(el => el.click());
+        await lastReply.getByText('Streamed swipe.').waitFor();
+        await page.waitForFunction(() => getComputedStyle(document.getElementById('scp-thinking-bar')).display === 'none');
+        const count = await page.locator('#scp-messages .scp-msg').count();
+        replies.push({ hang: true });
+        await lastReply.locator('.scp-swipe-next').evaluate(el => el.click());
+        await page.waitForFunction(() => getComputedStyle(document.getElementById('scp-thinking-bar')).display !== 'none');
+        await page.waitForTimeout(500);
+        await click('#scp-stop-btn');
+        await lastReply.getByText('Streamed swipe.').waitFor();
+        assert.equal(await page.locator('#scp-messages .scp-msg').count(), count);
+        await setStreaming('off');
     });
 
     await step('leaves other requests alone while generating', async () => {

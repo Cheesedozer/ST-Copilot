@@ -1,11 +1,11 @@
 import { renderMarkdown, postProcessHTMLBlocks, extractToolCallPlaceholders } from './markdown.js';
 import { updateMsgCount } from './token-meter.js';
-import { scrollToBottom, smartScrollToBottom } from './scroll.js';
+import { scrollToBottom } from './scroll.js';
 import { I, THEME_PRESETS } from '../constants.js';
 import { state } from '../state.js';
 import { getSettings, saveSettings, getCurrentSession, getActiveSession, saveSessionsToMetadata, deleteMsg, truncateAfter, truncateFrom, expandMacros, getEffectiveSettings, initChatBucket, isBucketForCurrentChat, isActiveSessionPinned, isMessageStarred, toggleStarMessage } from '../session.js';
 import { _dbgAdd } from '../utils/util-debug.js';
-import { escHtml, autoResize, showCustomDialog, copyText, createRenderThrottle } from '../utils/util-dom.js';
+import { escHtml, autoResize, showCustomDialog, copyText } from '../utils/util-dom.js';
 import { getCharInfo } from '../utils/util-st.js';
 
 import { parseLBChangesFromText, stripLBChangesBlock, clearLastActiveEntries } from '../features/feature-lorebook-engine.js';
@@ -20,14 +20,14 @@ import { parsePresetChangesFromText, stripPresetChangesBlock } from '../features
 import { renderPresetProposalCard, renderPresetResultCard } from '../features/feature-preset-ui.js';
 import { renderChatProposalCard } from '../features/feature-chatedit-ui.js';
 import { stripMemoryBlock } from '../features/feature-memory.js';
-import { parseToolCallsFromText, getEnabledTools } from '../features/feature-tools-engine.js';
+import { parseToolCallsFromText } from '../features/feature-tools-engine.js';
 import { postProcessToolCalls } from '../features/feature-tools-ui.js';
 import { recordStat, SM } from '../features/feature-stats.js';
 import { _renderAttachmentPreviews, _openImageLightbox, _openTextLightbox } from '../features/feature-attachments.js';
 import { shouldUseUnifiedChangesetCard, renderUnifiedChangesetCard } from './changeset-ui.js';
 
 import { applyCustomTheme, bringWindowToFront } from './ui-window.js';
-import { closeFavoritesPanel, playCompletionSound, renderFavoritesPanel, renderQuickPromptsBar } from './ui-widgets.js';
+import { closeFavoritesPanel, renderFavoritesPanel, renderQuickPromptsBar } from './ui-widgets.js';
 import { autoLoadBoundProfile, updateSessionOverrideIndicator } from './ui-settings.js';
 import { refreshAltGreetingsPickers } from '../features/feature-character-ui.js';
 import { renderLBHistoryContent } from './message-history.js';
@@ -428,7 +428,7 @@ export function createMsgEl(msg, onCopy, onEdit, onDelete, onRegen) {
                 }
             } else {
                 _dbgAdd('SWIPE_REGEN_TRIGGERED', { msgId: msg.id });
-                _runSwipeRegen(session, msg.id, wrap);
+                apiMod.regenerateSwipe(session, msg.id, wrap);
             }
         });
 
@@ -518,228 +518,6 @@ export function updateSwipeBar(msgEl, session, msgId) {
     if (nextBtn) nextBtn.disabled = state.generating;
     if (counter) counter.innerHTML = `<span>${cur}</span>/${total}`;
     bar.style.display = '';
-}
-
-export async function _runSwipeRegen(session, msgId, wrapEl) {
-    if (state.generating) return;
-    const msgData = session.messages.find(m => m.id === msgId);
-    if (!msgData) return;
-
-    if (!msgData.swipes) {
-        msgData.swipes = [{
-            content: msgData.content,
-            reasoning: msgData.reasoning || null,
-            reasoningMs: msgData.reasoningMs ?? null,
-            reasoningRounds: msgData.reasoningRounds || undefined,
-        }];
-        msgData.swipeIndex = 0;
-    }
-
-    state.generating = true;
-    state.activeToolCalls = [];
-    const settings = getEffectiveSettings();
-    setGeneratingState(true);
-
-    const body = wrapEl.querySelector('.scp-msg-body');
-    if (body) {
-        body.classList.remove('scp-swipe-anim-right', 'scp-swipe-anim-left');
-        body.classList.add('scp-swipe-anim-out-left');
-        await new Promise(r => setTimeout(r, 150));
-    }
-
-    const placeholderContent = '';
-    msgData.swipes.push({ content: placeholderContent, reasoning: null, reasoningMs: null });
-    msgData.swipeIndex = msgData.swipes.length - 1;
-    msgData.content = placeholderContent;
-    msgData.reasoning = null;
-    msgData.reasoningMs = null;
-    msgData.reasoningRounds = undefined;
-    saveSessionsToMetadata();
-
-    updateSwipeBar(wrapEl, session, msgId);
-
-    let streamContentEl = wrapEl.querySelector('.scp-msg-content');
-    if (streamContentEl) streamContentEl.innerHTML = '';
-    let rBlock = wrapEl.querySelector('.scp-reasoning-block');
-    if (!rBlock && body) {
-        rBlock = document.createElement('details');
-        rBlock.className = 'scp-reasoning-block';
-        rBlock.style.display = 'none';
-        rBlock.innerHTML = `<summary class="scp-reasoning-summary">Thinking…</summary><div class="scp-reasoning-content"></div>`;
-        body.insertBefore(rBlock, streamContentEl || body.firstChild);
-    } else if (rBlock) {
-        rBlock.style.display = 'none';
-    }
-    const rSummaryEl = rBlock?.querySelector('.scp-reasoning-summary') || null;
-    const rContentEl = rBlock?.querySelector('.scp-reasoning-content') || null;
-    
-    wrapEl.querySelectorAll('.scp-lb-proposal-card').forEach(c => c.remove());
-    wrapEl.querySelectorAll('.scp-msg-hist-wrap').forEach(c => c.remove());
-
-    if (body) {
-        body.classList.remove('scp-swipe-anim-out-left');
-        void body.offsetWidth;
-        body.classList.add('scp-swipe-anim-right');
-    }
-
-    let cursorEl = null;
-    const liveRender = createRenderThrottle();
-    const cleanupCursor = () => { liveRender.flush(); if (cursorEl?.parentNode) cursorEl.remove(); cursorEl = null; };
-
-    const onChunk = (text, reasoning, reasoningMs, reasoningDone) => {
-        if (!cursorEl) {
-            cursorEl = document.createElement('span');
-            cursorEl.className = 'scp-stream-cursor';
-            const bar = document.getElementById('scp-thinking-bar');
-            if (bar) bar.style.display = 'flex';
-        }
-        liveRender.schedule(() => renderSwipeChunk(text, reasoning, reasoningMs, reasoningDone));
-    };
-
-    const renderSwipeChunk = (text, reasoning, reasoningMs, reasoningDone) => {
-        if (streamContentEl) {
-            let procReasoning = reasoning || '';
-            let procText = stripMemoryBlock(text);
-            let tcIndex = 0;
-            
-            if (procReasoning) {
-                const resR = extractToolCallPlaceholders(procReasoning, tcIndex);
-                procReasoning = resR.text;
-                tcIndex = resR.nextIndex;
-            }
-            const resC = extractToolCallPlaceholders(procText, tcIndex);
-            procText = resC.text;
-
-            const dispObj = getDisplayContent(procText, settings, { streaming: true });
-            const mergedReasoning = dispObj.reasoning
-                ? (procReasoning ? `${procReasoning}\n\n${dispObj.reasoning}` : dispObj.reasoning)
-                : procReasoning;
-
-            if (mergedReasoning && rBlock && rContentEl) {
-                rBlock.style.display = '';
-                rContentEl.innerHTML = renderMarkdown(mergedReasoning);
-                postProcessHTMLBlocks(rContentEl);
-                if (rSummaryEl) {
-                    const isDone = reasoningDone || (!!dispObj.content && !reasoning);
-                    rSummaryEl.textContent = formatReasoningLabel(reasoningMs, 1, !isDone);
-                }
-            }
-
-            streamContentEl.innerHTML = renderMarkdown(dispObj.content);
-            if (dispObj.content && cursorEl) streamContentEl.appendChild(cursorEl);
-            postProcessHTMLBlocks(streamContentEl);
-
-            if (tcIndex > 0) {
-                const liveTCs = parseToolCallsFromText((reasoning || '') + '\n' + text);
-                const displayed = liveTCs.map((tc, i) => ({
-                    id: `live_${i}`, name: tc.name, input: tc.input, status: 'done', result: undefined
-                }));
-                postProcessToolCalls(wrapEl, displayed);
-            }
-        }
-        smartScrollToBottom();
-    };
-
-    try {
-        const tempSession = { ...session, messages: session.messages.filter(m => m.id !== msgId) };
-        if (!apiMod) throw new Error("API module not loaded");
-        
-        const builtMessages = await apiMod.assembleMessages(tempSession, settings, null);
-        const fullPromptText = builtMessages.map(m => m.content).join('\n');
-        const tokensIn = await apiMod.estimateTokens(fullPromptText);
-
-        let result = await apiMod.callGenerate(tempSession, settings, null, onChunk);
-        cleanupCursor();
-
-        let hitMaxTokens = !!result?.isMaxTokens;
-        let cutoffInThinking = !String(result?.text || '').trim() && !!String(result?.reasoning || '').trim();
-
-        // A regenerated reply may call tools too; run them like a normal send does.
-        if (result !== null && getEnabledTools().length > 0) {
-            const loop = await apiMod.runToolRounds({
-                session, settings, firstResult: result, excludeMsgId: msgId,
-                msgEl: wrapEl, contentEl: streamContentEl,
-                reasoningBlockEl: rBlock, reasoningSummaryEl: rSummaryEl, reasoningContentEl: rContentEl,
-                liveRender,
-            });
-            result = loop.result;
-            cutoffInThinking = loop.cutoffInThinking;
-            if (loop.rounds > 0) hitMaxTokens = loop.hitMaxTokens;
-        }
-
-        if (result === null) {
-            msgData.swipes.pop();
-            msgData.swipeIndex = msgData.swipes.length - 1;
-            const prev = msgData.swipes[msgData.swipeIndex];
-            msgData.content = prev?.content || '';
-            msgData.reasoning = prev?.reasoning || null;
-            msgData.reasoningMs = prev?.reasoningMs ?? null;
-            msgData.reasoningRounds = prev?.reasoningRounds || undefined;
-            msgData.signature = prev?.signature || undefined;
-            msgData.cutoffReason = prev?.cutoffReason || null;
-            saveSessionsToMetadata();
-            _renderMsgBodyContent(wrapEl, msgData);
-            updateSwipeBar(wrapEl, session, msgId);
-            return;
-        }
-
-        const { text: rawText, reasoning: fullReasoning, reasoningMs: fullReasoningMs, reasoningRounds, signature: regenSig } = result;
-        const fullText = rawText;
-        const regenCutoff = (cutoffInThinking || (!fullText.trim() && !!fullReasoning?.trim()))
-            ? 'thinking'
-            : (hitMaxTokens ? 'max_tokens' : null);
-
-        msgData.swipes[msgData.swipeIndex] = {
-            content: fullText,
-            reasoning: fullReasoning || null,
-            reasoningMs: fullReasoningMs ?? null,
-            reasoningRounds: reasoningRounds || undefined,
-            signature: regenSig || undefined,
-            cutoffReason: regenCutoff,
-        };
-        msgData.content = fullText;
-        msgData.reasoning = fullReasoning || null;
-        msgData.reasoningMs = fullReasoningMs ?? null;
-        msgData.reasoningRounds = reasoningRounds || undefined;
-        msgData.signature = regenSig || undefined;
-        msgData.cutoffReason = regenCutoff;
-        if (state.activeToolCalls.length) {
-            apiMod.cacheFullToolCalls?.(msgData.id, state.activeToolCalls);
-            msgData.toolCalls = apiMod._compactToolCallsForStorage(state.activeToolCalls);
-        } else {
-            msgData.toolCalls = undefined;
-        }
-        state.activeToolCalls = [];
-        saveSessionsToMetadata();
-
-        _renderMsgBodyContent(wrapEl, msgData);
-        updateSwipeBar(wrapEl, session, msgId);
-
-        if (tokensIn > 0) recordStat(SM.tokIn, tokensIn);
-        const tokensOut = await apiMod.estimateTokens(fullText);
-        if (tokensOut > 0) recordStat(SM.tokOut, tokensOut);
-        recordStat(SM.regen);
-        updateMsgCount(session);
-        playCompletionSound();
-
-    } catch(err) {
-        cleanupCursor();
-        msgData.swipes.pop();
-        msgData.swipeIndex = msgData.swipes.length - 1;
-        const prev = msgData.swipes[msgData.swipeIndex];
-        msgData.content = prev?.content || '';
-        msgData.reasoning = prev?.reasoning || null;
-        msgData.reasoningMs = prev?.reasoningMs ?? null;
-        msgData.reasoningRounds = prev?.reasoningRounds || undefined;
-        saveSessionsToMetadata();
-        _renderMsgBodyContent(wrapEl, msgData);
-        updateSwipeBar(wrapEl, session, msgId);
-
-        if (!state.abortController?.signal?.aborted && err?.message !== 'userStopped') showGenerationError(err);
-    } finally {
-        state.generating = false;
-        setGeneratingState(false);
-    }
 }
 
 export function _refreshSwipeBars(session) {
@@ -962,7 +740,7 @@ export async function handleMessageRegen(wrapEl, msg) {
             updateMsgCount(session);
         }
         recordStat(SM.regen);
-        _runSwipeRegen(session, msg.id, wrapEl);
+        apiMod.regenerateSwipe(session, msg.id, wrapEl);
     }
 }
 

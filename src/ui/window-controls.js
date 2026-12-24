@@ -5,7 +5,7 @@ import { getSettings, getCurrentSession, truncateAfter, saveSettings, getEffecti
 import { openSettingsPanel, syncOverlayUI } from './ui-settings.js';
 import { closeSessionPanel, bindSessionControls } from './session-dropdown.js';
 import { removeMsgElAfter, closeSearch, openSearch, openChatPicker, navigateSearch, toggleSearchWholeWord, performSearch, setupDepthClickEdit } from './ui-chat.js';
-import { runGenerate } from '../llm/tool-loop.js';
+import { runGenerate } from '../llm/generate.js';
 import { openLorebookManager } from '../features/feature-lorebook-ui.js';
 import { openCharacterManager } from '../features/feature-character-manager-ui.js';
 import { openFavoritesPanel, closeFavoritesPanel, renderQuickPromptsBar, openInspector, _lastInspectorMessages } from './ui-widgets.js';

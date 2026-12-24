@@ -21884,7 +21884,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
                   }
               } else {
                   _dbgAdd('SWIPE_REGEN_TRIGGERED', { msgId: msg.id });
-                  _runSwipeRegen(session, msg.id, wrap);
+                  apiMod.regenerateSwipe(session, msg.id, wrap);
               }
           });
 
@@ -21974,228 +21974,6 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
       if (nextBtn) nextBtn.disabled = state.generating;
       if (counter) counter.innerHTML = `<span>${cur}</span>/${total}`;
       bar.style.display = '';
-  }
-
-  async function _runSwipeRegen(session, msgId, wrapEl) {
-      if (state.generating) return;
-      const msgData = session.messages.find(m => m.id === msgId);
-      if (!msgData) return;
-
-      if (!msgData.swipes) {
-          msgData.swipes = [{
-              content: msgData.content,
-              reasoning: msgData.reasoning || null,
-              reasoningMs: msgData.reasoningMs ?? null,
-              reasoningRounds: msgData.reasoningRounds || undefined,
-          }];
-          msgData.swipeIndex = 0;
-      }
-
-      state.generating = true;
-      state.activeToolCalls = [];
-      const settings = getEffectiveSettings();
-      setGeneratingState(true);
-
-      const body = wrapEl.querySelector('.scp-msg-body');
-      if (body) {
-          body.classList.remove('scp-swipe-anim-right', 'scp-swipe-anim-left');
-          body.classList.add('scp-swipe-anim-out-left');
-          await new Promise(r => setTimeout(r, 150));
-      }
-
-      const placeholderContent = '';
-      msgData.swipes.push({ content: placeholderContent, reasoning: null, reasoningMs: null });
-      msgData.swipeIndex = msgData.swipes.length - 1;
-      msgData.content = placeholderContent;
-      msgData.reasoning = null;
-      msgData.reasoningMs = null;
-      msgData.reasoningRounds = undefined;
-      saveSessionsToMetadata();
-
-      updateSwipeBar(wrapEl, session, msgId);
-
-      let streamContentEl = wrapEl.querySelector('.scp-msg-content');
-      if (streamContentEl) streamContentEl.innerHTML = '';
-      let rBlock = wrapEl.querySelector('.scp-reasoning-block');
-      if (!rBlock && body) {
-          rBlock = document.createElement('details');
-          rBlock.className = 'scp-reasoning-block';
-          rBlock.style.display = 'none';
-          rBlock.innerHTML = `<summary class="scp-reasoning-summary">Thinking…</summary><div class="scp-reasoning-content"></div>`;
-          body.insertBefore(rBlock, streamContentEl || body.firstChild);
-      } else if (rBlock) {
-          rBlock.style.display = 'none';
-      }
-      const rSummaryEl = rBlock?.querySelector('.scp-reasoning-summary') || null;
-      const rContentEl = rBlock?.querySelector('.scp-reasoning-content') || null;
-      
-      wrapEl.querySelectorAll('.scp-lb-proposal-card').forEach(c => c.remove());
-      wrapEl.querySelectorAll('.scp-msg-hist-wrap').forEach(c => c.remove());
-
-      if (body) {
-          body.classList.remove('scp-swipe-anim-out-left');
-          void body.offsetWidth;
-          body.classList.add('scp-swipe-anim-right');
-      }
-
-      let cursorEl = null;
-      const liveRender = createRenderThrottle();
-      const cleanupCursor = () => { liveRender.flush(); if (cursorEl?.parentNode) cursorEl.remove(); cursorEl = null; };
-
-      const onChunk = (text, reasoning, reasoningMs, reasoningDone) => {
-          if (!cursorEl) {
-              cursorEl = document.createElement('span');
-              cursorEl.className = 'scp-stream-cursor';
-              const bar = document.getElementById('scp-thinking-bar');
-              if (bar) bar.style.display = 'flex';
-          }
-          liveRender.schedule(() => renderSwipeChunk(text, reasoning, reasoningMs, reasoningDone));
-      };
-
-      const renderSwipeChunk = (text, reasoning, reasoningMs, reasoningDone) => {
-          if (streamContentEl) {
-              let procReasoning = reasoning || '';
-              let procText = stripMemoryBlock(text);
-              let tcIndex = 0;
-              
-              if (procReasoning) {
-                  const resR = extractToolCallPlaceholders(procReasoning, tcIndex);
-                  procReasoning = resR.text;
-                  tcIndex = resR.nextIndex;
-              }
-              const resC = extractToolCallPlaceholders(procText, tcIndex);
-              procText = resC.text;
-
-              const dispObj = getDisplayContent(procText, settings, { streaming: true });
-              const mergedReasoning = dispObj.reasoning
-                  ? (procReasoning ? `${procReasoning}\n\n${dispObj.reasoning}` : dispObj.reasoning)
-                  : procReasoning;
-
-              if (mergedReasoning && rBlock && rContentEl) {
-                  rBlock.style.display = '';
-                  rContentEl.innerHTML = renderMarkdown(mergedReasoning);
-                  postProcessHTMLBlocks(rContentEl);
-                  if (rSummaryEl) {
-                      const isDone = reasoningDone || (!!dispObj.content && !reasoning);
-                      rSummaryEl.textContent = formatReasoningLabel(reasoningMs, 1, !isDone);
-                  }
-              }
-
-              streamContentEl.innerHTML = renderMarkdown(dispObj.content);
-              if (dispObj.content && cursorEl) streamContentEl.appendChild(cursorEl);
-              postProcessHTMLBlocks(streamContentEl);
-
-              if (tcIndex > 0) {
-                  const liveTCs = parseToolCallsFromText((reasoning || '') + '\n' + text);
-                  const displayed = liveTCs.map((tc, i) => ({
-                      id: `live_${i}`, name: tc.name, input: tc.input, status: 'done', result: undefined
-                  }));
-                  postProcessToolCalls(wrapEl, displayed);
-              }
-          }
-          smartScrollToBottom();
-      };
-
-      try {
-          const tempSession = { ...session, messages: session.messages.filter(m => m.id !== msgId) };
-          if (!apiMod) throw new Error("API module not loaded");
-          
-          const builtMessages = await apiMod.assembleMessages(tempSession, settings, null);
-          const fullPromptText = builtMessages.map(m => m.content).join('\n');
-          const tokensIn = await apiMod.estimateTokens(fullPromptText);
-
-          let result = await apiMod.callGenerate(tempSession, settings, null, onChunk);
-          cleanupCursor();
-
-          let hitMaxTokens = !!result?.isMaxTokens;
-          let cutoffInThinking = !String(result?.text || '').trim() && !!String(result?.reasoning || '').trim();
-
-          // A regenerated reply may call tools too; run them like a normal send does.
-          if (result !== null && getEnabledTools().length > 0) {
-              const loop = await apiMod.runToolRounds({
-                  session, settings, firstResult: result, excludeMsgId: msgId,
-                  msgEl: wrapEl, contentEl: streamContentEl,
-                  reasoningBlockEl: rBlock, reasoningSummaryEl: rSummaryEl, reasoningContentEl: rContentEl,
-                  liveRender,
-              });
-              result = loop.result;
-              cutoffInThinking = loop.cutoffInThinking;
-              if (loop.rounds > 0) hitMaxTokens = loop.hitMaxTokens;
-          }
-
-          if (result === null) {
-              msgData.swipes.pop();
-              msgData.swipeIndex = msgData.swipes.length - 1;
-              const prev = msgData.swipes[msgData.swipeIndex];
-              msgData.content = prev?.content || '';
-              msgData.reasoning = prev?.reasoning || null;
-              msgData.reasoningMs = prev?.reasoningMs ?? null;
-              msgData.reasoningRounds = prev?.reasoningRounds || undefined;
-              msgData.signature = prev?.signature || undefined;
-              msgData.cutoffReason = prev?.cutoffReason || null;
-              saveSessionsToMetadata();
-              _renderMsgBodyContent(wrapEl, msgData);
-              updateSwipeBar(wrapEl, session, msgId);
-              return;
-          }
-
-          const { text: rawText, reasoning: fullReasoning, reasoningMs: fullReasoningMs, reasoningRounds, signature: regenSig } = result;
-          const fullText = rawText;
-          const regenCutoff = (cutoffInThinking || (!fullText.trim() && !!fullReasoning?.trim()))
-              ? 'thinking'
-              : (hitMaxTokens ? 'max_tokens' : null);
-
-          msgData.swipes[msgData.swipeIndex] = {
-              content: fullText,
-              reasoning: fullReasoning || null,
-              reasoningMs: fullReasoningMs ?? null,
-              reasoningRounds: reasoningRounds || undefined,
-              signature: regenSig || undefined,
-              cutoffReason: regenCutoff,
-          };
-          msgData.content = fullText;
-          msgData.reasoning = fullReasoning || null;
-          msgData.reasoningMs = fullReasoningMs ?? null;
-          msgData.reasoningRounds = reasoningRounds || undefined;
-          msgData.signature = regenSig || undefined;
-          msgData.cutoffReason = regenCutoff;
-          if (state.activeToolCalls.length) {
-              apiMod.cacheFullToolCalls?.(msgData.id, state.activeToolCalls);
-              msgData.toolCalls = apiMod._compactToolCallsForStorage(state.activeToolCalls);
-          } else {
-              msgData.toolCalls = undefined;
-          }
-          state.activeToolCalls = [];
-          saveSessionsToMetadata();
-
-          _renderMsgBodyContent(wrapEl, msgData);
-          updateSwipeBar(wrapEl, session, msgId);
-
-          if (tokensIn > 0) recordStat(SM.tokIn, tokensIn);
-          const tokensOut = await apiMod.estimateTokens(fullText);
-          if (tokensOut > 0) recordStat(SM.tokOut, tokensOut);
-          recordStat(SM.regen);
-          updateMsgCount(session);
-          playCompletionSound();
-
-      } catch(err) {
-          cleanupCursor();
-          msgData.swipes.pop();
-          msgData.swipeIndex = msgData.swipes.length - 1;
-          const prev = msgData.swipes[msgData.swipeIndex];
-          msgData.content = prev?.content || '';
-          msgData.reasoning = prev?.reasoning || null;
-          msgData.reasoningMs = prev?.reasoningMs ?? null;
-          msgData.reasoningRounds = prev?.reasoningRounds || undefined;
-          saveSessionsToMetadata();
-          _renderMsgBodyContent(wrapEl, msgData);
-          updateSwipeBar(wrapEl, session, msgId);
-
-          if (!state.abortController?.signal?.aborted && err?.message !== 'userStopped') showGenerationError(err);
-      } finally {
-          state.generating = false;
-          setGeneratingState(false);
-      }
   }
 
   function _refreshSwipeBars(session) {
@@ -22418,7 +22196,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
               updateMsgCount(session);
           }
           recordStat(SM.regen);
-          _runSwipeRegen(session, msg.id, wrapEl);
+          apiMod.regenerateSwipe(session, msg.id, wrapEl);
       }
   }
 
@@ -23188,7 +22966,6 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
     _refreshContinueBtns: _refreshContinueBtns,
     _refreshSwipeBars: _refreshSwipeBars,
     _renderMsgBodyContent: _renderMsgBodyContent,
-    _runSwipeRegen: _runSwipeRegen,
     _updateMsgTokenCount: _updateMsgTokenCount,
     _updatePickerCountEl: _updatePickerCountEl,
     appendMsgEl: appendMsgEl,
@@ -23578,6 +23355,84 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
       if (isMaxTokensReason(diag.finishReason)) return null; // handled by the Max Tokens warning
       if (diag.finishReason) return `The provider ended the reply with no text (finish reason ${diag.finishReason}).`;
       return null;
+  }
+
+  // Draws a reply while it is being generated. Shared by new replies, continuations,
+  // regenerated swipes and tool rounds.
+
+
+  /** Finds the reasoning box of a message, adding a hidden one if there is none. */
+  function ensureReasoningBlock(msgEl, contentEl) {
+      let block = msgEl.querySelector('.scp-reasoning-block');
+      const body = msgEl.querySelector('.scp-msg-body');
+      if (!block && body) {
+          block = document.createElement('details');
+          block.className = 'scp-reasoning-block';
+          block.style.display = 'none';
+          block.innerHTML = '<summary class="scp-reasoning-summary">Thinking…</summary><div class="scp-reasoning-content"></div>';
+          body.insertBefore(block, contentEl || body.firstChild);
+      }
+      return {
+          reasoningBlockEl: block,
+          reasoningSummaryEl: block?.querySelector('.scp-reasoning-summary') || null,
+          reasoningContentEl: block?.querySelector('.scp-reasoning-content') || null,
+      };
+  }
+
+  /** Creates the blinking stream cursor and shows the "thinking" bar. */
+  function startStreamCursor() {
+      const bar = document.getElementById('scp-thinking-bar');
+      if (bar) bar.style.display = 'flex';
+      return Object.assign(document.createElement('span'), { className: 'scp-stream-cursor' });
+  }
+
+  /** Tool calls found so far in a streaming reply, using the real entries where they already ran. */
+  function streamingToolCalls(rawText, status = 'running') {
+      return parseToolCallsFromText(rawText).map((tc, i) => state.activeToolCalls[i] || {
+          id: `live_${i}`, name: tc.name, input: tc.input, status, result: undefined,
+      });
+  }
+
+  /**
+   * @param {object} els msgEl, contentEl and the elements from ensureReasoningBlock()
+   * @param {object} reply
+   * @param {string} reply.text
+   * @param {string|null} reply.reasoning
+   * @param {object} reply.settings
+   * @param {(shown: { content: string, reasoning: string|null }) => string} reply.reasoningLabel
+   *   shown.reasoning is only the thinking found in <think> tags inside the text
+   * @param {(foundInText: boolean) => object[]|null} reply.toolCalls
+   * @param {HTMLElement|null} [reply.cursorEl]
+   */
+  function renderLiveReply({ msgEl, contentEl, reasoningBlockEl, reasoningSummaryEl, reasoningContentEl }, {
+      text, reasoning, settings, reasoningLabel, toolCalls, cursorEl = null,
+  }) {
+      let tcIndex = 0;
+      const withPlaceholders = raw => {
+          const res = extractToolCallPlaceholders(raw, tcIndex);
+          tcIndex = res.nextIndex;
+          return res.text;
+      };
+      const structured = reasoning ? withPlaceholders(reasoning) : '';
+      // Inline <think> tags (also unclosed ones) stream into the reasoning box instead of the reply.
+      const shown = getDisplayContent(withPlaceholders(stripMemoryBlock(text)), settings, { streaming: true });
+      const allReasoning = [structured, shown.reasoning].filter(Boolean).join('\n\n');
+
+      if (allReasoning && reasoningBlockEl && reasoningContentEl) {
+          reasoningBlockEl.style.display = '';
+          reasoningContentEl.innerHTML = renderMarkdown(allReasoning);
+          postProcessHTMLBlocks(reasoningContentEl);
+          if (reasoningSummaryEl) reasoningSummaryEl.textContent = reasoningLabel(shown);
+      }
+
+      if (contentEl) {
+          contentEl.innerHTML = renderMarkdown(shown.content);
+          if (shown.content && cursorEl) contentEl.appendChild(cursorEl);
+          postProcessHTMLBlocks(contentEl);
+          const calls = toolCalls(tcIndex > 0);
+          if (calls) postProcessToolCalls(msgEl, calls);
+      }
+      smartScrollToBottom();
   }
 
   // Observes and adjusts Copilot's own generation requests, and nobody else's.
@@ -24232,7 +24087,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
       return withDiag({ text: text.trim(), reasoning, reasoningMs: finalReasoningMs, signature, isMaxTokens });
   }
 
-  // Multi-step tool-call orchestration, normal generation, and continuation loops.
+  // Runs the tool calls in a reply, and builds the request that continues a cut-off reply.
 
 
   // Tool results are only shown in the UI after the turn (they are not resent to the model), so
@@ -24329,44 +24184,17 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
               combinedReasoning = combinedReasoning ? combinedReasoning + '\n\n' + tempReasoning : tempReasoning;
           }
 
-          let procReasoning = combinedReasoning;
-          let procText = stripMemoryBlock(combinedText);
-          let tcIndex = 0;
-
-          if (procReasoning) {
-              const resR = extractToolCallPlaceholders(procReasoning, tcIndex);
-              procReasoning = resR.text;
-              tcIndex = resR.nextIndex;
-          }
-          const resC = extractToolCallPlaceholders(procText, tcIndex);
-          procText = resC.text;
-
-          const dispObj = getDisplayContent(procText, settings, { streaming: true });
-          const mergedReasoning = dispObj.reasoning
-              ? (procReasoning ? `${procReasoning}\n\n${dispObj.reasoning}` : dispObj.reasoning)
-              : procReasoning;
-
-          if (mergedReasoning && reasoningBlockEl && reasoningContentEl) {
-              reasoningBlockEl.style.display = '';
-              reasoningContentEl.innerHTML = renderMarkdown(mergedReasoning);
-              postProcessHTMLBlocks(reasoningContentEl);
-              if (reasoningSummaryEl) {
-                  const baseMs = typeof existingReasoningMs === 'number' ? existingReasoningMs : 0;
-                  const liveMs = (typeof tempReasoningMs === 'number'
-                      ? baseMs + totalReasoningMs + tempReasoningMs
-                      : (hasAnyReasoningMs || baseMs > 0 ? baseMs + totalReasoningMs : null));
-                  const stepCount = activeStep || Math.max(1, existingStepsCount + reasoningRounds.length);
-                  const inProgress = !!tempReasoning && !tempReasoningDone;
-                  reasoningSummaryEl.textContent = formatReasoningLabel(liveMs, stepCount, inProgress);
-              }
-          }
-          contentEl.innerHTML = renderMarkdown(dispObj.content);
-          postProcessHTMLBlocks(contentEl);
-
-          if (state.activeToolCalls.length || tcIndex > 0) {
-              postProcessToolCalls(msgEl, state.activeToolCalls);
-          }
-          smartScrollToBottom();
+          renderLiveReply({ msgEl, contentEl, reasoningBlockEl, reasoningSummaryEl, reasoningContentEl }, {
+              text: combinedText, reasoning: combinedReasoning, settings,
+              reasoningLabel: () => {
+                  const ms = typeof tempReasoningMs === 'number'
+                      ? existingReasoningMs + totalReasoningMs + tempReasoningMs
+                      : (hasAnyReasoningMs || existingReasoningMs > 0 ? existingReasoningMs + totalReasoningMs : null);
+                  const steps = activeStep || Math.max(1, existingStepsCount + reasoningRounds.length);
+                  return formatReasoningLabel(ms, steps, !!tempReasoning && !tempReasoningDone);
+              },
+              toolCalls: found => found || state.activeToolCalls.length ? state.activeToolCalls : null,
+          });
       };
 
       for (let round = 0; round < maxRounds; round++) {
@@ -24530,335 +24358,6 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
       return { result, hitMaxTokens, cutoffInThinking, rounds };
   }
 
-  async function runGenerate(session, userText, addUserMsg = true, processedAtts = null) {
-      if (state.generating) return;
-      state.generating = true;
-      state.activeToolCalls = [];
-      const settings = getEffectiveSettings();
-      setGeneratingState(true);
-
-      let streamMsgId = null;
-      let streamMsgEl = null;
-      let streamContentEl = null;
-      let streamReasoningBlockEl = null;
-      let streamReasoningSummaryEl = null;
-      let streamReasoningContentEl = null;
-      let cursorEl = null;
-      let isStreaming = false;
-      let streamAccumText = '';
-      let streamAccumReasoning = null;
-
-      const liveRender = createRenderThrottle();
-      let lastReasoningMs = null;
-      let tagThinkStartMs = null;
-      let tagThinkFinalMs = null;
-      const cleanupCursor = () => {
-          liveRender.flush();
-          if (cursorEl && cursorEl.parentNode) cursorEl.remove();
-          cursorEl = null;
-      };
-
-      const onChunk = (text, reasoning, reasoningMs, reasoningDone) => {
-          isStreaming = true;
-          if (typeof reasoningMs === 'number') lastReasoningMs = reasoningMs;
-          streamAccumText = text;
-          streamAccumReasoning = reasoning;
-
-          if (!streamMsgId) {
-              const placeholder = { id: `msg_${Date.now()}`, role: 'assistant', content: '', reasoning: null, reasoningMs: null, timestamp: Date.now() };
-              session.messages.push(placeholder);
-              streamMsgId = placeholder.id;
-
-              appendMsgEl(placeholder, true);
-
-              streamMsgEl = document.querySelector(`.scp-msg[data-id="${streamMsgId}"]`);
-              if (streamMsgEl) {
-                  const body = streamMsgEl.querySelector('.scp-msg-body');
-                  streamContentEl = streamMsgEl.querySelector('.scp-msg-content');
-
-                  streamReasoningBlockEl = document.createElement('details');
-                  streamReasoningBlockEl.className = 'scp-reasoning-block';
-                  streamReasoningBlockEl.style.display = 'none';
-                  streamReasoningSummaryEl = document.createElement('summary');
-                  streamReasoningSummaryEl.className = 'scp-reasoning-summary';
-                  streamReasoningSummaryEl.textContent = 'Thinking…';
-                  streamReasoningContentEl = document.createElement('div');
-                  streamReasoningContentEl.className = 'scp-reasoning-content';
-                  streamReasoningBlockEl.appendChild(streamReasoningSummaryEl);
-                  streamReasoningBlockEl.appendChild(streamReasoningContentEl);
-                  if (body) body.insertBefore(streamReasoningBlockEl, streamContentEl);
-
-                  cursorEl = document.createElement('span');
-                  cursorEl.className = 'scp-stream-cursor';
-
-                  const bar = document.getElementById('scp-thinking-bar');
-                  if (bar) bar.style.display = 'flex';
-              }
-          }
-
-          liveRender.schedule(() => renderStreamChunk(text, reasoning, reasoningMs, reasoningDone));
-      };
-
-      const renderStreamChunk = (text, reasoning, reasoningMs, reasoningDone) => {
-          if (streamContentEl) {
-              let procReasoning = reasoning || '';
-              let procText = stripMemoryBlock(text);
-
-              let tcIndex = 0;
-              if (procReasoning) {
-                  const resR = extractToolCallPlaceholders(procReasoning, tcIndex);
-                  procReasoning = resR.text;
-                  tcIndex = resR.nextIndex;
-              }
-              const resC = extractToolCallPlaceholders(procText, tcIndex);
-              procText = resC.text;
-
-              // Extract inline <think>/<thinking> tags (including unclosed streaming tags)
-              // so tag-based thinking streams into the reasoning box instead of the reply.
-              const dispObj = getDisplayContent(procText, settings, { streaming: true });
-              const mergedReasoning = dispObj.reasoning
-                  ? (procReasoning ? `${procReasoning}\n\n${dispObj.reasoning}` : dispObj.reasoning)
-                  : procReasoning;
-
-              if (dispObj.reasoning && !reasoning) {
-                  if (tagThinkStartMs === null) tagThinkStartMs = performance.now();
-                  if (dispObj.content.trim().length > 0 && tagThinkFinalMs === null) {
-                      tagThinkFinalMs = performance.now() - tagThinkStartMs;
-                  }
-              }
-
-              if (mergedReasoning && streamReasoningBlockEl) {
-                  streamReasoningBlockEl.style.display = '';
-                  streamReasoningContentEl.innerHTML = renderMarkdown(mergedReasoning);
-                  postProcessHTMLBlocks(streamReasoningContentEl);
-                  const effectiveMs = typeof reasoningMs === 'number'
-                      ? reasoningMs
-                      : (tagThinkFinalMs ?? (tagThinkStartMs !== null ? performance.now() - tagThinkStartMs : null));
-                  const isDone = reasoningDone || (!!dispObj.reasoning && !reasoning && tagThinkFinalMs !== null);
-                  streamReasoningSummaryEl.textContent = formatReasoningLabel(effectiveMs, 1, !isDone);
-              }
-
-              streamContentEl.innerHTML = renderMarkdown(dispObj.content);
-              if (dispObj.content && cursorEl) streamContentEl.appendChild(cursorEl);
-              postProcessHTMLBlocks(streamContentEl);
-
-              if (state.activeToolCalls.length || tcIndex > 0) {
-                  const liveTCs = parseToolCallsFromText((reasoning || '') + '\n' + text);
-                  const displayed = liveTCs.map((tc, i) => state.activeToolCalls[i] || {
-                      id: `live_${i}`, name: tc.name, input: tc.input, status: 'running', result: undefined
-                  });
-                  postProcessToolCalls(streamMsgEl, displayed);
-              }
-          }
-          smartScrollToBottom();
-      };
-
-      try {
-          if (addUserMsg && (userText || (processedAtts && processedAtts.length))) {
-              // An attached Chat Completion preset becomes the session's working copy (stored once
-              // on the session, not on the message). A newer attachment replaces the older one.
-              const atts = (processedAtts || []).map(a => {
-                  if (!a.presetPayload) return a;
-                  setSessionPreset(session, a.presetPayload);
-                  const { presetPayload: _payload, file: _file, ...rest } = a;
-                  return rest;
-              });
-              const msgObj = addMessage(session, 'user', userText, {
-                  attachments: atts
-              });
-              appendMsgEl(msgObj);
-              recordStat(SM.msg);
-          }
-
-          const fullMessages = await assembleMessages(session, settings, null);
-          const fullPromptText = fullMessages.map(m => m.content).join('\n');
-          const tokensIn = await estimateTokens(fullPromptText);
-
-          _dbgAdd('GEN_START', {
-              src: settings.connectionSource,
-              profile: settings.connectionProfileId || null,
-              maxTokens: settings.maxTokens,
-              streaming: settings.forceStreaming,
-              reasoningEffort: settings.reasoningEffort || 'follow_st',
-              ctxDepth: settings.contextDepth,
-              tokensIn
-          });
-
-          let result = await callGenerate(session, settings, null, onChunk);
-
-          cleanupCursor();
-          let hitMaxTokens = !!result?.isMaxTokens;
-
-          // Settle tag-based thinking timer if provider emitted inline <think> without structured reasoning.
-          if (result && result.reasoningMs == null && tagThinkStartMs !== null) {
-              result.reasoningMs = tagThinkFinalMs ?? (performance.now() - tagThinkStartMs);
-          }
-
-          // An empty reply is usually a provider block or an error SillyTavern swallowed while
-          // streaming; say which when the response tells us.
-          const warnIfEmpty = res => {
-              if (!res || res.text.trim() || res.reasoning?.trim()) return;
-              const why = explainEmptyReply(res.diag);
-              toastr.warning(why ? `⚠ The AI returned no text. ${why}` : '⚠ Generation failed: AI returned an empty response.', EXT_DISPLAY, { timeOut: why ? 30000 : 10000 });
-          };
-          warnIfEmpty(result);
-
-          let cutoffInThinking = !String(result?.text || '').trim() && !!String(result?.reasoning || '').trim();
-          if (result !== null && getEnabledTools().length > 0) {
-              const loop = await runToolRounds({
-                  session, settings, firstResult: result, excludeMsgId: streamMsgId,
-                  msgEl: streamMsgEl, contentEl: streamContentEl,
-                  reasoningBlockEl: streamReasoningBlockEl,
-                  reasoningSummaryEl: streamReasoningSummaryEl,
-                  reasoningContentEl: streamReasoningContentEl,
-                  liveRender, warnIfEmpty,
-                  onRoundStart: () => { isStreaming = false; streamAccumText = ''; },
-              });
-              result = loop.result;
-              cutoffInThinking = loop.cutoffInThinking;
-              if (loop.rounds > 0) hitMaxTokens = loop.hitMaxTokens;
-          }
-
-          if (result === null) {
-              if (streamMsgId && isStreaming && (streamAccumText || streamAccumReasoning)) {
-                  const msg = session.messages.find(m => m.id === streamMsgId);
-                  if (msg) {
-                      msg.content = streamAccumText || '';
-                      msg.reasoning = streamAccumReasoning || null;
-                      msg.reasoningMs = lastReasoningMs ?? null;
-                      msg.cutoffReason = streamAccumText ? 'aborted' : 'thinking';
-                      if (state.activeToolCalls.length) {
-                          cacheFullToolCalls(msg.id, state.activeToolCalls);
-                          msg.toolCalls = _compactToolCallsForStorage(state.activeToolCalls);
-                      }
-                      msg.swipes = [{
-                          content: msg.content,
-                          reasoning: msg.reasoning,
-                          reasoningMs: msg.reasoningMs,
-                          cutoffReason: msg.cutoffReason,
-                      }];
-                      msg.swipeIndex = 0;
-                      saveSessionsToMetadata();
-                      if (streamMsgEl) _renderMsgBodyContent(streamMsgEl, msg);
-                  }
-                  state.activeToolCalls = [];
-              } else if (streamMsgId) {
-                  const idx = session.messages.findIndex(m => m.id === streamMsgId);
-                  if (idx >= 0 && !session.messages[idx].content && !session.messages[idx].reasoning) {
-                      session.messages.splice(idx, 1);
-                      streamMsgEl?.remove();
-                      updateMsgCount(session);
-                  }
-              }
-              return;
-          }
-
-          const { text: rawFullText, reasoning: fullReasoning, reasoningMs: finalReasoningMs, reasoningRounds, signature: finalSig } = result;
-          processMemoryUpdates(rawFullText, streamMsgId);
-          const fullText = stripMemoryBlock(rawFullText);
-          const storedReasoningMs = typeof finalReasoningMs === 'number' ? finalReasoningMs : (lastReasoningMs ?? null);
-
-          // A reply (or final tool round) that thought but wrote nothing almost always ran out of
-          // Max Tokens while thinking. Record cutoffReason so the UI offers 1-click Continue.
-          const thoughtButNoAnswer = cutoffInThinking || (!fullText.trim() && !!fullReasoning?.trim());
-          const cutoffReason = thoughtButNoAnswer ? 'thinking' : (hitMaxTokens ? 'max_tokens' : null);
-
-          let savedMsg = null;
-          if (streamMsgId) {
-              const msg = session.messages.find(m => m.id === streamMsgId);
-              if (msg) {
-                  msg.content = fullText;
-                  msg.reasoning = fullReasoning || null;
-                  msg.reasoningMs = storedReasoningMs;
-                  msg.reasoningRounds = reasoningRounds || undefined;
-                  msg.signature = finalSig || undefined;
-                  msg.cutoffReason = cutoffReason;
-                  if (state.activeToolCalls.length) {
-                      cacheFullToolCalls(msg.id, state.activeToolCalls);
-                      msg.toolCalls = _compactToolCallsForStorage(state.activeToolCalls);
-                  } else {
-                      msg.toolCalls = undefined;
-                  }
-                  msg.swipes = [{
-                      content: fullText,
-                      reasoning: fullReasoning || null,
-                      reasoningMs: storedReasoningMs,
-                      reasoningRounds: reasoningRounds || undefined,
-                      signature: finalSig || undefined,
-                      cutoffReason,
-                  }];
-                  msg.swipeIndex = 0;
-                  savedMsg = msg;
-              }
-              saveSessionsToMetadata();
-              if (savedMsg && streamMsgEl) _renderMsgBodyContent(streamMsgEl, savedMsg);
-          } else {
-              const newMsg = addMessage(session, 'assistant', fullText, {
-                  reasoning: fullReasoning || null,
-                  reasoningMs: storedReasoningMs,
-                  reasoningRounds: reasoningRounds || undefined,
-                  signature: finalSig || undefined,
-                  cutoffReason,
-                  toolCalls: state.activeToolCalls.length ? _compactToolCallsForStorage(state.activeToolCalls) : undefined,
-              });
-              if (state.activeToolCalls.length) cacheFullToolCalls(newMsg.id, state.activeToolCalls);
-              newMsg.swipes = [{
-                  content: fullText,
-                  reasoning: fullReasoning || null,
-                  reasoningMs: storedReasoningMs,
-                  reasoningRounds: reasoningRounds || undefined,
-                  signature: finalSig || undefined,
-                  cutoffReason,
-              }];
-              newMsg.swipeIndex = 0;
-              savedMsg = newMsg;
-              saveSessionsToMetadata();
-              appendMsgEl(newMsg);
-          }
-
-          _refreshSwipeBars(session);
-          state.activeToolCalls = [];
-
-          if (hitMaxTokens || thoughtButNoAnswer) {
-              const limit = parseInt(settings.maxTokens) || 8200;
-              const why = thoughtButNoAnswer
-                  ? `The model stopped while thinking (Max Tokens: ${limit}). Use "Continue from here" on the message to pick up without re-running tools.`
-                  : `The reply was cut off at the Max Tokens limit (${limit}). Use "Continue from here" to finish it.`;
-              toastr.warning(why, EXT_DISPLAY, { timeOut: 14000 });
-              _dbgAdd('GEN_MAX_TOKENS', { limit, chars: fullText.length, hasReasoning: !!fullReasoning, cutoffReason, finishReasonSeen: hitMaxTokens });
-          }
-
-          if (tokensIn > 0) recordStat(SM.tokIn, tokensIn);
-          const tokensOut = await estimateTokens(fullText);
-          if (tokensOut > 0) recordStat(SM.tokOut, tokensOut);
-
-          playCompletionSound();
-          _dbgAdd('GEN_DONE', { chars: fullText?.length || 0, hasReasoning: !!fullReasoning, reasoningMs: storedReasoningMs, tokensOut, cutoffReason });
-
-      } catch (err) {
-          cleanupCursor();
-          if (state.abortController?.signal?.aborted || err?.message === 'userStopped') {
-              state.generating = false;
-              setGeneratingState(false);
-              return;
-          }
-
-          const inputEl = document.getElementById('scp-input');
-          if (inputEl && inputEl.value.trim() === '' && userText) {
-              inputEl.value = userText;
-          }
-
-          _dbgAdd('GEN_ERROR', { msg: err?.message || String(err), stack: err?.stack });
-          console.error(`[${EXT_DISPLAY}] Generation failed:`, err);
-
-          showGenerationError(err);
-      } finally {
-          state.generating = false;
-          setGeneratingState(false);
-          _refreshContinueBtns();
-      }
-  }
-
   function _joinContinuation(existing, continuation) {
       if (!continuation) return existing || '';
       if (!existing || !existing.trim()) return continuation;
@@ -24977,306 +24476,517 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
       return { tempSession: { ...session, messages: tempMsgs }, pendingPrompt: CONTINUE_TEXT_PROMPT, wasThinkingCutoff: false };
   }
 
+  // The three ways to get a reply: a new message, continuing a message, and regenerating one.
+
+
+  const isBlank = text => !String(text || '').trim();
+  const maxTokensOf = settings => parseInt(settings.maxTokens) || 8200;
+  const joinReasoning = (before, added) => before ? `${before}\n\n${added}` : added;
+
+  // ─── Shared steps ────────────────────────────────────────────────────────────
+
+  /** Throttles redraws and owns the cursor that marks where text is arriving. */
+  function _createStream(draw) {
+      const liveRender = createRenderThrottle();
+      let cursorEl = null;
+      return {
+          liveRender,
+          /** Schedules a redraw with the latest chunk. */
+          push(...chunk) {
+              if (!cursorEl && typeof document !== 'undefined' && typeof document.createElement === 'function') cursorEl = startStreamCursor();
+              liveRender.schedule(() => draw(cursorEl, ...chunk));
+          },
+          finish() {
+              liveRender.flush();
+              cursorEl?.remove();
+              cursorEl = null;
+          },
+      };
+  }
+
+  /** An empty reply is usually a provider block or an error the host swallowed while streaming. */
+  function _emptyReplyWarner(fallback) {
+      return res => {
+          if (!res || !isBlank(res.text) || !isBlank(res.reasoning)) return;
+          const why = explainEmptyReply(res.diag);
+          toastr.warning(why ? `⚠ The AI returned no text. ${why}` : fallback, EXT_DISPLAY, { timeOut: why ? 30000 : 10000 });
+      };
+  }
+
+  /** Runs any tool calls in the first result and reports how the last model turn ended. */
+  async function _finishWithTools(first, options) {
+      const outcome = {
+          result: first,
+          hitMaxTokens: !!first?.isMaxTokens,
+          cutoffInThinking: isBlank(first?.text) && !isBlank(first?.reasoning),
+      };
+      if (first === null || !getEnabledTools().length) return outcome;
+      const loop = await runToolRounds({ ...options, firstResult: first });
+      return {
+          result: loop.result,
+          hitMaxTokens: loop.rounds > 0 ? loop.hitMaxTokens : outcome.hitMaxTokens,
+          cutoffInThinking: loop.cutoffInThinking,
+      };
+  }
+
+  async function _countPromptTokens(session, settings, pendingPrompt = null) {
+      const messages = await assembleMessages(session, settings, pendingPrompt);
+      return estimateTokens(messages.map(m => m.content).join('\n'));
+  }
+
+  async function _recordTokens(tokensIn, reply) {
+      if (tokensIn > 0) recordStat(SM.tokIn, tokensIn);
+      const tokensOut = await estimateTokens(reply);
+      if (tokensOut > 0) recordStat(SM.tokOut, tokensOut);
+      return tokensOut;
+  }
+
+  /** Saves the tool calls of this turn with the message. */
+  function _attachToolCalls(msg) {
+      if (!state.activeToolCalls.length) return false;
+      cacheFullToolCalls(msg.id, state.activeToolCalls);
+      msg.toolCalls = _compactToolCallsForStorage(state.activeToolCalls);
+      return true;
+  }
+
+  /** The part of a message that each swipe keeps its own copy of. */
+  const _swipeOf = msg => ({
+      content: msg.content || '',
+      reasoning: msg.reasoning || null,
+      reasoningMs: msg.reasoningMs ?? null,
+      reasoningRounds: msg.reasoningRounds || undefined,
+      signature: msg.signature || undefined,
+      cutoffReason: msg.cutoffReason || null,
+  });
+
+  function _reportFailure(err, what) {
+      if (state.abortController?.signal?.aborted || err?.message === 'userStopped') return false;
+      _dbgAdd('GEN_ERROR', { msg: err?.message || String(err), stack: err?.stack });
+      console.error(`[${EXT_DISPLAY}] ${what} failed:`, err);
+      showGenerationError(err);
+      return true;
+  }
+
+  function _endGeneration() {
+      state.generating = false;
+      setGeneratingState(false);
+      _refreshContinueBtns();
+  }
+
+  // ─── New reply ───────────────────────────────────────────────────────────────
+
+  function _addUserMessage(session, userText, attachments) {
+      // An attached Chat Completion preset becomes the session's working copy (stored once
+      // on the session, not on the message). A newer attachment replaces the older one.
+      const atts = (attachments || []).map(a => {
+          if (!a.presetPayload) return a;
+          setSessionPreset(session, a.presetPayload);
+          const { presetPayload: _payload, file: _file, ...rest } = a;
+          return rest;
+      });
+      appendMsgEl(addMessage(session, 'user', userText, { attachments: atts }));
+      recordStat(SM.msg);
+  }
+
+  /** Follows a new reply as it streams in. Its message is added when the first chunk arrives. */
+  function _followNewReply(session, settings) {
+      const live = { msg: null, els: {}, active: false, text: '', reasoning: null, reasoningMs: null };
+      // Times thinking the provider sends as <think> tags, without timing it itself.
+      let tagStart = null;
+      let tagMs = null;
+      const tagElapsed = () => tagMs ?? (tagStart !== null ? performance.now() - tagStart : null);
+
+      const addPlaceholder = () => {
+          live.msg = { id: `msg_${Date.now()}`, role: 'assistant', content: '', reasoning: null, reasoningMs: null, timestamp: Date.now() };
+          session.messages.push(live.msg);
+          appendMsgEl(live.msg, true);
+          const msgEl = document.querySelector(`.scp-msg[data-id="${live.msg.id}"]`);
+          if (!msgEl) return;
+          const contentEl = msgEl.querySelector('.scp-msg-content');
+          live.els = { msgEl, contentEl, ...ensureReasoningBlock(msgEl, contentEl) };
+      };
+
+      const stream = _createStream((cursorEl, text, reasoning, reasoningMs, reasoningDone) => {
+          renderLiveReply(live.els, {
+              text, reasoning, settings, cursorEl,
+              reasoningLabel: shown => {
+                  const onlyTags = !!shown.reasoning && !reasoning;
+                  if (onlyTags) {
+                      tagStart ??= performance.now();
+                      if (shown.content && tagMs === null) tagMs = performance.now() - tagStart;
+                  }
+                  const done = reasoningDone || (onlyTags && tagMs !== null);
+                  return formatReasoningLabel(typeof reasoningMs === 'number' ? reasoningMs : tagElapsed(), 1, !done);
+              },
+              toolCalls: found => found || state.activeToolCalls.length ? streamingToolCalls(`${reasoning || ''}\n${text}`) : null,
+          });
+      });
+
+      return Object.assign(live, {
+          liveRender: stream.liveRender,
+          finish: stream.finish,
+          tagElapsed,
+          onChunk(text, reasoning, reasoningMs, reasoningDone) {
+              Object.assign(live, { active: true, text, reasoning });
+              if (typeof reasoningMs === 'number') live.reasoningMs = reasoningMs;
+              if (!live.msg) addPlaceholder();
+              stream.push(text, reasoning, reasoningMs, reasoningDone);
+          },
+          /** A tool round starts a new model turn; text before it is already saved. */
+          startRound() { Object.assign(live, { active: false, text: '' }); },
+      });
+  }
+
+  /** After Stop: keeps what had already arrived, or removes the message if nothing had. */
+  function _keepPartialReply(session, live) {
+      const msg = live.msg && session.messages.find(m => m.id === live.msg.id);
+      if (!msg) return;
+      if (live.active && (live.text || live.reasoning)) {
+          msg.content = live.text || '';
+          msg.reasoning = live.reasoning || null;
+          msg.reasoningMs = live.reasoningMs;
+          msg.cutoffReason = live.text ? 'aborted' : 'thinking';
+          _attachToolCalls(msg);
+          msg.swipes = [_swipeOf(msg)];
+          msg.swipeIndex = 0;
+          saveSessionsToMetadata();
+          if (live.els.msgEl) _renderMsgBodyContent(live.els.msgEl, msg);
+          state.activeToolCalls = [];
+      } else if (!msg.content && !msg.reasoning) {
+          session.messages.splice(session.messages.indexOf(msg), 1);
+          live.els.msgEl?.remove();
+          updateMsgCount(session);
+      }
+  }
+
+  function _saveNewReply(session, live, reply) {
+      let msg = live.msg && session.messages.find(m => m.id === live.msg.id);
+      const isNew = !live.msg;
+      if (isNew) msg = addMessage(session, 'assistant', reply.content, {});
+      if (msg) {
+          Object.assign(msg, reply);
+          if (!_attachToolCalls(msg)) msg.toolCalls = undefined;
+          msg.swipes = [_swipeOf(msg)];
+          msg.swipeIndex = 0;
+      }
+      saveSessionsToMetadata();
+      if (isNew) appendMsgEl(msg);
+      else if (msg && live.els.msgEl) _renderMsgBodyContent(live.els.msgEl, msg);
+      _refreshSwipeBars(session);
+      state.activeToolCalls = [];
+  }
+
+  async function runGenerate(session, userText, addUserMsg = true, processedAtts = null) {
+      if (state.generating) return;
+      state.generating = true;
+      state.activeToolCalls = [];
+      const settings = getEffectiveSettings();
+      setGeneratingState(true);
+      const live = _followNewReply(session, settings);
+
+      try {
+          if (addUserMsg && (userText || processedAtts?.length)) _addUserMessage(session, userText, processedAtts);
+
+          const tokensIn = await _countPromptTokens(session, settings);
+          _dbgAdd('GEN_START', {
+              src: settings.connectionSource,
+              profile: settings.connectionProfileId || null,
+              maxTokens: settings.maxTokens,
+              streaming: settings.forceStreaming,
+              reasoningEffort: settings.reasoningEffort || 'follow_st',
+              ctxDepth: settings.contextDepth,
+              tokensIn,
+          });
+
+          const first = await callGenerate(session, settings, null, live.onChunk);
+          live.finish();
+          if (first) first.reasoningMs ??= live.tagElapsed();
+          const warnIfEmpty = _emptyReplyWarner('⚠ Generation failed: AI returned an empty response.');
+          warnIfEmpty(first);
+
+          const { result, hitMaxTokens, cutoffInThinking } = await _finishWithTools(first, {
+              session, settings, excludeMsgId: live.msg?.id ?? null, ...live.els,
+              liveRender: live.liveRender, warnIfEmpty, onRoundStart: live.startRound,
+          });
+          if (result === null) { _keepPartialReply(session, live); return; }
+
+          processMemoryUpdates(result.text, live.msg?.id ?? null);
+          const content = stripMemoryBlock(result.text);
+          // A reply (or final tool round) that thought but wrote nothing almost always ran out of
+          // Max Tokens while thinking. Record cutoffReason so the UI offers 1-click Continue.
+          const onlyThought = cutoffInThinking || (isBlank(content) && !isBlank(result.reasoning));
+          const cutoffReason = onlyThought ? 'thinking' : (hitMaxTokens ? 'max_tokens' : null);
+          const reasoningMs = typeof result.reasoningMs === 'number' ? result.reasoningMs : live.reasoningMs;
+          _saveNewReply(session, live, {
+              content,
+              reasoning: result.reasoning || null,
+              reasoningMs,
+              reasoningRounds: result.reasoningRounds || undefined,
+              signature: result.signature || undefined,
+              cutoffReason,
+          });
+
+          if (hitMaxTokens || onlyThought) {
+              const limit = maxTokensOf(settings);
+              toastr.warning(onlyThought
+                  ? `The model stopped while thinking (Max Tokens: ${limit}). Use "Continue from here" on the message to pick up without re-running tools.`
+                  : `The reply was cut off at the Max Tokens limit (${limit}). Use "Continue from here" to finish it.`, EXT_DISPLAY, { timeOut: 14000 });
+              _dbgAdd('GEN_MAX_TOKENS', { limit, chars: content.length, hasReasoning: !!result.reasoning, cutoffReason, finishReasonSeen: hitMaxTokens });
+          }
+
+          const tokensOut = await _recordTokens(tokensIn, content);
+          playCompletionSound();
+          _dbgAdd('GEN_DONE', { chars: content.length, hasReasoning: !!result.reasoning, reasoningMs, tokensOut, cutoffReason });
+      } catch (err) {
+          live.finish();
+          if (_reportFailure(err, 'Generation')) {
+              const inputEl = document.getElementById('scp-input');
+              if (inputEl && isBlank(inputEl.value) && userText) inputEl.value = userText;
+          }
+      } finally {
+          _endGeneration();
+      }
+  }
+
+  // ─── Continue a reply ────────────────────────────────────────────────────────
+
+  /** What a message held before it was continued. New text and thinking are added after it. */
+  function _continuationBase(msg) {
+      const reasoning = msg.reasoning || null;
+      let rounds = [];
+      if (msg.reasoningRounds?.length) rounds = [...msg.reasoningRounds];
+      else if (reasoning) rounds = [{ round: 1, text: reasoning, ms: msg.reasoningMs ?? null }];
+      return { content: msg.content || '', reasoning, reasoningMs: typeof msg.reasoningMs === 'number' ? msg.reasoningMs : 0, rounds };
+  }
+
+  function _followContinuation(msg, base, settings) {
+      const live = { els: {}, active: false, text: '', reasoning: null, reasoningMs: null };
+      const msgEl = typeof document !== 'undefined' ? document.querySelector(`.scp-msg[data-id="${msg.id}"]`) : null;
+      if (msgEl) {
+          msgEl.querySelectorAll('.scp-cutoff-banner').forEach(b => b.remove());
+          const contentEl = msgEl.querySelector('.scp-msg-content');
+          live.els = { msgEl, contentEl, ...ensureReasoningBlock(msgEl, contentEl) };
+      }
+      const stream = _createStream((cursorEl, text, reasoning, reasoningMs, reasoningDone) => {
+          if (!msgEl) return;
+          const combined = _joinContinuation(base.content, text);
+          renderLiveReply(live.els, {
+              text: combined, reasoning: reasoning ? joinReasoning(base.reasoning, reasoning) : base.reasoning, settings, cursorEl,
+              reasoningLabel: () => {
+                  const ms = typeof reasoningMs === 'number' ? base.reasoningMs + reasoningMs : (base.reasoningMs || null);
+                  const steps = Math.max(1, base.rounds.length + (reasoning ? 1 : 0));
+                  return formatReasoningLabel(ms, steps, !!reasoning && !reasoningDone);
+              },
+              toolCalls: found => found || state.activeToolCalls.length ? streamingToolCalls(`${reasoning || ''}\n${combined}`) : null,
+          });
+      });
+      return Object.assign(live, {
+          liveRender: stream.liveRender,
+          finish: stream.finish,
+          onChunk(text, reasoning, reasoningMs, reasoningDone) {
+              Object.assign(live, { active: true, text: text || '', reasoning: reasoning || null });
+              if (typeof reasoningMs === 'number') live.reasoningMs = reasoningMs;
+              stream.push(text, reasoning, reasoningMs, reasoningDone);
+          },
+          startRound() { Object.assign(live, { active: false, text: '' }); },
+      });
+  }
+
+  /** Adds a continuation to its message and to the swipe being shown. */
+  function _saveContinuation(msg, base, msgEl, { text, reasoning, reasoningMs, reasoningRounds, signature, cutoffReason }) {
+      msg.content = _joinContinuation(base.content, text);
+      msg.cutoffReason = cutoffReason;
+      if (signature) msg.signature = signature;
+      if (reasoning) {
+          const ms = typeof reasoningMs === 'number' ? reasoningMs : null;
+          const added = reasoningRounds?.length ? reasoningRounds : [{ text: reasoning, ms }];
+          msg.reasoningRounds = [...base.rounds, ...added.map((r, i) => ({ ...r, round: base.rounds.length + i + 1 }))];
+          msg.reasoning = joinReasoning(base.reasoning, reasoning);
+          if (ms !== null) msg.reasoningMs = base.reasoningMs + ms;
+      }
+      _attachToolCalls(msg);
+      state.activeToolCalls = [];
+      if (msg.swipes && msg.swipeIndex !== undefined) msg.swipes[msg.swipeIndex] = _swipeOf(msg);
+      saveSessionsToMetadata();
+      if (msgEl) _renderMsgBodyContent(msgEl, msg);
+  }
+
   async function runContinue(session, targetMsgId, { effortOverride = null } = {}) {
       _dbgAdd('CONTINUE_TRIGGERED', { targetMsgId, effortOverride });
 
       if (state.generating) return;
-      const targetMsg = session.messages.find(m => m.id === targetMsgId);
-      if (!targetMsg || targetMsg.role !== 'assistant') return;
+      const msg = session.messages.find(m => m.id === targetMsgId);
+      if (!msg || msg.role !== 'assistant') return;
 
       state.generating = true;
-      const existingToolCalls = getFullToolCalls(targetMsg);
-      state.activeToolCalls = existingToolCalls.length ? JSON.parse(JSON.stringify(existingToolCalls)) : [];
-
-      const baseSettings = getEffectiveSettings();
-      const settings = effortOverride
-          ? { ...baseSettings, reasoningEffort: effortOverride, reasoningBudgetTokens: 0 }
-          : baseSettings;
+      state.activeToolCalls = JSON.parse(JSON.stringify(getFullToolCalls(msg)));
+      const existingToolCalls = state.activeToolCalls.length;
+      const settings = { ...getEffectiveSettings(), ...(effortOverride ? { reasoningEffort: effortOverride, reasoningBudgetTokens: 0 } : {}) };
       setGeneratingState(true);
 
-      let streamContentEl = null;
-      let reasoningBlockEl = null;
-      let reasoningSummaryEl = null;
-      let reasoningContentEl = null;
-      let cursorEl = null;
-      let isStreaming = false;
-      let streamAccumContinuation = '';
-      let streamAccumReasoning = null;
-      let lastContReasoningMs = null;
-
-      const originalContent = targetMsg.content || '';
-      const existingReasoning = targetMsg.reasoning || null;
-      const existingReasoningMs = typeof targetMsg.reasoningMs === 'number' ? targetMsg.reasoningMs : 0;
-      const existingRounds = Array.isArray(targetMsg.reasoningRounds) && targetMsg.reasoningRounds.length > 0
-          ? [...targetMsg.reasoningRounds]
-          : (existingReasoning ? [{ round: 1, text: existingReasoning, ms: targetMsg.reasoningMs ?? null }] : []);
-      const existingStepsCount = existingRounds.length;
-
-      const targetEl = typeof document !== 'undefined' ? document.querySelector(`.scp-msg[data-id="${targetMsgId}"]`) : null;
-      if (targetEl) {
-          targetEl.querySelectorAll('.scp-cutoff-banner').forEach(b => b.remove());
-          streamContentEl = targetEl.querySelector('.scp-msg-content');
-          reasoningBlockEl = targetEl.querySelector('.scp-reasoning-block');
-          if (!reasoningBlockEl && typeof document.createElement === 'function') {
-              const body = targetEl.querySelector('.scp-msg-body');
-              reasoningBlockEl = document.createElement('details');
-              reasoningBlockEl.className = 'scp-reasoning-block';
-              reasoningBlockEl.style.display = existingReasoning ? '' : 'none';
-              reasoningBlockEl.innerHTML = `<summary class="scp-reasoning-summary"></summary><div class="scp-reasoning-content"></div>`;
-              if (body) body.insertBefore(reasoningBlockEl, streamContentEl);
-          }
-          reasoningSummaryEl = reasoningBlockEl?.querySelector('.scp-reasoning-summary') || null;
-          reasoningContentEl = reasoningBlockEl?.querySelector('.scp-reasoning-content') || null;
-      }
-
-      const liveRender = createRenderThrottle();
-      const cleanupCursor = () => {
-          liveRender.flush();
-          if (cursorEl && cursorEl.parentNode) cursorEl.remove();
-          cursorEl = null;
-      };
-
-      const onChunk = (text, reasoning, reasoningMs, reasoningDone) => {
-          isStreaming = true;
-          streamAccumContinuation = text || '';
-          streamAccumReasoning = reasoning || null;
-          if (typeof reasoningMs === 'number') lastContReasoningMs = reasoningMs;
-          if (!cursorEl && typeof document !== 'undefined' && typeof document.createElement === 'function') {
-              cursorEl = document.createElement('span');
-              cursorEl.className = 'scp-stream-cursor';
-              const bar = document.getElementById('scp-thinking-bar');
-              if (bar) bar.style.display = 'flex';
-          }
-          liveRender.schedule(() => renderContinueChunk(text, reasoning, reasoningMs, reasoningDone));
-      };
-
-      const renderContinueChunk = (text, reasoning, reasoningMs, reasoningDone) => {
-          if (!targetEl || (!streamContentEl && !reasoningBlockEl)) return;
-          const combined = _joinContinuation(originalContent, text);
-          let combinedReasoning = existingReasoning
-              ? (reasoning ? `${existingReasoning}\n\n${reasoning}` : existingReasoning)
-              : (reasoning || '');
-
-          let tcIndex = 0;
-          if (combinedReasoning) {
-              const resR = extractToolCallPlaceholders(combinedReasoning, tcIndex);
-              combinedReasoning = resR.text;
-              tcIndex = resR.nextIndex;
-          }
-          const resC = extractToolCallPlaceholders(combined, tcIndex);
-          const procText = resC.text;
-
-          const dispObj = getDisplayContent(procText, settings, { streaming: true });
-          const mergedReasoning = dispObj.reasoning
-              ? (combinedReasoning ? `${combinedReasoning}\n\n${dispObj.reasoning}` : dispObj.reasoning)
-              : combinedReasoning;
-
-          if (mergedReasoning && reasoningBlockEl && reasoningContentEl) {
-              reasoningBlockEl.style.display = '';
-              reasoningContentEl.innerHTML = renderMarkdown(mergedReasoning);
-              postProcessHTMLBlocks(reasoningContentEl);
-              if (reasoningSummaryEl) {
-                  const liveMs = typeof reasoningMs === 'number'
-                      ? existingReasoningMs + reasoningMs
-                      : (existingReasoningMs > 0 ? existingReasoningMs : null);
-                  const stepCount = existingStepsCount + (reasoning ? 1 : 0);
-                  reasoningSummaryEl.textContent = formatReasoningLabel(liveMs, Math.max(1, stepCount), !!reasoning && !reasoningDone);
-              }
-          }
-
-          if (streamContentEl) {
-              streamContentEl.innerHTML = renderMarkdown(dispObj.content);
-              if (dispObj.content && cursorEl) streamContentEl.appendChild(cursorEl);
-              postProcessHTMLBlocks(streamContentEl);
-
-              if (state.activeToolCalls.length || resC.nextIndex > 0) {
-                  const liveTCs = parseToolCallsFromText((reasoning || '') + '\n' + combined);
-                  const displayed = liveTCs.map((tc, i) => state.activeToolCalls[i] || {
-                      id: `live_${i}`, name: tc.name, input: tc.input, status: 'running', result: undefined
-                  });
-                  postProcessToolCalls(targetEl, displayed);
-              }
-          }
-          smartScrollToBottom();
-      };
-
-      const _applyFinalContinuation = (fullCombined) => {
-          if (targetEl) {
-              const { content: disp } = getDisplayContent(fullCombined, settings);
-              if (streamContentEl) { streamContentEl.innerHTML = renderMarkdown(disp); postProcessHTMLBlocks(streamContentEl); }
-              _renderMsgBodyContent(targetEl, targetMsg);
-          }
-      };
+      const base = _continuationBase(msg);
+      const live = _followContinuation(msg, base, settings);
 
       try {
-          const { tempSession, pendingPrompt, wasThinkingCutoff } = buildContinuationRequest(session, targetMsg);
-          const fullMessages = await assembleMessages(tempSession, settings, pendingPrompt);
-          const fullPromptText = fullMessages.map(m => m.content).join('\n');
-          const tokensIn = await estimateTokens(fullPromptText);
-
+          const { tempSession, pendingPrompt, wasThinkingCutoff } = buildContinuationRequest(session, msg);
+          const tokensIn = await _countPromptTokens(tempSession, settings, pendingPrompt);
           _dbgAdd('CONTINUE_START', {
               src: settings.connectionSource,
               maxTokens: settings.maxTokens,
               streaming: settings.forceStreaming,
               reasoningEffort: settings.reasoningEffort || 'follow_st',
               wasThinkingCutoff,
-              existingToolCalls: existingToolCalls.length,
+              existingToolCalls,
               ctxDepth: settings.contextDepth,
-              tokensIn
+              tokensIn,
           });
 
-          let result = await callGenerate(tempSession, settings, pendingPrompt, onChunk);
-          cleanupCursor();
+          const first = await callGenerate(tempSession, settings, pendingPrompt, live.onChunk);
+          live.finish();
+          const warnIfEmpty = _emptyReplyWarner('⚠ Continuation returned an empty response.');
+          warnIfEmpty(first);
 
-          let hitMaxTokens = !!result?.isMaxTokens;
-          let cutoffInThinking = !String(result?.text || '').trim() && !!String(result?.reasoning || '').trim();
-
-          const warnIfEmpty = res => {
-              if (!res || res.text.trim() || res.reasoning?.trim()) return;
-              const why = explainEmptyReply(res.diag);
-              toastr.warning(why ? `⚠ The AI returned no text. ${why}` : '⚠ Continuation returned an empty response.', EXT_DISPLAY, { timeOut: why ? 30000 : 10000 });
-          };
-          warnIfEmpty(result);
-
-          // Execute any tool calls emitted during the continuation!
-          if (result !== null && getEnabledTools().length > 0) {
-              const loop = await runToolRounds({
-                  session: tempSession,
-                  settings,
-                  firstResult: result,
-                  excludeMsgId: null,
-                  msgEl: targetEl,
-                  contentEl: streamContentEl,
-                  reasoningBlockEl,
-                  reasoningSummaryEl,
-                  reasoningContentEl,
-                  liveRender,
-                  warnIfEmpty,
-                  existingPrefixText: originalContent,
-                  existingReasoning,
-                  existingReasoningMs,
-                  existingStepsCount,
-                  onRoundStart: () => { isStreaming = false; streamAccumContinuation = ''; },
-              });
-              result = loop.result;
-              cutoffInThinking = loop.cutoffInThinking;
-              if (loop.rounds > 0) hitMaxTokens = loop.hitMaxTokens;
-          }
-
+          const { result, hitMaxTokens, cutoffInThinking } = await _finishWithTools(first, {
+              session: tempSession, settings, excludeMsgId: null, ...live.els,
+              liveRender: live.liveRender, warnIfEmpty, onRoundStart: live.startRound,
+              existingPrefixText: base.content,
+              existingReasoning: base.reasoning,
+              existingReasoningMs: base.reasoningMs,
+              existingStepsCount: base.rounds.length,
+          });
           if (result === null) {
-              if (isStreaming && (streamAccumContinuation || streamAccumReasoning)) {
-                  const combined = _joinContinuation(originalContent, streamAccumContinuation);
-                  targetMsg.content = combined;
-                  if (streamAccumReasoning) {
-                      const mergedRounds = [...existingRounds, { round: existingStepsCount + 1, text: streamAccumReasoning, ms: lastContReasoningMs }];
-                      targetMsg.reasoningRounds = mergedRounds;
-                      targetMsg.reasoning = existingReasoning ? `${existingReasoning}\n\n${streamAccumReasoning}` : streamAccumReasoning;
-                      if (typeof lastContReasoningMs === 'number') {
-                          targetMsg.reasoningMs = existingReasoningMs + lastContReasoningMs;
-                      }
-                  }
-                  targetMsg.cutoffReason = streamAccumContinuation ? 'aborted' : 'thinking';
-                  if (state.activeToolCalls.length) {
-                      cacheFullToolCalls(targetMsg.id, state.activeToolCalls);
-                      targetMsg.toolCalls = _compactToolCallsForStorage(state.activeToolCalls);
-                  }
-                  if (targetMsg.swipes && targetMsg.swipeIndex !== undefined) {
-                      targetMsg.swipes[targetMsg.swipeIndex] = {
-                          content: combined,
-                          reasoning: targetMsg.reasoning || null,
-                          reasoningMs: targetMsg.reasoningMs ?? null,
-                          reasoningRounds: targetMsg.reasoningRounds || undefined,
-                          signature: targetMsg.signature || undefined,
-                          cutoffReason: targetMsg.cutoffReason,
-                      };
-                  }
-                  saveSessionsToMetadata();
-                  _applyFinalContinuation(combined);
+              // Stopped: keep what had already arrived.
+              if (live.active && (live.text || live.reasoning)) {
+                  _saveContinuation(msg, base, live.els.msgEl, { ...live, cutoffReason: live.text ? 'aborted' : 'thinking' });
               }
               state.activeToolCalls = [];
               return;
           }
 
-          const {
-              text: rawContinuation,
-              reasoning: contReasoning,
-              reasoningMs: contReasoningMs,
-              reasoningRounds: contRounds,
-              signature: contSig,
-          } = result;
-          processMemoryUpdates(rawContinuation, targetMsgId);
-          const continuation = stripMemoryBlock(rawContinuation);
-          const combined = _joinContinuation(originalContent, continuation);
-
-          const contCutoffReason = cutoffInThinking
-              ? 'thinking'
-              : (hitMaxTokens ? 'max_tokens' : null);
-
-          if (contCutoffReason) {
-              const limit = parseInt(settings.maxTokens) || 8200;
-              const why = contCutoffReason === 'thinking'
+          processMemoryUpdates(result.text, targetMsgId);
+          const text = stripMemoryBlock(result.text);
+          const cutoffReason = cutoffInThinking ? 'thinking' : (hitMaxTokens ? 'max_tokens' : null);
+          if (cutoffReason) {
+              const limit = maxTokensOf(settings);
+              toastr.warning(cutoffReason === 'thinking'
                   ? `Continuation stopped while thinking again (Max Tokens: ${limit}). Try "Continue (Low Effort)" or raise Max Tokens.`
-                  : `Continuation stopped at Max Tokens (${limit}). You can click Continue again.`;
-              toastr.warning(why, EXT_DISPLAY, { timeOut: 14000 });
+                  : `Continuation stopped at Max Tokens (${limit}). You can click Continue again.`, EXT_DISPLAY, { timeOut: 14000 });
           }
+          _saveContinuation(msg, base, live.els.msgEl, { ...result, text, cutoffReason });
 
-          targetMsg.content = combined;
-          targetMsg.cutoffReason = contCutoffReason;
-          if (contSig) targetMsg.signature = contSig;
-
-          if (contReasoning) {
-              const newRounds = Array.isArray(contRounds) && contRounds.length > 0
-                  ? contRounds
-                  : [{ round: existingStepsCount + 1, text: contReasoning, ms: typeof contReasoningMs === 'number' ? contReasoningMs : null }];
-              const mergedRounds = [...existingRounds, ...newRounds.map((r, i) => ({ ...r, round: existingStepsCount + i + 1 }))];
-              targetMsg.reasoningRounds = mergedRounds;
-              targetMsg.reasoning = existingReasoning ? `${existingReasoning}\n\n${contReasoning}` : contReasoning;
-              if (typeof contReasoningMs === 'number') {
-                  targetMsg.reasoningMs = existingReasoningMs + contReasoningMs;
-              }
-          }
-          if (state.activeToolCalls.length) {
-              cacheFullToolCalls(targetMsg.id, state.activeToolCalls);
-              targetMsg.toolCalls = _compactToolCallsForStorage(state.activeToolCalls);
-          }
-          state.activeToolCalls = [];
-
-          if (targetMsg.swipes && targetMsg.swipeIndex !== undefined) {
-              targetMsg.swipes[targetMsg.swipeIndex] = {
-                  content: combined,
-                  reasoning: targetMsg.reasoning || null,
-                  reasoningMs: targetMsg.reasoningMs ?? null,
-                  reasoningRounds: targetMsg.reasoningRounds || undefined,
-                  signature: targetMsg.signature || undefined,
-                  cutoffReason: contCutoffReason,
-              };
-          }
-          saveSessionsToMetadata();
-          _applyFinalContinuation(combined);
-
-          if (tokensIn > 0) recordStat(SM.tokIn, tokensIn);
-          const tokensOut = await estimateTokens(continuation);
-          if (tokensOut > 0) recordStat(SM.tokOut, tokensOut);
-
+          const tokensOut = await _recordTokens(tokensIn, text);
           updateMsgCount(session);
           playCompletionSound();
-          _dbgAdd('CONTINUE_DONE', { chars: continuation?.length || 0, tokensOut, cutoffReason: contCutoffReason });
-
+          _dbgAdd('CONTINUE_DONE', { chars: text.length, tokensOut, cutoffReason });
       } catch (err) {
-          cleanupCursor();
-          if (state.abortController?.signal?.aborted || err?.message === 'userStopped') {
-              state.generating = false;
-              setGeneratingState(false);
-              return;
-          }
-          _dbgAdd('GEN_ERROR', { msg: err?.message || String(err), stack: err?.stack });
-          console.error(`[${EXT_DISPLAY}] Continuation failed:`, err);
-
-          showGenerationError(err);
+          live.finish();
+          _reportFailure(err, 'Continuation');
       } finally {
-          state.generating = false;
-          setGeneratingState(false);
-          _refreshContinueBtns();
+          _endGeneration();
+      }
+  }
+
+  // ─── Regenerate as a new swipe ───────────────────────────────────────────────
+
+  /** Clears the message on screen and slides in an empty one for the new swipe. */
+  async function _animateToEmptySwipe(session, msg, wrapEl) {
+      const body = wrapEl.querySelector('.scp-msg-body');
+      if (body) {
+          body.classList.remove('scp-swipe-anim-right', 'scp-swipe-anim-left');
+          body.classList.add('scp-swipe-anim-out-left');
+          await new Promise(r => setTimeout(r, 150));
+      }
+
+      msg.swipes.push({ content: '', reasoning: null, reasoningMs: null });
+      msg.swipeIndex = msg.swipes.length - 1;
+      Object.assign(msg, { content: '', reasoning: null, reasoningMs: null, reasoningRounds: undefined });
+      saveSessionsToMetadata();
+      updateSwipeBar(wrapEl, session, msg.id);
+
+      const contentEl = wrapEl.querySelector('.scp-msg-content');
+      if (contentEl) contentEl.innerHTML = '';
+      const els = { msgEl: wrapEl, contentEl, ...ensureReasoningBlock(wrapEl, contentEl) };
+      if (els.reasoningBlockEl) els.reasoningBlockEl.style.display = 'none';
+      wrapEl.querySelectorAll('.scp-lb-proposal-card, .scp-msg-hist-wrap').forEach(c => c.remove());
+
+      if (body) {
+          body.classList.remove('scp-swipe-anim-out-left');
+          void body.offsetWidth; // restarts the animation
+          body.classList.add('scp-swipe-anim-right');
+      }
+      return els;
+  }
+
+  async function regenerateSwipe(session, msgId, wrapEl) {
+      if (state.generating) return;
+      const msg = session.messages.find(m => m.id === msgId);
+      if (!msg) return;
+      if (!msg.swipes) {
+          msg.swipes = [_swipeOf(msg)];
+          msg.swipeIndex = 0;
+      }
+
+      state.generating = true;
+      state.activeToolCalls = [];
+      const settings = getEffectiveSettings();
+      setGeneratingState(true);
+      const els = await _animateToEmptySwipe(session, msg, wrapEl);
+
+      const show = () => {
+          saveSessionsToMetadata();
+          _renderMsgBodyContent(wrapEl, msg);
+          updateSwipeBar(wrapEl, session, msgId);
+      };
+      const backToPreviousSwipe = () => {
+          msg.swipes.pop();
+          msg.swipeIndex = msg.swipes.length - 1;
+          Object.assign(msg, _swipeOf(msg.swipes[msg.swipeIndex] || {}));
+          show();
+      };
+
+      const stream = _createStream((cursorEl, text, reasoning, reasoningMs, reasoningDone) => {
+          renderLiveReply(els, {
+              text, reasoning, settings, cursorEl,
+              reasoningLabel: shown => formatReasoningLabel(reasoningMs, 1, !(reasoningDone || (!!shown.content && !reasoning))),
+              toolCalls: found => found ? streamingToolCalls(`${reasoning || ''}\n${text}`, 'done') : null,
+          });
+      });
+
+      try {
+          const history = { ...session, messages: session.messages.filter(m => m.id !== msgId) };
+          const tokensIn = await _countPromptTokens(history, settings);
+          const first = await callGenerate(history, settings, null, stream.push);
+          stream.finish();
+
+          const { result, hitMaxTokens, cutoffInThinking } = await _finishWithTools(first, {
+              session, settings, excludeMsgId: msgId, ...els, liveRender: stream.liveRender,
+          });
+          if (result === null) { backToPreviousSwipe(); return; }
+
+          const onlyThought = cutoffInThinking || (isBlank(result.text) && !isBlank(result.reasoning));
+          Object.assign(msg, {
+              content: result.text,
+              reasoning: result.reasoning || null,
+              reasoningMs: result.reasoningMs ?? null,
+              reasoningRounds: result.reasoningRounds || undefined,
+              signature: result.signature || undefined,
+              cutoffReason: onlyThought ? 'thinking' : (hitMaxTokens ? 'max_tokens' : null),
+          });
+          msg.swipes[msg.swipeIndex] = _swipeOf(msg);
+          if (!_attachToolCalls(msg)) msg.toolCalls = undefined;
+          state.activeToolCalls = [];
+          show();
+
+          await _recordTokens(tokensIn, result.text);
+          recordStat(SM.regen);
+          updateMsgCount(session);
+          playCompletionSound();
+      } catch (err) {
+          stream.finish();
+          backToPreviousSwipe();
+          _reportFailure(err, 'Regeneration');
+      } finally {
+          _endGeneration();
       }
   }
 
@@ -27253,6 +26963,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
     getFullToolCalls: getFullToolCalls,
     getMainChatSlice: getMainChatSlice,
     getPayloadTokenBreakdown: getPayloadTokenBreakdown,
+    regenerateSwipe: regenerateSwipe,
     registerPersonaPromptBuilder: registerPersonaPromptBuilder,
     resolveReasoningParams: resolveReasoningParams,
     runContinue: runContinue,
