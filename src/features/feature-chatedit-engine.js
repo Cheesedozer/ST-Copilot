@@ -1,7 +1,7 @@
 import { EXT_DISPLAY, CHAT_EDIT_FORMAT_BLOCK, DEFAULT_CHAT_EDIT_DIRECTIVE } from '../constants.js';
-import { getSettings, getCurrentSession, addMessage } from '../session.js';
-import { applySearchReplaceToField, applyBulkReplacement, _repairJSON } from '../utils/util-text.js';
-import { escHtml } from '../utils/util-dom.js';
+import { getCurrentSession } from '../session.js';
+import { _repairJSON } from '../utils/util-text.js';
+import { editMessageText, END_OF_CHAT, targetIndices } from './chat-changes.js';
 
 // Indices of the last `depth` messages; never negative when the chat is shorter than depth.
 function _lastIndices(total, depth) {
@@ -14,7 +14,7 @@ export function buildChatEditAIInstructions(settings) {
     if (!settings.chatEditAIEnabled) return '';
     const ctx = SillyTavern.getContext();
     const stMsgs = ctx.chat || [];
-    const chatDisplayName = ctx.chatMetadata?.name || (typeof window.chat_file_name === 'string' ? window.chat_file_name : '') || 'unknown';
+    const chatDisplayName = ctx.chatMetadata?.name || 'unknown';
     const depth = Math.max(0, parseInt(settings.contextDepth) || 0);
     let slice;
     try {
@@ -79,7 +79,7 @@ export function _sanitizeChatChanges(changes) {
 
         if (c.action === 'add') {
             if (!c.role) c.role = 'assistant';
-            if (c.msg_index === undefined) c.msg_index = 99999;
+            if (c.msg_index === undefined) c.msg_index = END_OF_CHAT;
         } else if (c.action === 'bulk_replace' || c.action === 'hide' || c.action === 'unhide') {
             if (c.action === 'bulk_replace' && (!Array.isArray(c.replacements) || (!Array.isArray(c.msg_range) && !Array.isArray(c.msg_indices)))) continue;
             if (c.action === 'bulk_replace') {
@@ -117,287 +117,121 @@ export function reconstructChatChangesBlock(pendingChanges) {
     return '```chat-changes\n{"changes": ' + JSON.stringify(pendingChanges, null, 2) + '}\n```';
 }
 
-export function _resolveStMsgByIndexOrId(change) {
-    const ctx = SillyTavern.getContext();
-    const msgs = ctx.chat || [];
-    if (typeof change.msg_index === 'number') {
-        if (change.msg_index >= 0 && change.msg_index < msgs.length) {
-            return { idx: change.msg_index, msg: msgs[change.msg_index] };
-        }
+/** SillyBunny refuses to save a chat that lost messages unless told that this was intended. */
+async function _saveChat(ctx, options = {}) {
+    try { await ctx.saveChat?.(options); } catch (e) { console.warn('[ChatEdit] Save error:', e); }
+}
+
+function _refreshSTChatDOM(ctx) {
+    try {
+        if (ctx.event_types?.CHAT_CHANGED) ctx.eventSource?.emit(ctx.event_types.CHAT_CHANGED);
+        ctx.printMessages?.();
+    } catch (_) {}
+}
+
+const _warn = text => toastr.warning(`[ChatEdit] ${text}`, EXT_DISPLAY, { timeOut: 8000 });
+
+async function _renameChat(ctx, change) {
+    const name = change.name.trim();
+    await ctx.executeSlashCommandsWithOptions?.(`/renamechat ${name}`);
+    const { chatMetadata } = SillyTavern.getContext();
+    if (chatMetadata) chatMetadata.name = name;
+    return change;
+}
+
+async function _addMessage(ctx, change) {
+    const isSystem = change.role === 'system';
+    const isUser = change.role === 'user';
+    const at = change.msg_index >= 0 ? Math.min(change.msg_index, ctx.chat.length) : ctx.chat.length;
+    ctx.chat.splice(at, 0, {
+        name: isSystem ? 'System' : (isUser ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')),
+        is_user: isUser,
+        is_system: isSystem,
+        send_date: Date.now(),
+        mes: change.content || '',
+        extra: {},
+    });
+    await _saveChat(ctx);
+    return change;
+}
+
+async function _setHidden(ctx, change, messages) {
+    for (const msg of messages) {
+        const index = ctx.chat.indexOf(msg);
+        await ctx.executeSlashCommandsWithOptions?.(`/${change.action} ${index}-${index}`);
     }
-    return null;
+    return { ...change, affectedCount: messages.length };
 }
 
-export async function _saveChatMessage(ctx, idx, msg) {
-    try {
-        if (typeof ctx.saveChat === 'function') await ctx.saveChat();
-        else if (typeof window.saveChat === 'function') await window.saveChat();
-        const es = ctx.eventSource || window.eventSource;
-        const et = ctx.event_types || window.event_types;
-        if (es && et?.MESSAGE_UPDATED) {
-            es.emit(et.MESSAGE_UPDATED, idx);
+async function _editMessages(ctx, change, messages) {
+    let affected = 0;
+    let failed = false;
+    for (const msg of messages) {
+        const index = ctx.chat.indexOf(msg);
+        const { text, missing } = editMessageText(change, msg.mes || '');
+        if (change.action === 'replace' && missing !== null) {
+            _warn(`ANCHOR not found in #${index}: "${missing.slice(0, 60)}"`);
+            failed = true;
+            continue;
         }
-    } catch(e) { console.warn('[ChatEdit] Save error:', e); }
+        if (text === (msg.mes || '')) continue;
+        msg.mes = text;
+        affected++;
+        await _saveChat(ctx);
+        if (ctx.event_types?.MESSAGE_UPDATED) ctx.eventSource?.emit(ctx.event_types.MESSAGE_UPDATED, index);
+    }
+    if (failed) return null;
+    return ['bulk_replace', 'regex'].includes(change.action) ? { ...change, affectedCount: affected } : change;
 }
 
-export async function _saveChatAfterDelete(ctx) {
-    try {
-        if (typeof ctx.saveChat === 'function') await ctx.saveChat();
-        else if (typeof window.saveChat === 'function') await window.saveChat();
-    } catch(e) {}
-}
-
-export function _refreshSTChatDOM(ctx) {
-    try {
-        const es = ctx.eventSource || window.eventSource;
-        const et = ctx.event_types || window.event_types;
-        if (es && et?.CHAT_CHANGED) es.emit(et.CHAT_CHANGED);
-        if (typeof window.printMessages === 'function') window.printMessages();
-        else if (typeof ctx.printMessages === 'function') ctx.printMessages();
-    } catch(_) {}
-}
-
-export async function logChatEditHistory(changes, statusStr, afterMsgId = null) {
-    if (!changes?.length) return;
-    try {
-        const session = getCurrentSession();
-        const icon = statusStr === 'Applied' ? '✓' : (statusStr === 'Rejected' ? '✕' : '·');
-        const actionText = statusStr === 'Applied' ? 'ACCEPTED' : (statusStr === 'Rejected' ? 'REJECTED' : 'DISMISSED');
-        
-        const newLines = changes.map(c => {
-            let target = `\`#${escHtml(c.msg_index ?? c.msg_id ?? '?')}\``;
-            if (c.msg_range && Array.isArray(c.msg_range)) target = `[${c.msg_range[0]}–${c.msg_range[1]}]`;
-            if (Array.isArray(c.msg_indices) && c.msg_indices.length) target = `[${c.msg_indices.join(', ')}]`;
-            let extras = c.affectedCount !== undefined ? ` (${c.affectedCount} affected)` : '';
-            return `${icon} **${actionText}**: \`${escHtml(c.action)}\` on message ${target}${extras}`;
-        });
-        
-        const uiChatMod = await import('../ui/ui-chat.js');
-        if (afterMsgId && uiChatMod.addHistoryToSwipe(afterMsgId, newLines)) return;
-
-        const histText = `**System Notification** — Chat message edits:\n${newLines.join('\n')}`;
-        const msg = addMessage(session, 'system', histText, { isChatEditHistory: true, isLBHistory: true, appliedLines: [...newLines] });
-        
-        const lbUiMod = await import('./feature-lorebook-ui.js');
-        if (lbUiMod.appendLBHistoryEl) {
-            lbUiMod.appendLBHistoryEl(msg);
-        }
-    } catch(_) {}
-}
-
-export async function applyChatChanges(changes, afterMsgId = null) {
+/**
+ * Applies the changes to the main chat.
+ * Indexes refer to the chat as it was before any of them, so messages are looked up first and
+ * deletes run last.
+ * @returns {Promise<{ applied: object[], deleted: number[] }>} the changes that took effect, and
+ *   the indexes of deleted messages, highest first
+ */
+export async function applyChatChanges(changes) {
     const ctx = SillyTavern.getContext();
-    const msgs = ctx.chat;
-    if (!msgs) { toastr.error('[ChatEdit] No active chat.', EXT_DISPLAY); return; }
-    const successLog = [];
+    if (!ctx.chat) { toastr.error('[ChatEdit] No active chat.', EXT_DISPLAY); return { applied: [], deleted: [] }; }
+    const before = [...ctx.chat];
+    const applied = [];
+    const toDelete = new Set();
 
     for (const change of changes) {
         try {
-            if (change.action === 'rename_chat') {
-                const newName = change.name.trim();
-                const ctx2 = SillyTavern.getContext();
-                const oldFileName = window.chat_file_name;
-                
-                try {
-                    if (typeof ctx2.executeSlashCommandsWithOptions === 'function') {
-                        await ctx2.executeSlashCommandsWithOptions(`/renamechat ${newName}`);
-                    }
-                    
-                    if (window.chat_file_name && window.chat_file_name !== oldFileName) {
-                        const sess = getCurrentSession();
-                        if (sess && sess.stChatId === oldFileName) {
-                            sess.stChatId = window.chat_file_name;
-                        }
-                    }
-                    
-                    if (ctx2.chatMetadata) {
-                        ctx2.chatMetadata.name = newName;
-                    }
-                    successLog.push(change);
-                } catch(e) {
-                    console.error('[ChatEdit] Error renaming chat', e);
-                }
-                continue;
+            if (change.action === 'rename_chat') { applied.push(await _renameChat(ctx, change)); continue; }
+            if (change.action === 'add') { applied.push(await _addMessage(ctx, change)); continue; }
+
+            const targets = targetIndices(change) || [];
+            const found = targets.filter(i => before[i]);
+            if (found.length < targets.length || !targets.length) {
+                _warn(`Message not found: ${targets.filter(i => !before[i]).join(', ') || (change.msg_index ?? change.msg_id ?? 'no index given')}`);
             }
-            if (change.action === 'hide' || change.action === 'unhide') {
-                const cmd = change.action === 'hide' ? '/hide' : '/unhide';
-                if (Array.isArray(change.msg_indices) && change.msg_indices.length) {
-                    const valid = change.msg_indices.filter(i => i >= 0 && i < msgs.length);
-                    if (typeof ctx.executeSlashCommandsWithOptions === 'function') {
-                        for (const idx of valid) {
-                            await ctx.executeSlashCommandsWithOptions(`${cmd} ${idx}-${idx}`);
-                        }
-                    }
-                    successLog.push({ ...change, affectedCount: valid.length });
-                } else {
-                    let startIdx = 0, endIdx = msgs.length - 1;
-                    if (Array.isArray(change.msg_range)) {
-                        startIdx = change.msg_range[0]; endIdx = change.msg_range[1];
-                    } else if (change.msg_index !== undefined) {
-                        startIdx = change.msg_index; endIdx = change.msg_index;
-                    }
-                    if (typeof ctx.executeSlashCommandsWithOptions === 'function') {
-                        await ctx.executeSlashCommandsWithOptions(`${cmd} ${startIdx}-${endIdx}`);
-                    }
-                    successLog.push({ ...change, affectedCount: endIdx - startIdx + 1 });
-                }
-                continue;
-            }
+            if (!found.length) continue;
 
-            if (change.action === 'add') {
-                const isSys = change.role === 'system';
-                const isUser = change.role === 'user';
-                const newMsg = {
-                    name: isSys ? 'System' : (isUser ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')),
-                    is_user: isUser,
-                    is_system: isSys,
-                    send_date: Date.now(),
-                    mes: change.content || '',
-                    extra: {}
-                };
-                let insertIdx = msgs.length;
-                if (typeof change.msg_index === 'number' && change.msg_index >= 0) {
-                    insertIdx = Math.min(change.msg_index, msgs.length);
-                }
-                msgs.splice(insertIdx, 0, newMsg);
-                await _saveChatAfterDelete(ctx);
-                successLog.push(change);
-                continue;
-            }
-
-            if (change.action === 'bulk_replace' || change.action === 'regex') {
-                let targetIndices = [];
-                if (Array.isArray(change.msg_indices) && change.msg_indices.length) {
-                    targetIndices = change.msg_indices.filter(i => i >= 0 && i < msgs.length);
-                } else {
-                    let startIdx = 0, endIdx = msgs.length - 1;
-                    if (Array.isArray(change.msg_range)) {
-                        startIdx = change.msg_range[0]; endIdx = change.msg_range[1];
-                    } else if (change.msg_index !== undefined) {
-                        startIdx = change.msg_index; endIdx = change.msg_index;
-                    }
-                    for (let i = Math.max(0, startIdx); i <= Math.min(msgs.length - 1, endIdx); i++) targetIndices.push(i);
-                }
-
-                let affected = 0;
-                for (const i of targetIndices) {
-                    const msg = msgs[i];
-                    let content = msg.mes || '';
-                    let changed = false;
-
-                    if (change.action === 'bulk_replace') {
-                        for (const rp of (change.replacements || [])) {
-                            if (!rp.search && !rp.anchor) continue;
-                            const { result, matched } = applyBulkReplacement(content, rp.search || rp.anchor, rp.replace || '');
-                            if (matched) { content = result; changed = true; }
-                        }
-                    } else if (change.action === 'regex') {
-                        try {
-                            const m = (change.regex || '').match(/^\/([\s\S]+)\/([a-z]*)$/i);
-                            const re = m ? new RegExp(m[1], m[2]) : new RegExp(change.regex, 'g');
-                            re.lastIndex = 0;
-                            if (re.test(content)) {
-                                content = content.replace(re, change.replace || '');
-                                changed = true;
-                            }
-                        } catch(e) { toastr.error(`[ChatEdit] Invalid regex: ${change.regex}`, EXT_DISPLAY); }
-                    }
-
-                    if (changed) {
-                        msg.mes = content;
-                        await _saveChatMessage(ctx, i, msg);
-                        affected++;
-                    }
-                }
-                successLog.push({ ...change, affectedCount: affected });
-                continue;
-            }
-
-            if (Array.isArray(change.msg_indices) && change.msg_indices.length) {
-                let allSuccess = true;
-                const sortedIndices = [...change.msg_indices].sort((a, b) =>
-                    change.action === 'delete' ? b - a : a - b
-                );
-                for (const idx of sortedIndices) {
-                    if (idx < 0 || idx >= msgs.length) {
-                        toastr.warning(`[ChatEdit] Message #${idx} not found`, EXT_DISPLAY, { timeOut: 6000 });
-                        allSuccess = false; continue;
-                    }
-                    const msg = msgs[idx];
-                    if (change.action === 'delete') {
-                        msgs.splice(idx, 1);
-                        await _saveChatAfterDelete(ctx);
-                        continue;
-                    }
-                    let content = msg.mes || '';
-                    if (change.action === 'overwrite') {
-                        content = change.content || '';
-                    } else if (change.action === 'prepend') {
-                        content = (change.content || '') + content;
-                    } else if (change.action === 'append') {
-                        content = content + (change.content || '');
-                    } else if (change.action === 'replace') {
-                        let matched = true;
-                        for (const patch of (change.patches || [])) {
-                            const { result, matched: m } = applySearchReplaceToField(content, patch.search || patch.anchor || '', patch.replace || '');
-                            if (!m) { toastr.warning(`[ChatEdit] ANCHOR not found in #${idx}: "${(patch.search || patch.anchor || '').slice(0, 60)}"`, EXT_DISPLAY, { timeOut: 8000 }); matched = false; break; }
-                            content = result;
-                        }
-                        if (!matched) { allSuccess = false; continue; }
-                    }
-                    msg.mes = content;
-                    await _saveChatMessage(ctx, idx, msg);
-                }
-                if (allSuccess) successLog.push(change);
-                continue;
-            }
-
-            const resolved = _resolveStMsgByIndexOrId(change);
-            if (!resolved) {
-                toastr.warning(`[ChatEdit] Message not found: Index ${change.msg_index ?? change.msg_id}`, EXT_DISPLAY, { timeOut: 6000 });
-                continue;
-            }
-            const { idx, msg } = resolved;
-
+            const messages = found.map(i => before[i]);
             if (change.action === 'delete') {
-                msgs.splice(idx, 1);
-                if (typeof ctx.deleteMessage === 'function') ctx.deleteMessage(idx);
-                else await _saveChatAfterDelete(ctx);
-                successLog.push(change);
+                found.forEach(i => toDelete.add(i));
+                applied.push(change);
                 continue;
             }
-
-            let content = msg.mes || '';
-            if (change.action === 'overwrite') {
-                content = change.content || '';
-            } else if (change.action === 'prepend') {
-                content = (change.content || '') + content;
-            } else if (change.action === 'append') {
-                content = content + (change.content || '');
-            } else if (change.action === 'replace') {
-                let allMatched = true;
-                for (const patch of (change.patches || [])) {
-                    const { result, matched } = applySearchReplaceToField(content, patch.search || patch.anchor || '', patch.replace || '');
-                    if (!matched) {
-                        toastr.warning(`[ChatEdit] ANCHOR not found in message ${change.msg_index ?? change.msg_id}: "${(patch.search || patch.anchor || '').slice(0, 60)}"`, EXT_DISPLAY, { timeOut: 8000 });
-                        allMatched = false; break;
-                    }
-                    content = result;
-                }
-                if (!allMatched) continue;
-            }
-            msg.mes = content;
-            await _saveChatMessage(ctx, idx, msg);
-            successLog.push(change);
+            const isVisibility = change.action === 'hide' || change.action === 'unhide';
+            const done = await (isVisibility ? _setHidden : _editMessages)(ctx, change, messages);
+            if (done) applied.push(done);
         } catch (e) {
-            console.error(`[ST-Copilot-Debug] ChatEdit Failed:`, e);
+            console.error('[ST-Copilot] Chat edit failed:', e);
             toastr.error(`[ChatEdit] Failed on change: ${e.message}`, EXT_DISPLAY, { timeOut: 10000 });
         }
     }
 
-    if (successLog.length > 0) {
+    const deleted = [...toDelete].sort((a, b) => b - a);
+    for (const i of deleted) ctx.chat.splice(ctx.chat.indexOf(before[i]), 1);
+    if (deleted.length) await _saveChat(ctx, { allowShrink: true });
+
+    if (applied.length) {
         setTimeout(() => _refreshSTChatDOM(ctx), 100);
-        await logChatEditHistory(successLog, 'Applied', afterMsgId);
-        toastr.success(`[ChatEdit] ${successLog.length} change(s) applied.`, EXT_DISPLAY);
+        toastr.success(`[ChatEdit] ${applied.length} change(s) applied.`, EXT_DISPLAY);
     }
+    return { applied, deleted };
 }

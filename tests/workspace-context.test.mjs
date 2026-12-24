@@ -32,14 +32,6 @@ globalThis.fetch = async (url, opts = {}) => {
         if (!files.has(k)) return { ok: false, status: 404, text: async () => '' };
         return { ok: true, status: 200, text: async () => files.get(k) };
     }
-    if (url === '/api/worldinfo/get') {
-        const { name } = JSON.parse(opts.body);
-        if (!worldBooks[name]) return { ok: false, status: 404 };
-        return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(worldBooks[name])) };
-    }
-    if (url === '/api/worldinfo/list') {
-        return { ok: true, status: 200, json: async () => Object.keys(worldBooks) };
-    }
     throw new Error('Unexpected fetch: ' + url);
 };
 
@@ -87,7 +79,8 @@ beforeEach(async () => {
         characters: [SERAPHINA, MARCUS],
         characterId: 0,
         name1: 'User',
-        world_names: ['Eldoria', 'UnboundSecrets'],
+        getWorldInfoNames: () => ['Eldoria', 'UnboundSecrets'],
+        loadWorldInfo: async name => worldBooks[name] ? structuredClone(worldBooks[name]) : null,
         extensionSettings: globalThis.__ext || (globalThis.__ext = {}),
         chatMetadata: {},
         getCurrentChatId: () => 'sera_chat.jsonl',

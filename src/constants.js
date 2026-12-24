@@ -423,15 +423,39 @@ export const KNOWN_DEFAULT_PROMPT_HASHES = [
     // ─── Changelog Data ──────────────────────────────────────────────────────────
 export const CHANGELOG = [
     {
+        version: '3.1.1',
+        date: '12/24/2026',
+        announce: true,
+        notes: [
+            '<strong>Main chat protected</strong> — Copilot no longer changes the provider, model or thinking effort of other requests that run at the same time.',
+            '<strong>Personas</strong> — Editing, creating or undoing a persona no longer adds an "undefined" persona, and existing ones are removed. SillyTavern now always reports the persona you are using, not your default one.',
+            '<strong>SillyBunny</strong> — Scenario Notes are recognised on current SillyBunny versions, even before you have created one.',
+            '<strong>Chat edits</strong> — Deleting a message through a proposal no longer deletes the one after it as well, and later changes in the same proposal still reach the right message.',
+            '<strong>Renamed chats</strong> — Your Copilot conversation stays with a chat when you rename it.',
+            '<strong>Replies</strong> — A reply that uses tools no longer turns blank when the chat is refreshed while it is being written.',
+            '<strong>Changelog</strong> — This window opens again.',
+        ],
+    },
+    {
+        version: '3.1.0',
+        date: '12/10/2026',
+        announce: true,
+        notes: [
+            '<strong>Scenario Notes</strong> — Copilot can read, create, edit and activate SillyBunny Persona Scenario Notes.',
+            '<strong>Ask Copilot</strong> — A new button on chat messages to ask about, rewrite or check a message, or pin it to the context.',
+            '<strong>User persona</strong> — Turning off "Include User Persona" now really leaves it out, and {{user}} stays a macro in card fields.',
+        ],
+    },
+    {
         version: '3.0.0',
         date: '12/08/2026',
         announce: true,
-        changes: [
-            { type: 'new', text: 'Centralized Session Library & Pinning: Sessions work anywhere (including the Welcome/Home screen), link across multiple characters and lorebooks, and can be pinned across chat switches.' },
-            { type: 'new', text: 'Two-Tier Multi-Entity Workspace: Attach multiple canon characters and lorebooks via @mentions or Context Pills with lightweight Index mode + on-demand discovery tools.' },
-            { type: 'new', text: 'Canon Editing & Lorebook Creation: Create brand-new lorebooks, bind them to characters, audit canon consistency (/canon-audit), and apply or undo multi-entity changesets atomically.' },
-            { type: 'new', text: 'Canon-Scoped Memory & Token Breakdown: Share persistent memories across linked characters/lorebooks and inspect live category token budgets with 1-click tier toggles.' },
-            { type: 'improve', text: 'UI & Settings Overhaul: Docked Right Sidebar & Floating modes, @mentions and /slash commands, 2-column searchable Settings modal, + Add Override session builder, and SillyBunny theme parity.' },
+        notes: [
+            '<strong>Centralized Session Library & Pinning</strong> — Sessions work anywhere (including the Welcome/Home screen), link across multiple characters and lorebooks, and can be pinned across chat switches.',
+            '<strong>Two-Tier Multi-Entity Workspace</strong> — Attach multiple canon characters and lorebooks via @mentions or Context Pills with lightweight Index mode + on-demand discovery tools.',
+            '<strong>Canon Editing & Lorebook Creation</strong> — Create brand-new lorebooks, bind them to characters, audit canon consistency (/canon-audit), and apply or undo multi-entity changesets atomically.',
+            '<strong>Canon-Scoped Memory & Token Breakdown</strong> — Share persistent memories across linked characters/lorebooks and inspect live category token budgets with 1-click tier toggles.',
+            '<strong>UI & Settings Overhaul</strong> — Docked Right Sidebar & Floating modes, @mentions and /slash commands, 2-column searchable Settings modal, + Add Override session builder, and SillyBunny theme parity.',
         ],
     },
     {

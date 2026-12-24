@@ -124,13 +124,10 @@ export function setupToolsSettingsUI() {
     }
 }
 
-let askUserResolve = null;
-
 export async function executeAskUser(input, msgEl) {
     const question = input.question || 'Do you have any additional information?';
     const context = input.context || '';
     return new Promise(resolve => {
-        askUserResolve = resolve;
         const wrap = document.createElement('div');
         wrap.className = 'scp-tool-ask-wrap';
         if (context) {
@@ -159,7 +156,6 @@ export async function executeAskUser(input, msgEl) {
 
             wrap.remove();
             resolve(answer);
-            askUserResolve = null;
         });
         inp.addEventListener('keydown', e => {
             if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); btn.click(); }
@@ -169,4 +165,4 @@ export async function executeAskUser(input, msgEl) {
         if (body) body.appendChild(wrap);
         inp.focus();
     });
-}
+}

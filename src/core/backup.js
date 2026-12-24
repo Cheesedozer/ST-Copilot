@@ -161,22 +161,6 @@ export function createChangeset(label, steps = []) {
     return id;
 }
 
-export function getChangeset(changesetId) {
-    if (!changesetId) return _changesets[0] ? _clone(_changesets[0]) : null;
-    const found = _changesets.find(c => c.id === changesetId);
-    return found ? _clone(found) : null;
-}
-
-export function listChangesets() {
-    return _changesets.map(c => ({
-        id: c.id,
-        ts: c.ts,
-        label: c.label,
-        stepCount: Array.isArray(c.steps) ? c.steps.length : 0,
-        undone: !!c.undone,
-    }));
-}
-
 /**
  * Atomically undo every step in a changeset in reverse chronological order.
  * @param {string} changesetId

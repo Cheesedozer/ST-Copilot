@@ -8,8 +8,8 @@ import {
     getSessionPreset, applyPresetChanges, validatePresetData, serializePreset, editedFileName, stripPresetChangesBlock,
     describePresetChange,
 } from './feature-preset-engine.js';
-import { addHistoryToSwipe, _renderMsgBodyContent } from '../ui/ui-chat.js';
-import { appendLBHistoryEl } from './feature-lorebook-ui.js';
+import { addHistoryToSwipe } from '../ui/message-history.js';
+import { appendLBHistoryEl } from '../ui/message-history.js';
 import { bringWindowToFront } from '../ui/ui-window.js';
 
 const SLIDERS = '<i class="fa-solid fa-sliders"></i>';
@@ -56,7 +56,7 @@ function insertCard(card, msgEl) {
     else msgEl.after(card);
 }
 
-export function renderPresetProposalCard(changes, msgEl) {
+export function renderPresetProposalCard(changes, msgEl, rerenderMessage) {
     if (!changes?.length) return;
     const msgId = msgEl.dataset.id;
     document.querySelector(`.scp-preset-proposal-card[data-for="${msgId}"]`)?.remove();
@@ -202,7 +202,7 @@ export function renderPresetProposalCard(changes, msgEl) {
         logPresetEditHistory(lines, msgId);
         const msg = stripBlockFromMessage(msgId, { presetResult: { version: newVersion, fileName: current.fileName } });
         card.remove();
-        if (msg) _renderMsgBodyContent(msgEl, msg);
+        if (msg) rerenderMessage(msgEl, msg);
         toastr.success(`Preset updated to v${newVersion} and downloaded.`, EXT_DISPLAY);
     });
 

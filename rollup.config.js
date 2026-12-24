@@ -1,5 +1,3 @@
-import terser from '@rollup/plugin-terser';
-
 export default {
     input: 'src/index.js',
     output: {
@@ -7,19 +5,12 @@ export default {
         format: 'iife',
         name: 'STCopilot',
         inlineDynamicImports: true,
-        globals: {
-            '/scripts/world-info.js': 'ST_WorldInfo',
-            '/scripts/utils.js': 'ST_Utils'
-        }
     },
-    external: [
-        '/scripts/world-info.js', 
-        '/scripts/utils.js',
-        '/scripts/personas.js',
-        '/scripts/extensions/image-captioning/index.js',
-        '/scripts/extensions/regex/engine.js'
-    ],
-    plugins: [
-        // terser()
-    ]
+    // Host modules are loaded from the server at run time.
+    external: [/^\/scripts\//],
+    onLog(level, log, handler) {
+        // Everything ends up in one file, so an import cycle can run code before what it needs exists.
+        if (log.code === 'CIRCULAR_DEPENDENCY') handler('error', log);
+        else handler(level, log);
+    },
 };

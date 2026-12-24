@@ -87,6 +87,7 @@ function setupCanonHost() {
         if (url === '/api/worldinfo/delete') {
             deletedBooks.push(body.name);
             delete books[body.name];
+            worldNames.splice(worldNames.indexOf(body.name), 1);
             return { ok: true, status: 200, json: async () => ({ ok: true }), text: async () => 'ok' };
         }
         if (url === '/api/worldinfo/edit') {
@@ -107,13 +108,12 @@ function setupCanonHost() {
         characterId: 0, // Only Alice is active; Bob is a non-active canon character!
         name1: 'Alex',
         name2: 'Alice',
-        user_avatar: 'alex.png',
+        userAvatar: 'alex.png',
         chat: [],
         chatId: 'chat_canon_1',
         chatMetadata: {},
-        world_names: worldNames,
-        world_info: worldInfoState,
-        worldInfoSettings: { globalSelect: ['WorldLore'] },
+        getWorldInfoNames: () => worldNames,
+        worldInfoSettings: Object.assign(worldInfoState, { globalSelect: ['WorldLore'] }),
         powerUserSettings: powerUser,
         extensionSettings: { st_copilot: {} },
         getRequestHeaders: () => ({}),

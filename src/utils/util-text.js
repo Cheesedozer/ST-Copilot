@@ -2,15 +2,15 @@ import { _dbgAdd } from './util-debug.js';
 
 export function _repairJSON(raw) {
     let s = raw;
-    s = s.replace(/,\s*([\}\]])/g, '$1');
+    s = s.replace(/,\s*([}\]])/g, '$1');
     try {
         s = s.replace(/"((?:[^"\\]|\\.)*)"/g, (match, inner) => {
             const fixed = inner.replace(/(?<!\\)"/g, '\\"');
             return `"${fixed}"`;
         });
     } catch (_) {}
-    const opens = (s.match(/[\[{]/g) || []).length;
-    const closes = (s.match(/[\]\}]/g) || []).length;
+    const opens = (s.match(/[[{]/g) || []).length;
+    const closes = (s.match(/[\]}]/g) || []).length;
     if (opens > closes) {
         const stack = [];
         for (const ch of s) {
@@ -45,7 +45,7 @@ export function _sanitizeProposedTags(value) {
     }
 
     return cleaned.split(',')
-        .map(item => item.replace(/[\[\]"']/g, '').trim())
+        .map(item => item.replace(/[[\]"']/g, '').trim())
         .filter(Boolean)
         .join(', ');
 }

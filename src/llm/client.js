@@ -6,6 +6,7 @@ import { state } from '../state.js';
 import { _dbgAdd } from '../utils/util-debug.js';
 import { diagnoseResponse, isMaxTokensReason } from '../utils/util-stream-diag.js';
 import { assembleMessages } from './prompt-builder.js';
+import { tapRequest } from './request-tap.js';
 
 // Chat-completion sources whose model setting is not stored under `${source}_model`.
 const CC_MODEL_KEYS = { makersuite: 'google_model' };
@@ -15,10 +16,10 @@ const CC_MODEL_KEYS = { makersuite: 'google_model' };
 // preset only holds the model it had when it was last saved, so switching e.g. from Claude
 // to Gemini without re-saving it would otherwise keep sending requests to the old model.
 export function _getLiveConnection(ctx) {
-    const mainApi = ctx.mainApi || ctx.main_api || window.main_api
+    const mainApi = ctx.mainApi
         || (typeof document !== 'undefined' ? document.getElementById('main_api')?.value : null) || null;
     if (mainApi === 'openai') {
-        const oai = ctx.chatCompletionSettings || window.oai_settings || {};
+        const oai = ctx.chatCompletionSettings || {};
         const source = oai.chat_completion_source || null;
         let model = null;
         if (typeof ctx.getChatCompletionModel === 'function') {
@@ -28,7 +29,7 @@ export function _getLiveConnection(ctx) {
         return { mainApi, source, model, settings: oai };
     }
     if (mainApi === 'textgenerationwebui') {
-        const tg = ctx.textCompletionSettings || window.textgenerationwebui_settings || {};
+        const tg = ctx.textCompletionSettings || {};
         return { mainApi, source: tg.type || null, model: null, settings: tg };
     }
     return { mainApi, source: null, model: null, settings: null };
@@ -206,406 +207,276 @@ export function deepExtract(obj) {
     return { t, r, sig, isSigDelta };
 }
 
-export async function callGenerate(session, settings, pendingText, onChunk) {
-    const ctx = SillyTavern.getContext();
-    const messages = await assembleMessages(session, settings, pendingText);
-    const maxTokens = parseInt(settings.maxTokens) || 8200;
+const isAbort = (err, signal) => signal.aborted || err?.name === 'AbortError' || err?.message === 'userStopped';
 
-    const abort = new AbortController();
-    state.abortController = abort;
+const finishReasonOf = data => data?.choices?.[0]?.finish_reason || data?.finish_reason || data?.state?.finish_reason
+    || data?.delta?.stop_reason || data?.stop_reason || data?.candidates?.[0]?.finishReason || null;
 
-    const streamSetting = settings.forceStreaming;
-    let useStream;
+/** Collects a reply as it arrives, and times how long the model thought before it started writing. */
+class ReplyCollector {
+    text = '';
+    reasoning = null;
+    signature = null;
+    finishReason = null;
+    #startedAt = null;
+    #thoughtMs = null;
 
-    if (streamSetting === 'on' || streamSetting === true) {
-        useStream = true;
-    } else if (streamSetting === 'off') {
-        useStream = false;
-    } else {
-        useStream = !!(document.getElementById('stream_toggle')?.checked
-            ?? ctx.chatCompletionSettings?.stream_openai
-            ?? ctx.textCompletionSettings?.streaming
-            ?? true);
-    }
+    constructor(onChunk) { this.onChunk = onChunk; }
 
-    const live = _getLiveConnection(ctx);
-    const reasoningParams = resolveReasoningParams(settings, live);
-
-    if (settings.connectionSource === 'custom') {
-        let text = '';
-        let reasoning = null;
-        let signature = null;
-        let reasoningStartMs = null;
-        let finalReasoningMs = null;
-        let reasoningDone = false;
-        let customFinishReason = null;
-
-        try {
-            const url = (settings.customUrl || 'http://localhost:5000/v1').replace(/\/+$/, '') + '/chat/completions';
-            const payload = {
-                model: settings.customModel || 'gpt-3.5-turbo',
-                messages: messages,
-                max_tokens: maxTokens,
-                stream: useStream
-            };
-            if (reasoningParams.mode === 'override') {
-                payload.reasoning_effort = reasoningParams.effort;
-                if (reasoningParams.budget > 0) {
-                    if (String(payload.model || '').toLowerCase().includes('claude')) {
-                        payload.thinking = { type: 'enabled', budget_tokens: reasoningParams.budget };
-                    } else {
-                        payload.reasoning = { effort: reasoningParams.effort, max_tokens: reasoningParams.budget };
-                    }
-                }
-            }
-            const headers = { 'Content-Type': 'application/json' };
-            if (settings.customKey) headers['Authorization'] = `Bearer ${settings.customKey}`;
-
-            const res = await fetch(url, {
-                method: 'POST',
-                headers,
-                body: JSON.stringify(payload),
-                signal: abort.signal
-            });
-
-            if (!res.ok) {
-                const errText = await res.text().catch(() => res.statusText);
-                throw new Error(`Custom API Error ${res.status}: ${errText}`);
-            }
-
-            if (useStream) {
-                const reader = res.body.getReader();
-                const decoder = new TextDecoder("utf-8");
-                let buffer = "";
-
-                while (true) {
-                    if (abort.signal.aborted) { state.abortController = null; return null; }
-                    const { done, value } = await reader.read();
-                    if (done) break;
-
-                    buffer += decoder.decode(value, { stream: true });
-                    const lines = buffer.split('\n');
-                    buffer = lines.pop();
-
-                    for (const line of lines) {
-                        const l = line.trim();
-                        if (!l || l.startsWith(':') || l === 'data: [DONE]') continue;
-                        if (l.startsWith('data: ')) {
-                            try {
-                                const data = JSON.parse(l.slice(6));
-                                const fr = data?.choices?.[0]?.finish_reason || data?.delta?.stop_reason || data?.stop_reason || data?.candidates?.[0]?.finishReason;
-                                if (fr) customFinishReason = fr;
-                                const ext = deepExtract(data);
-                                if (ext.t) text += ext.t;
-                                if (ext.r) {
-                                    if (reasoningStartMs === null) reasoningStartMs = performance.now();
-                                    reasoning = (reasoning || '') + ext.r;
-                                }
-                                if (ext.sig) {
-                                    signature = ext.isSigDelta ? (signature || '') + ext.sig : ext.sig;
-                                }
-                                if (text.trim().length > 0 && !reasoningDone && reasoning) {
-                                    reasoningDone = true;
-                                    finalReasoningMs = performance.now() - reasoningStartMs;
-                                }
-                                if (typeof onChunk === 'function') {
-                                    const rMs = reasoningDone && finalReasoningMs !== null
-                                        ? finalReasoningMs
-                                        : (reasoningStartMs !== null ? performance.now() - reasoningStartMs : null);
-                                    onChunk(text, reasoning, rMs, reasoningDone);
-                                }
-                            } catch (e) {}
-                        }
-                    }
-                }
-                if (reasoningStartMs !== null && finalReasoningMs === null) {
-                    finalReasoningMs = performance.now() - reasoningStartMs;
-                }
-            } else {
-                const data = await res.json();
-                customFinishReason = data?.choices?.[0]?.finish_reason || data?.stop_reason || data?.candidates?.[0]?.finishReason || null;
-                const ext = deepExtract(data);
-                text = ext.t || '';
-                reasoning = ext.r;
-                signature = ext.sig || null;
-            }
-        } catch (e) {
-            state.abortController = null;
-            if (abort.signal.aborted || e?.name === 'AbortError') return null;
-            throw e;
+    /** @param {boolean} isDelta whether chunks hold only new text, or everything so far */
+    add(data, isDelta) {
+        const { t, r, sig, isSigDelta } = deepExtract(data);
+        // An empty trailing metadata chunk must not replace the text collected so far.
+        if (t) this.text = isDelta ? this.text + t : t;
+        if (r) {
+            this.#startedAt ??= performance.now();
+            this.reasoning = isDelta ? (this.reasoning || '') + r : r;
         }
-
-        state.abortController = null;
-        return { text: text.trim(), reasoning, reasoningMs: finalReasoningMs, signature, isMaxTokens: isMaxTokensReason(customFinishReason) };
+        if (sig) this.signature = isSigDelta ? (this.signature || '') + sig : sig;
+        if (this.text.trim() && this.reasoning) this.#thoughtMs ??= this.#elapsed();
+        const isDone = this.#thoughtMs !== null;
+        this.onChunk?.(this.text, this.reasoning, this.#thoughtMs ?? this.#elapsed(), isDone);
     }
 
-    const service = ctx.ConnectionManagerRequestService;
-    let profiles = [];
-    if (service && typeof service.getSupportedProfiles === 'function') {
-        profiles = service.getSupportedProfiles();
-    } else {
-        profiles = ctx.extensionSettings?.connectionManager?.profiles || [];
+    #elapsed() { return this.#startedAt === null ? null : performance.now() - this.#startedAt; }
+
+    result() {
+        return {
+            text: this.text.trim(),
+            reasoning: this.reasoning,
+            reasoningMs: this.#thoughtMs ?? this.#elapsed(),
+            signature: this.signature,
+            isMaxTokens: isMaxTokensReason(this.finishReason),
+        };
     }
+}
 
-    let useConnectionManager = false;
-    let profileId = null;
+/** Reads a reply that arrived in one piece. There is nothing to time. */
+function _readWhole(data) {
+    const { t, r, sig } = typeof data === 'string' ? { t: data } : deepExtract(data);
+    return { text: (t || '').trim(), reasoning: r || null, reasoningMs: null, signature: sig || null, isMaxTokens: isMaxTokensReason(finishReasonOf(data)) };
+}
 
+function _wantsStream(ctx, settings) {
+    if (settings.forceStreaming === 'on' || settings.forceStreaming === true) return true;
+    if (settings.forceStreaming === 'off') return false;
+    return !!(document.getElementById('stream_toggle')?.checked
+        ?? ctx.chatCompletionSettings?.stream_openai
+        ?? ctx.textCompletionSettings?.streaming
+        ?? true);
+}
+
+// ─── Custom endpoint ─────────────────────────────────────────────────────────
+
+/** Sends straight to the OpenAI-compatible URL from Copilot's own settings. */
+async function _callCustomEndpoint({ settings, messages, maxTokens, stream, reasoningParams, signal, onChunk }) {
+    const url = (settings.customUrl || 'http://localhost:5000/v1').replace(/\/+$/, '') + '/chat/completions';
+    const payload = { model: settings.customModel || 'gpt-3.5-turbo', messages, max_tokens: maxTokens, stream };
+    if (reasoningParams.mode === 'override') {
+        const { effort, budget } = reasoningParams;
+        payload.reasoning_effort = effort;
+        if (budget > 0) {
+            if (String(payload.model).toLowerCase().includes('claude')) payload.thinking = { type: 'enabled', budget_tokens: budget };
+            else payload.reasoning = { effort, max_tokens: budget };
+        }
+    }
+    const headers = { 'Content-Type': 'application/json' };
+    if (settings.customKey) headers['Authorization'] = `Bearer ${settings.customKey}`;
+
+    const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload), signal });
+    if (!res.ok) throw new Error(`Custom API Error ${res.status}: ${await res.text().catch(() => res.statusText)}`);
+    if (!stream) return _readWhole(await res.json());
+
+    const reply = new ReplyCollector(onChunk);
+    for await (const data of _readServerEvents(res.body, signal)) {
+        reply.finishReason = finishReasonOf(data) || reply.finishReason;
+        reply.add(data, true);
+    }
+    return signal.aborted ? null : reply.result();
+}
+
+/** Yields the JSON payload of each "data:" line. */
+async function* _readServerEvents(body, signal) {
+    const reader = body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    while (!signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop();
+        for (const line of lines) {
+            const payload = line.trim().match(/^data: (.*)$/)?.[1];
+            if (!payload || payload === '[DONE]') continue;
+            let data;
+            try { data = JSON.parse(payload); } catch { continue; } // not JSON: nothing to show
+            yield data;
+        }
+    }
+}
+
+// ─── Host connection ─────────────────────────────────────────────────────────
+
+const _canUseLive = (ctx, live) => (live.mainApi === 'openai' && !!ctx.ChatCompletionService)
+    || (live.mainApi === 'textgenerationwebui' && !!ctx.TextCompletionService);
+
+/**
+ * The Connection Manager profile to send through, or null to use the host's live API settings.
+ *
+ * "Use Currently Selected API" goes through the live settings so the request uses the model
+ * selected right now. The selected profile is only a fallback for APIs the live services can't
+ * drive, since it carries the model saved in the profile, which goes stale as soon as the user
+ * switches models.
+ */
+function _resolveProfileId(ctx, settings, live) {
     if (settings.connectionSource === 'profile') {
-        if (settings.connectionProfileId) {
-            const found = profiles.find(p =>
-                p.id === settings.connectionProfileId || p.name === settings.connectionProfileId
-            );
-            if (found) {
-                profileId = found.id;
-                useConnectionManager = true;
-            } else {
-                throw new Error(`Connection profile "${settings.connectionProfileId}" not found. Available: ${profiles.map(p => p.name).join(', ') || 'None'}`);
-            }
-        } else {
-            throw new Error('No profile selected in ST-Copilot settings.');
+        const wanted = settings.connectionProfileId;
+        if (!wanted) throw new Error('No profile selected in ST-Copilot settings.');
+        const profiles = ctx.ConnectionManagerRequestService?.getSupportedProfiles?.()
+            ?? ctx.extensionSettings?.connectionManager?.profiles ?? [];
+        const found = profiles.find(p => p.id === wanted || p.name === wanted);
+        if (!found) throw new Error(`Connection profile "${wanted}" not found. Available: ${profiles.map(p => p.name).join(', ') || 'None'}`);
+        return found.id;
+    }
+    if (_canUseLive(ctx, live)) return null;
+    return document.getElementById('connection_profiles')?.value || ctx.extensionSettings?.connectionManager?.selectedProfile || null;
+}
+
+/** Last changes to the request body, after the host has applied the preset (see request-tap.js). */
+function _adjustRequest(body, url, reasoningParams, liveFields) {
+    if (url.includes('/chat-completions/generate')) {
+        // The preset can bring its own reasoning settings; an explicit Thinking Effort wins.
+        // With 'follow_st', SillyTavern's own reasoning_effort stays as it is.
+        if (reasoningParams.mode === 'off') {
+            body.include_reasoning = false;
+            delete body.reasoning_effort;
+            delete body.reasoning;
+        } else if (reasoningParams.mode === 'override') {
+            body.reasoning_effort = reasoningParams.effort;
+            body.include_reasoning = true;
+            if (body.reasoning && typeof body.reasoning === 'object') body.reasoning.effort = reasoningParams.effort;
         }
+        // Applying the saved preset can put the preset's own source/model back in.
+        if (liveFields.chat_completion_source) Object.assign(body, liveFields);
     }
 
-    // "Use Currently Selected API": send through ST's live API settings so the request uses
-    // the model selected right now. The selected Connection Manager profile is only a
-    // fallback for APIs the live services below can't drive, since it carries the model
-    // saved in the profile, which goes stale as soon as the user switches models.
-    const liveCC = settings.connectionSource === 'profile' ? {} : _liveChatCompletionFields(live);
-    const canUseLive = (live.mainApi === 'openai' && !!ctx.ChatCompletionService)
-        || (live.mainApi === 'textgenerationwebui' && !!ctx.TextCompletionService);
-
-    if (settings.connectionSource !== 'profile' && !canUseLive) {
-        const domSelect = document.getElementById('connection_profiles');
-        if (domSelect && domSelect.value) {
-            profileId = domSelect.value;
-        } else if (ctx.extensionSettings?.connectionManager?.selectedProfile) {
-            profileId = ctx.extensionSettings.connectionManager.selectedProfile;
-        }
-
-        if (profileId) {
-            useConnectionManager = true;
-        }
+    for (const key of ['custom_prompt_post_processing', 'request_image_resolution', 'request_image_aspect_ratio']) {
+        if (body[key] === '') delete body[key];
     }
 
-    const sendLive = (stream) => {
+    if (body.chat_completion_source === 'zai' || (typeof body.model === 'string' && body.model.toLowerCase().includes('glm'))) {
+        delete body.reasoning_effort;
+        delete body.reasoning;
+        if (Array.isArray(body.messages)) body.messages.forEach(m => { delete m.name; });
+    }
+}
+
+/** Adds what the provider's raw response said about why it stopped. */
+async function _withDiagnosis(result, diagnosis) {
+    const diag = diagnosis ? await Promise.race([diagnosis, new Promise(r => setTimeout(() => r(null), 2000))]) : null;
+    if (!diag) return result;
+    result.diag = diag;
+    if (isMaxTokensReason(diag.finishReason)) result.isMaxTokens = true;
+    // Keep reply text out of the log unless the reply is short (empty or a lone tool call),
+    // which is exactly when seeing it is needed to diagnose a dead end.
+    const { providerTextHead, ...rest } = diag;
+    const short = result.text.length < 400;
+    _dbgAdd('GEN_PROVIDER_DIAG', {
+        ...rest, textChars: result.text.length, hasReasoning: !!result.reasoning,
+        ...(short ? { replyPreview: result.text.slice(0, 400), providerTextHead } : {}),
+    });
+    return result;
+}
+
+async function _callHost({ ctx, settings, messages, maxTokens, stream, live, reasoningParams, signal, onChunk }) {
+    const profileId = _resolveProfileId(ctx, settings, live);
+    const liveFields = settings.connectionSource === 'profile' ? {} : _liveChatCompletionFields(live);
+    let diagnosis = null;
+    const tap = tapRequest({
+        transform: (body, url) => _adjustRequest(body, url, reasoningParams, liveFields),
+        onResponse: response => { diagnosis = diagnoseResponse(response); },
+    });
+
+    const send = stream => {
+        if (profileId && ctx.ConnectionManagerRequestService) {
+            return ctx.ConnectionManagerRequestService.sendRequest(profileId, messages, maxTokens,
+                { stream, signal, extractData: false, includePreset: true },
+                { ...reasoningParams.fields, ...tap.fields });
+        }
         if (live.mainApi === 'openai' && ctx.ChatCompletionService) {
-            return ctx.ChatCompletionService.processRequest({
-                messages: messages,
-                max_tokens: maxTokens,
-                stream,
-                ...liveCC,
-                ...(reasoningParams.mode !== 'follow_st' ? reasoningParams.fields : {}),
-            }, { presetName: live.settings?.preset_settings_openai }, false, abort.signal);
+            return ctx.ChatCompletionService.processRequest(
+                { messages, max_tokens: maxTokens, stream, ...liveFields, ...reasoningParams.fields, ...tap.fields },
+                { presetName: live.settings?.preset_settings_openai }, false, signal);
         }
         if (live.mainApi === 'textgenerationwebui' && ctx.TextCompletionService) {
-            return ctx.TextCompletionService.processRequest({
-                prompt: messages,
-                max_tokens: maxTokens,
-                stream
-            }, { presetName: live.settings?.preset_settings_textgenerationwebui }, false, abort.signal);
+            return ctx.TextCompletionService.processRequest(
+                { prompt: messages, max_tokens: maxTokens, stream, ...tap.fields },
+                { presetName: live.settings?.preset_settings_textgenerationwebui }, false, signal);
         }
         throw new Error('No active API connection found. Please select a profile in Connection Manager or configure the main API.');
     };
 
-    let asyncGeneratorFn;
-    const origFetch = window.fetch;
-    // Background read of a clone of the provider response, to learn why it stopped.
-    let diagPromise = null;
-    const withDiag = async result => {
-        const diag = diagPromise ? await Promise.race([diagPromise, new Promise(r => setTimeout(() => r(null), 2000))]) : null;
-        if (diag) {
-            result.diag = diag;
-            if (!result.isMaxTokens && isMaxTokensReason(diag.finishReason)) result.isMaxTokens = true;
-            // Keep reply text out of the log unless the reply is short (empty or a lone tool call),
-            // which is exactly when seeing it is needed to diagnose a dead end.
-            const { providerTextHead, ...rest } = diag;
-            const short = (result.text?.length || 0) < 400;
-            _dbgAdd('GEN_PROVIDER_DIAG', {
-                ...rest, textChars: result.text?.length || 0, hasReasoning: !!result.reasoning,
-                ...(short ? { replyPreview: (result.text || '').slice(0, 400), providerTextHead } : {}),
-            });
-        }
-        return result;
-    };
-
-    window.fetch = async function(...args) {
-        let requestUrl = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url ? args[0].url : '');
-        if ((requestUrl.includes('/generate') || requestUrl.includes('/caption-image')) && args[1] && typeof args[1].body === 'string') {
-            try {
-                let reqBody = JSON.parse(args[1].body);
-                let changed = false;
-
-                // Apply Copilot's explicit Thinking Effort override if set; leave SillyTavern's
-                // own reasoning_effort ('auto' / 'min' / 'max' / etc.) untouched when 'follow_st'.
-                if (requestUrl.includes('/chat-completions/generate')) {
-                    if (reasoningParams.mode === 'off') {
-                        reqBody.include_reasoning = false;
-                        if (reqBody.reasoning_effort !== undefined) delete reqBody.reasoning_effort;
-                        if (reqBody.reasoning !== undefined) delete reqBody.reasoning;
-                        changed = true;
-                    } else if (reasoningParams.mode === 'override') {
-                        reqBody.reasoning_effort = reasoningParams.effort;
-                        reqBody.include_reasoning = true;
-                        if (reqBody.reasoning && typeof reqBody.reasoning === 'object') {
-                            reqBody.reasoning.effort = reasoningParams.effort;
-                        }
-                        changed = true;
-                    }
-                }
-
-                // Applying the saved preset can put the preset's own source/model back in.
-                if (requestUrl.includes('/chat-completions/generate') && liveCC.chat_completion_source) {
-                    for (const [k, v] of Object.entries(liveCC)) {
-                        if (reqBody[k] !== v) { reqBody[k] = v; changed = true; }
-                    }
-                }
-
-                if (reqBody.custom_prompt_post_processing === '') { delete reqBody.custom_prompt_post_processing; changed = true; }
-                if (reqBody.request_image_resolution === '') { delete reqBody.request_image_resolution; changed = true; }
-                if (reqBody.request_image_aspect_ratio === '') { delete reqBody.request_image_aspect_ratio; changed = true; }
-
-                if (reqBody.chat_completion_source === 'zai' || (typeof reqBody.model === 'string' && reqBody.model.toLowerCase().includes('glm'))) {
-                    if (reqBody.reasoning_effort !== undefined) { delete reqBody.reasoning_effort; changed = true; }
-                    if (reqBody.reasoning !== undefined) { delete reqBody.reasoning; changed = true; }
-                    if (Array.isArray(reqBody.messages)) {
-                        reqBody.messages.forEach(m => { if (m.name !== undefined) { delete m.name; changed = true; } });
-                    }
-                }
-
-                if (changed) args[1].body = JSON.stringify(reqBody);
-            } catch (_) {}
-        }
-        const res = await origFetch.apply(this, args);
-        if (requestUrl.includes('/generate')) {
-            try { diagPromise = diagnoseResponse(res.clone()); } catch (_) {}
-        }
-        return res;
-    };
-
+    let response;
     try {
-        if (useConnectionManager && service && typeof service.sendRequest === 'function') {
-            asyncGeneratorFn = await service.sendRequest(profileId, messages, maxTokens, {
-                stream: useStream,
-                signal: abort.signal,
-                extractData: false,
-                includePreset: true
-            });
-        } else {
-            asyncGeneratorFn = await sendLive(useStream);
-        }
-    } catch (e) {
-        if (useStream && !abort.signal.aborted && e?.name !== 'AbortError' && e?.message !== 'userStopped') {
+        try {
+            response = await send(stream);
+        } catch (e) {
+            if (!stream || isAbort(e, signal)) throw e;
             console.warn(`[${EXT_DISPLAY}] Streaming failed, falling back to non-streaming:`, e);
             _dbgAdd('GEN_STREAM_FALLBACK', { error: e.message || String(e) });
-            useStream = false;
-            try {
-                if (useConnectionManager && service && typeof service.sendRequest === 'function') {
-                    asyncGeneratorFn = await service.sendRequest(profileId, messages, maxTokens, {
-                        stream: false,
-                        signal: abort.signal,
-                        extractData: false,
-                        includePreset: true
-                    });
-                } else {
-                    asyncGeneratorFn = await sendLive(false);
-                }
-            } catch (err2) {
-                state.abortController = null;
-                if (abort.signal.aborted || err2?.name === 'AbortError' || err2?.message === 'userStopped') return null;
-                if (err2.cause) err2.message = `${err2.message} — CAUSE: ${err2.cause.message || String(err2.cause)}`;
-                throw err2;
-            }
-        } else {
-            state.abortController = null;
-            if (abort.signal.aborted || e?.name === 'AbortError' || e?.message === 'userStopped') return null;
-            if (e.cause) e.message = `${e.message} — CAUSE: ${e.cause.message || String(e.cause)}`;
-            throw e;
-        }
-    } finally {
-        window.fetch = origFetch;
-    }
-
-    let text = '';
-    let reasoning = null;
-    let signature = null;
-    let reasoningStartMs = null;
-    let finalReasoningMs = null;
-    let reasoningDone = false;
-
-    const isGen = typeof asyncGeneratorFn === 'function' ||
-        (asyncGeneratorFn != null && typeof asyncGeneratorFn[Symbol.asyncIterator] === 'function') ||
-        (asyncGeneratorFn != null && typeof asyncGeneratorFn.next === 'function');
-
-    let lastValue = null;
-
-    if (!isGen) {
-        const value = asyncGeneratorFn;
-        if (typeof value === 'string') {
-            text = value.trim();
-        } else {
-            const ext = deepExtract(value);
-            text = ext.t.trim();
-            reasoning = ext.r;
-            signature = ext.sig || null;
-            lastValue = value;
-        }
-
-        const finishReason = lastValue?.finish_reason || lastValue?.state?.finish_reason || lastValue?.stop_reason || lastValue?.candidates?.[0]?.finishReason;
-        const isMaxTokens = isMaxTokensReason(finishReason);
-
-        state.abortController = null;
-        return withDiag({ text, reasoning, reasoningMs: null, signature, isMaxTokens });
-    }
-
-    const gen = typeof asyncGeneratorFn === 'function' ? asyncGeneratorFn() : asyncGeneratorFn;
-
-    try {
-        while (true) {
-            if (abort.signal.aborted) { state.abortController = null; return null; }
-            const { value, done } = await gen.next();
-            if (done) {
-                if (value) lastValue = value;
-                break;
-            }
-            lastValue = value;
-
-            const ext = deepExtract(value);
-            // Never overwrite accumulated visible text with an empty trailing metadata chunk.
-            if (ext.t !== '') text = ext.t;
-            if (ext.sig) {
-                signature = ext.isSigDelta ? (signature || '') + ext.sig : ext.sig;
-            }
-            const newReasoning = ext.r;
-
-            if (newReasoning) {
-                if (reasoningStartMs === null) reasoningStartMs = performance.now();
-                reasoning = newReasoning;
-            }
-            if (text.trim().length > 0 && !reasoningDone && reasoning) {
-                reasoningDone = true;
-                finalReasoningMs = performance.now() - reasoningStartMs;
-            }
-
-            if (typeof onChunk === 'function') {
-                const reasoningMs = reasoningDone && finalReasoningMs !== null
-                    ? finalReasoningMs
-                    : (reasoningStartMs !== null ? performance.now() - reasoningStartMs : null);
-                onChunk(text, reasoning, reasoningMs, reasoningDone);
-            }
+            response = await send(false);
         }
     } catch (e) {
-        state.abortController = null;
-        if (abort.signal.aborted || e?.name === 'AbortError' || e?.message === 'userStopped') return null;
+        if (e?.cause && !isAbort(e, signal)) e.message = `${e.message} — CAUSE: ${e.cause.message || String(e.cause)}`;
         throw e;
+    } finally {
+        tap.release();
     }
 
-    if (reasoningStartMs !== null && finalReasoningMs === null) {
-        finalReasoningMs = performance.now() - reasoningStartMs;
+    const chunks = typeof response === 'function' ? response() : response;
+    if (typeof chunks?.next !== 'function' && typeof chunks?.[Symbol.asyncIterator] !== 'function') {
+        return _withDiagnosis(_readWhole(response), diagnosis);
     }
 
-    const finishReason = lastValue?.finish_reason || lastValue?.state?.finish_reason || lastValue?.stop_reason || lastValue?.candidates?.[0]?.finishReason;
-    const isMaxTokens = isMaxTokensReason(finishReason);
+    const reply = new ReplyCollector(onChunk);
+    const iterator = typeof chunks.next === 'function' ? chunks : chunks[Symbol.asyncIterator]();
+    let last = null;
+    while (true) {
+        if (signal.aborted) return null;
+        const { value, done } = await iterator.next();
+        if (value) last = value; // the closing value can carry the finish reason
+        if (done) break;
+        reply.add(value, false);
+    }
+    reply.finishReason = finishReasonOf(last);
+    return _withDiagnosis(reply.result(), diagnosis);
+}
 
-    state.abortController = null;
-    return withDiag({ text: text.trim(), reasoning, reasoningMs: finalReasoningMs, signature, isMaxTokens });
+/**
+ * Asks the model for a reply. Returns null when the user stopped it.
+ * onChunk(text, reasoning, reasoningMs, reasoningDone) gets everything received so far.
+ */
+export async function callGenerate(session, settings, pendingText, onChunk) {
+    const ctx = SillyTavern.getContext();
+    const messages = await assembleMessages(session, settings, pendingText);
+    const abort = new AbortController();
+    state.abortController = abort;
+    const live = _getLiveConnection(ctx);
+    const request = {
+        ctx, settings, messages, live, onChunk,
+        maxTokens: parseInt(settings.maxTokens) || 8200,
+        stream: _wantsStream(ctx, settings),
+        reasoningParams: resolveReasoningParams(settings, live),
+        signal: abort.signal,
+    };
+    try {
+        return await (settings.connectionSource === 'custom' ? _callCustomEndpoint(request) : _callHost(request));
+    } catch (e) {
+        if (isAbort(e, abort.signal)) return null;
+        throw e;
+    } finally {
+        // A stopped request can end after the next one has started.
+        if (state.abortController === abort) state.abortController = null;
+    }
 }

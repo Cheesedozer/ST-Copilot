@@ -18,7 +18,7 @@ import {
 import { getPayloadTokenBreakdown } from '../llm/prompt-builder.js';
 import { escHtml, autoResize } from '../utils/util-dom.js';
 import { recordStat, SM } from '../features/feature-stats.js';
-import { updateMsgCount } from './ui-chat.js';
+import { updateMsgCount } from './token-meter.js';
 
 let _autocompleteState = {
     open: false,

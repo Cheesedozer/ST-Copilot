@@ -2,16 +2,20 @@ import { EXT_DISPLAY, I } from '../constants.js';
 import { getSettings, saveSettings, getCurrentSession, addMessage, saveSessionsToMetadata } from '../session.js';
 import { escHtml } from '../utils/util-dom.js';
 import { bringWindowToFront } from '../ui/ui-window.js';
-import { applySearchReplaceToField } from '../utils/util-text.js';
 import {
-    getCharFieldValue, stripCharCreationBlock, stripCharChangesBlock,
-    createCharacterAPI, groupChangesByCharacter, applyCardOpsEngine, undoCardEdit,
+    previewCharChange,
+    stripCharCreationBlock,
+    stripCharChangesBlock,
+    createCharacterAPI,
+    groupChangesByCharacter,
+    applyCardOpsEngine,
+    undoCardEdit,
 } from './feature-character-engine.js';
 import { openTextDiffModal } from '../utils/util-diff.js';
 import { createGroupedProposalCard } from '../ui/proposal-card.js';
 
-import { addHistoryToSwipe, _renderMsgBodyContent } from '../ui/ui-chat.js';
-import { appendLBHistoryEl } from './feature-lorebook-ui.js';
+import { addHistoryToSwipe } from '../ui/message-history.js';
+import { appendLBHistoryEl } from '../ui/message-history.js';
 
 export function buildAltGreetingsPicker(container, isOverride = false) {
     if (!container) return;
@@ -439,35 +443,6 @@ function _computeCharChangePreview(c, char) {
     return val.length > 160 ? val.slice(0, 160) + '…' : val;
 }
 
-function _computeCharDiff(c, char) {
-    if (c.field === 'alternate_greetings') {
-        const arr = Array.isArray(char.data?.alternate_greetings) ? char.data.alternate_greetings : [];
-        if (c.action === 'append' || c.action === 'add_greeting') return { original: '', next: String(c.value ?? '') };
-        const idx = (c.index || 1) - 1;
-        const orig = arr[idx] || '';
-        if (c.action === 'remove_greeting') return { original: orig, next: '' };
-        if (c.action === 'overwrite' || c.action === 'replace_greeting') return { original: orig, next: String(c.value ?? '') };
-        if (c.action === 'prepend') return { original: orig, next: String(c.value ?? '') + (orig ? '\n\n' + orig : '') };
-        if (c.action === 'append_text') return { original: orig, next: (orig ? orig + '\n\n' : '') + String(c.value ?? '') };
-        let cur = orig;
-        for (const p of (c.patches || [])) cur = applySearchReplaceToField(cur, p.search || p.anchor || '', p.replace ?? '').result;
-        return { original: orig, next: cur };
-    }
-    const orig = String(getCharFieldValue(char, c.field) || '');
-    if (c.action === 'overwrite' || c.action === 'rename_character') return { original: orig, next: String(c.value ?? '') };
-    if (c.action === 'prepend') return { original: orig, next: String(c.value ?? '') + (orig ? '\n\n' + orig : '') };
-    if (c.action === 'append_text') return { original: orig, next: (orig ? orig + '\n\n' : '') + String(c.value ?? '') };
-    if (c.action === 'set_tags') return { original: orig, next: (c.tags || []).join(', ') };
-    if (c.action === 'add_tags') return { original: orig, next: [...new Set([...orig.split(',').map(s => s.trim()).filter(Boolean), ...(c.tags || [])])].join(', ') };
-    if (c.action === 'remove_tags') {
-        const rm = new Set((c.tags || []).map(t => t.toLowerCase()));
-        return { original: orig, next: orig.split(',').map(s => s.trim()).filter(s => s && !rm.has(s.toLowerCase())).join(', ') };
-    }
-    let cur = orig;
-    for (const p of (c.patches || [])) cur = applySearchReplaceToField(cur, p.search || p.anchor || '', p.replace ?? '').result;
-    return { original: orig, next: cur };
-}
-
 function _buildCharProposalCardForCharacter(changes, msgEl, char) {
     const msgId = msgEl.dataset.id;
     const actionBadges = {
@@ -513,7 +488,7 @@ function _buildCharProposalCardForCharacter(changes, msgEl, char) {
         title: `Proposed Card Edits: ${char.name}`,
         items,
         onDiff: (item) => {
-            const { original, next } = _computeCharDiff(item.data, char);
+            const { original, next } = previewCharChange(item.data, char);
             openTextDiffModal(`Diff: ${item.title} (${char.name})`, original, next);
         },
         renderEditPanel: (item, container) => {

@@ -38,7 +38,7 @@ function setupCanonMemoryHost({ activeIdx = 0 } = {}) {
         chat: [],
         chatId: 'chat_1',
         chatMetadata: {},
-        world_names: ['GuildLore', 'OtherWorld'],
+        getWorldInfoNames: () => ['GuildLore', 'OtherWorld'],
         worldInfoSettings: { globalSelect: [] },
         powerUserSettings: {},
         extensionSettings: {

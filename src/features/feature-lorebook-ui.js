@@ -1,15 +1,24 @@
+import { appendLBHistoryEl } from '../ui/message-history.js';
 import { EXT_DISPLAY, I, THEME_PRESETS, EMBEDDED_BOOK_KEY } from '../constants.js';
 import { state } from '../state.js';
-import { getSettings, saveSettings, getCurrentSession, addMessage, deleteMsg, saveSessionsToMetadata } from '../session.js';
+import { getSettings, saveSettings, getCurrentSession, addMessage, saveSessionsToMetadata } from '../session.js';
 import { _dbgAdd } from '../utils/util-debug.js';
 import { escHtml, showCustomDialog, copyText } from '../utils/util-dom.js';
 import {
-    fetchWorldInfoBook, saveWorldInfoBook, wiEntriesToArray, getDisplayName,
-    getActiveLorebookNames, getEntryOverrideKey, buildLorebookContextBlock,
-    stripLBChangesBlock, resolveLBChangeTarget, applyLBChangesEngine,
-    undoLorebookEdit, wiCache, lastActiveEntries,
+    fetchWorldInfoBook,
+    saveWorldInfoBook,
+    wiEntriesToArray,
+    getDisplayName,
+    getActiveLorebookNames,
+    getEntryOverrideKey,
+    buildLorebookContextBlock,
+    stripLBChangesBlock,
+    resolveLBChangeTarget,
+    applyLBChangesEngine,
+    wiCache,
+    lastActiveEntries,
 } from './feature-lorebook-engine.js';
-import { getActivePersonaId, getHostWorldInfoModule, getHostUtilsModule, getWorldNames, createWorldInfoBook } from '../core/st-bridge.js';
+import { getCharacterLorebookBindings, getChatLorebook, getGlobalLorebooks, getPersonaLorebook, getWorldNames, createWorldInfoBook } from '../core/st-bridge.js';
 import { createChangeset, undoChangeset } from '../core/backup.js';
 import { attachToWorkspace, getEffectiveWorkspaceItems, attachWorkspaceItem, setWorkspaceItemMode, detachWorkspaceItem } from '../core/workspace.js';
 import { applySearchReplaceToField } from '../utils/util-text.js';
@@ -18,7 +27,8 @@ import { createGroupedProposalCard } from '../ui/proposal-card.js';
 import { renderContextPills } from '../ui/ui-composer.js';
 
 import { applyCustomTheme, bringWindowToFront } from '../ui/ui-window.js';
-import { updateMsgCount, scrollToBottom, _renderMsgBodyContent, addHistoryToSwipe } from '../ui/ui-chat.js';
+import { addHistoryToSwipe } from '../ui/message-history.js';
+import { updateMsgCount } from '../ui/token-meter.js';
 import { recordStat, SM } from './feature-stats.js';
 
 export function reconstructLBChangesBlock(pendingChanges) {
@@ -46,113 +56,6 @@ export function openDiffModal(change, originalEntry) {
     const entryName = change.name || originalEntry?.comment || `Entry #${change.uid || '?'}`;
     const title = `Diff: "${entryName}" in ${change.worldName || '?'}`;
     openTextDiffModal(title, originalContent, newContent);
-}
-
-export function renderLBHistoryContent(msg, contentEl) {
-    contentEl.innerHTML = '';
-    const lines = msg.appliedLines || [];
-    const accepted = lines.filter(l => l.includes('ACCEPTED')).length;
-    const rejected = lines.filter(l => l.includes('REJECTED')).length;
-    const dismissed = lines.filter(l => l.includes('DISMISSED')).length;
-
-    const summaryParts = [];
-    if (accepted) summaryParts.push(`${accepted} applied`);
-    if (rejected) summaryParts.push(`${rejected} rejected`);
-    if (dismissed) summaryParts.push(`${dismissed} dismissed`);
-    const summaryStr = summaryParts.length ? summaryParts.join(', ') : `${lines.length} change${lines.length !== 1 ? 's' : ''}`;
-
-    const summaryRow = document.createElement('div');
-    summaryRow.style.cssText = 'font-size:12px;font-weight:600;color:var(--scp-text);margin-bottom:4px';
-    summaryRow.textContent = `System Notification: ${summaryStr}`;
-    contentEl.appendChild(summaryRow);
-
-    if (lines.length) {
-        const details = document.createElement('details');
-        details.className = 'scp-hist-details';
-        const summary = document.createElement('summary');
-        summary.className = 'scp-hist-summary';
-        summary.textContent = 'Show details';
-        details.appendChild(summary);
-
-        const detailsBody = document.createElement('div');
-        detailsBody.className = 'scp-hist-body';
-        for (const line of lines) {
-            const stripped = line.replace(/\*\*/g, '').replace(/`/g, '');
-            const isAccepted = stripped.includes('ACCEPTED');
-            const isRejected = stripped.includes('REJECTED') && !stripped.includes('DISMISSED');
-            const dot = document.createElement('div');
-            dot.className = 'scp-hist-item';
-            dot.style.cssText = `display:flex;align-items:baseline;gap:6px;padding:2px 0;font-size:11px;color:${isAccepted ? 'var(--scp-success)' : isRejected ? 'var(--scp-danger)' : 'var(--scp-text-muted)'}`;
-            const marker = document.createElement('span');
-            marker.style.cssText = `width:5px;height:5px;border-radius:50%;background:currentColor;flex-shrink:0;margin-top:5px;display:inline-block`;
-            const text = document.createElement('span');
-            const m2 = stripped.match(/(?:ACCEPTED|REJECTED|DISMISSED[^:]*): (.+)/);
-            text.textContent = m2 ? m2[1] : stripped;
-            dot.appendChild(marker);
-            dot.appendChild(text);
-            detailsBody.appendChild(dot);
-        }
-        details.appendChild(detailsBody);
-        contentEl.appendChild(details);
-    }
-}
-
-export function appendLBHistoryEl(msg, afterMsgId = null) {
-    const c = document.getElementById('scp-messages');
-    if (!c) return;
-    c.querySelector('.scp-empty-state')?.remove();
-
-    const wrap = document.createElement('div');
-    wrap.className = 'scp-msg scp-msg-lb-history';
-    wrap.dataset.id = msg.id;
-
-    const avatar = document.createElement('div');
-    avatar.className = 'scp-msg-avatar scp-msg-avatar-lb';
-    
-    if (msg.isCharEditHistory) {
-        avatar.innerHTML = '<i class="fa-solid fa-user-pen" style="font-size:14px; padding-left:1px;"></i>';
-    } else if (msg.isPersonaEditHistory) {
-        avatar.innerHTML = '<i class="fa-solid fa-id-card" style="font-size:14px; padding-left:1px;"></i>';
-    } else if (msg.isChatEditHistory) {
-        avatar.innerHTML = '<i class="fa-solid fa-comments" style="font-size:14px; padding-left:1px;"></i>';
-    } else {
-        avatar.innerHTML = I.book;
-    }
-
-    const body = document.createElement('div');
-    body.className = 'scp-msg-body';
-
-    const contentEl = document.createElement('div');
-    contentEl.className = 'scp-msg-content scp-lb-history-content';
-    renderLBHistoryContent(msg, contentEl);
-
-    const meta = document.createElement('div');
-    meta.className = 'scp-msg-meta';
-    meta.textContent = new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
-    const closeBtn = document.createElement('button');
-    closeBtn.className = 'scp-msg-btn scp-lb-history-close';
-    closeBtn.innerHTML = I.x;
-    closeBtn.title = 'Dismiss notification';
-    closeBtn.addEventListener('click', () => {
-        const session = getCurrentSession();
-        deleteMsg(session, msg.id);
-        wrap.remove();
-        updateMsgCount(session);
-    });
-
-    body.appendChild(contentEl);
-    body.appendChild(closeBtn);
-    body.appendChild(meta);
-    wrap.appendChild(avatar); wrap.appendChild(body);
-    
-    const anchor = afterMsgId
-        ? (c.querySelector(`.scp-lb-proposal-card[data-for="${afterMsgId}"]`) || c.querySelector(`.scp-msg[data-id="${afterMsgId}"]`))
-        : null;
-    if (anchor) anchor.after(wrap);
-    else c.appendChild(wrap);
-    updateMsgCount(getCurrentSession());
-    if (!anchor) scrollToBottom();
 }
 
 export function logLBHistoryChanges(changes, statusStr, afterMsgId = null) {
@@ -658,24 +561,12 @@ export async function refreshLorebookList() {
 
     await Promise.all(visibleNames.slice(0, 40).map(name => fetchWorldInfoBook(name).catch(() => null)));
 
-    const ST_WorldInfo = getHostWorldInfoModule();
-    const ST_Utils = getHostUtilsModule();
-
-    const globalBooks = ST_WorldInfo?.selected_world_info || (ctx.worldInfoSettings?.globalSelect || []);
-    const chatMetadata = window.chat_metadata || ctx.chatMetadata || {};
-    const chatBook = chatMetadata.world_info || null;
-
-    const pu = window.power_user || ctx.powerUserSettings || {};
-    let personaBook = pu.persona_description_lorebook || null;
-    if (!personaBook) {
-        const personaId = getActivePersonaId();
-        if (personaId && pu.persona_descriptions?.[personaId]?.lorebook) {
-            personaBook = pu.persona_descriptions[personaId].lorebook;
-        }
-    }
+    const globalBooks = getGlobalLorebooks();
+    const chatBook = getChatLorebook();
+    const personaBook = getPersonaLorebook();
 
     const charBooks = new Set();
-    const chars = window.characters || ctx.characters || [];
+    const chars = ctx.characters || [];
     const targetIndices = [];
     if (ctx.groupId && Array.isArray(ctx.groups)) {
         const grp = ctx.groups.find(g => g.id === ctx.groupId);
@@ -688,17 +579,9 @@ export async function refreshLorebookList() {
     for (const idx of targetIndices) {
         const char = chars[idx];
         if (!char) continue;
-        if (char.data?.extensions?.world) charBooks.add(char.data.extensions.world);
-        if (ST_WorldInfo?.world_info?.charLore && Array.isArray(ST_WorldInfo.world_info.charLore)) {
-            let fileName = char.avatar ? char.avatar.replace(/\.[^/.]+$/, '') : null;
-            if (ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
-                fileName = ST_Utils.getCharaFilename(idx);
-            }
-            const charLore = ST_WorldInfo.world_info.charLore.find(e => e.name === fileName);
-            if (charLore && Array.isArray(charLore.extraBooks)) {
-                charLore.extraBooks.forEach(b => charBooks.add(b));
-            }
-        }
+        const { primary, extraBooks } = getCharacterLorebookBindings(char) || {};
+        if (primary) charBooks.add(primary);
+        extraBooks?.forEach(b => charBooks.add(b));
     }
 
     const getSourceInfo = (name) => {
@@ -808,7 +691,6 @@ export async function renderEntryList(bookName, search = '') {
     const entries = wiEntriesToArray(data);
     const s = getSettings();
     const overrides = s.lorebookEntryOverrides || {};
-    const isBookSelected = (s.lorebookSelectedBooks || []).includes(bookName);
     const activeEntryUids = new Set(
         lastActiveEntries.filter(e => e.bookName === bookName).map(e => e.uid)
     );
@@ -1060,7 +942,7 @@ export function setupLorebookManagerListeners() {
         const s = getSettings();
         Object.values(wiCache[state.lbActiveBook].entries).forEach(e => { s.lorebookEntryOverrides[getEntryOverrideKey(state.lbActiveBook, e)] = true; });
         saveSettings(); renderEntryList(state.lbActiveBook, state.lbSearchQuery);
-        import('../ui/ui-chat.js').then(m => m.updateMsgCount(getCurrentSession()));
+        updateMsgCount(getCurrentSession());
     });
     
     document.getElementById('scp-lb-disable-all')?.addEventListener('click', () => {
@@ -1068,7 +950,7 @@ export function setupLorebookManagerListeners() {
         const s = getSettings();
         Object.values(wiCache[state.lbActiveBook].entries).forEach(e => { s.lorebookEntryOverrides[getEntryOverrideKey(state.lbActiveBook, e)] = false; });
         saveSettings(); renderEntryList(state.lbActiveBook, state.lbSearchQuery);
-        import('../ui/ui-chat.js').then(m => m.updateMsgCount(getCurrentSession()));
+        updateMsgCount(getCurrentSession());
     });
     
     document.getElementById('scp-lb-reset-overrides')?.addEventListener('click', async () => {
@@ -1078,7 +960,7 @@ export function setupLorebookManagerListeners() {
         const s = getSettings();
         if (wiCache[state.lbActiveBook]) Object.values(wiCache[state.lbActiveBook].entries).forEach(e => { delete s.lorebookEntryOverrides[getEntryOverrideKey(state.lbActiveBook, e)]; });
         saveSettings(); renderEntryList(state.lbActiveBook, state.lbSearchQuery);
-        import('../ui/ui-chat.js').then(m => m.updateMsgCount(getCurrentSession()));
+        updateMsgCount(getCurrentSession());
     });
 
     document.getElementById('scp-lb-add-entry')?.addEventListener('click', addNewEntry);
@@ -1111,13 +993,13 @@ export function setupLorebookManagerListeners() {
             ['scp-lb-inj-default', 'scp-lb-inj-force-on', 'scp-lb-inj-force-off'].forEach(bid => document.getElementById(bid)?.classList.remove('active'));
             document.getElementById(id)?.classList.add('active');
             showEntryDetail(state.lbEntryDetailEntry, state.lbEntryDetailBook);
-            import('../ui/ui-chat.js').then(m => m.updateMsgCount(getCurrentSession()));
+            updateMsgCount(getCurrentSession());
         });
     });
 
     const ctx = SillyTavern.getContext();
-    const es = ctx.eventSource || window.eventSource;
-    const et = ctx.event_types || window.event_types || {};
+    const es = ctx.eventSource;
+    const et = ctx.event_types || {};
     es?.on?.(et.WORLDINFO_UPDATED || 'worldinfo_updated', (name) => {
         const overlay = document.getElementById('scp-lb-overlay');
         if (!overlay || overlay.style.display === 'none') return;

@@ -8,14 +8,13 @@
 
 import { EMBEDDED_BOOK_KEY } from '../constants.js';
 import { getSettings, getActiveSession, linkEntityToSession, unlinkEntityFromSession, saveSessionsToMetadata } from '../session.js';
-import { getAllCharacters, getWorldNames, getActivePersonaId, getHostWorldInfoModule, getHostUtilsModule } from './st-bridge.js';
+import { getAllCharacters, getWorldNames, getActivePersonaId, getCharacterLorebookBindings } from './st-bridge.js';
 import { escHtml } from '../utils/util-dom.js';
-import { getTagsForCharacter, getUserPersona } from '../utils/util-st.js';
+import { getTagsForCharacter } from '../utils/util-st.js';
 import {
     getActiveCharacterEntities,
     isCharacterExcluded,
     buildSingleCharacterBlockForEntity,
-    getCharFieldValue,
 } from '../features/feature-character-engine.js';
 import {
     getActiveLorebookNames,
@@ -42,29 +41,8 @@ export function workspaceItemKey(type, id) {
 }
 
 export function getCharacterBoundLorebooks(char) {
-    if (!char) return { primary: null, extra: [] };
-    const ctx = SillyTavern.getContext();
-    const ST_WorldInfo = getHostWorldInfoModule();
-    const ST_Utils = getHostUtilsModule();
-    const primary = char.data?.extensions?.world || char.world || null;
-
-    let fileName = String(char.avatar || '').replace(/\.png$/i, '');
-    const chIdx = (ctx.characters || []).findIndex(c => c?.avatar === char.avatar);
-    if (chIdx >= 0 && ST_Utils && typeof ST_Utils.getCharaFilename === 'function') {
-        try { fileName = ST_Utils.getCharaFilename(chIdx); } catch (_) {}
-    }
-
-    const charLoreList = ST_WorldInfo?.world_info?.charLore
-        || (typeof window !== 'undefined' ? window.world_info?.charLore : null)
-        || ctx.world_info?.charLore
-        || [];
-
-    let extra = [];
-    if (Array.isArray(charLoreList)) {
-        const match = charLoreList.find(e => e && (e.name === fileName || e.name === char.avatar));
-        if (Array.isArray(match?.extraBooks)) extra = [...match.extraBooks];
-    }
-    return { primary: primary || null, extra };
+    const bindings = char ? getCharacterLorebookBindings(char) : null;
+    return { primary: bindings?.primary || null, extra: bindings?.extraBooks || [] };
 }
 
 /**
@@ -129,16 +107,6 @@ export function setWorkspaceItemMode(session, type, id, mode) {
     // Allows overriding an auto-active character or lorebook into index/muted/full mode.
     attachWorkspaceItem(session, { type, id, mode: validMode, autoLinked: false });
     return true;
-}
-
-export function cycleWorkspaceItemMode(session, type, id) {
-    const items = getEffectiveWorkspaceItems(session);
-    const key = workspaceItemKey(type, id);
-    const cur = items.find(it => workspaceItemKey(it.type, it.id) === key);
-    const order = ['full', 'index', 'muted'];
-    const next = order[(order.indexOf(cur?.mode || 'index') + 1) % order.length];
-    setWorkspaceItemMode(session, type, id, next);
-    return next;
 }
 
 export function removeWorkspaceItem(session, type, id) {

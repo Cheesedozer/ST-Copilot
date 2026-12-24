@@ -3,7 +3,6 @@
 // chat/character locks, and uploads new avatars via POST /api/avatars/upload.
 // NEVER calls /api/avatars/delete so user avatar files are never destroyed.
 
-import { EXT_DISPLAY } from '../constants.js';
 import {
     getSTContext,
     getPowerUserSettings,
@@ -73,15 +72,10 @@ const MINIMAL_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lE
 
 function _base64ToBlob(base64, mime = 'image/png') {
     const clean = String(base64 || MINIMAL_PNG_BASE64).replace(/^data:[^;]+;base64,/, '');
-    if (typeof atob === 'function') {
-        const bin = atob(clean);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        return new Blob([bytes], { type: mime });
-    }
-    // Node.js fallback
-    const buf = Buffer.from(clean, 'base64');
-    return new Blob([buf], { type: mime });
+    const bin = atob(clean);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: mime });
 }
 
 let _noteIdSeq = 0;
@@ -288,7 +282,6 @@ export function buildStructuredUserPersonaXml(identifier = null, fallbackText = 
 function _savePowerUser() {
     const ctx = getSTContext();
     if (typeof ctx.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
-    else if (typeof window !== 'undefined' && typeof window.saveSettingsDebounced === 'function') window.saveSettingsDebounced();
 }
 
 function _syncActivePersonaMirrors(avatarId, name, descObj) {
@@ -316,6 +309,20 @@ function _syncActivePersonaMirrors(avatarId, name, descObj) {
     const hostMod = getHostPersonasModule();
     try { hostMod?.setPersonaDescription?.(); } catch (_) {}
     emitPersonaUpdated(avatarId);
+}
+
+/**
+ * Copilot 3.1.0 and older could leave a nameless persona filed under the avatar "undefined".
+ * No avatar file can have that name, so the entry is always junk.
+ */
+export function removeJunkPersona() {
+    const { personas, persona_descriptions: descriptions } = getPowerUserSettings();
+    const found = [personas, descriptions].filter(map => map && Object.hasOwn(map, 'undefined'));
+    if (!found.length) return false;
+    for (const map of found) delete map.undefined;
+    _savePowerUser();
+    _dbgAdd('PERSONA_JUNK_REMOVED', {});
+    return true;
 }
 
 /**
@@ -515,18 +522,10 @@ export async function createPersona({
 
     const hostMod = getHostPersonasModule();
     try { await hostMod?.getUserAvatars?.(false); } catch (_) {}
-    try { hostMod?.initPersona?.(); } catch (_) {}
 
     if (switchTo === true) {
         try {
-            if (typeof hostMod?.setUserAvatar === 'function') {
-                await hostMod.setUserAvatar(avatarId);
-            } else {
-                const ctx = getSTContext();
-                if (typeof window !== 'undefined') window.user_avatar = avatarId;
-                ctx.name1 = cleanName;
-                _syncActivePersonaMirrors(avatarId, cleanName, pu.persona_descriptions[avatarId]);
-            }
+            await hostMod.setUserAvatar(avatarId);
         } catch (e) {
             _dbgAdd('PERSONA_SWITCH_FAILED', { avatarId, error: e.message });
         }
@@ -809,7 +808,6 @@ export async function editPersona(identifier, ops) {
         if (chatLockMutated && typeof ctx.saveMetadata === 'function') {
             try { await ctx.saveMetadata(); } catch (_) {}
         }
-        try { getHostPersonasModule()?.initPersona?.(); } catch (_) {}
     }
 
     return {
@@ -849,7 +847,6 @@ export async function undoPersonaEdit(avatarId, backupId) {
             try { await ctx.saveMetadata(); } catch (_) {}
         }
     }
-    try { getHostPersonasModule()?.initPersona?.(); } catch (_) {}
     return true;
 }
 

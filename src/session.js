@@ -11,9 +11,7 @@ import { _dbgAdd, _dbgDiffSettings } from './utils/util-debug.js';
 import { promptHash } from './utils/util-text.js';
 import {
     INDEX_FILE_ID,
-    saveUserJsonFile,
     deleteUserJsonFile,
-    loadUserJsonFile,
     isContextCurrent,
     syncContextBucket,
     getActiveViewBucket,
@@ -27,6 +25,7 @@ import {
     setSessionPinned,
     isActiveSessionPinned,
     linkEntityToSession,
+    relinkRenamedChat,
     unlinkEntityFromSession,
     listCentralSessions,
     clearAllCentralSessions,
@@ -43,6 +42,7 @@ export {
     setSessionPinned,
     isActiveSessionPinned,
     linkEntityToSession,
+    relinkRenamedChat,
     unlinkEntityFromSession,
     listCentralSessions,
     clearAllCentralSessions,
@@ -289,7 +289,7 @@ function _migrateDefaultPrompts(s) {
 
 export function saveSettings() {
     SillyTavern.getContext().saveSettingsDebounced();
-    _dbgDiffSettings();
+    _dbgDiffSettings(getSettings());
 }
 
 // ─── ST Context Helpers ─────────────────────────────────────────────────────
@@ -400,8 +400,8 @@ export function getBindingKey() {
     } else {
         const chIdx = (ctx.characterId !== undefined && ctx.characterId !== null)
             ? ctx.characterId
-            : (typeof window.this_chid !== 'undefined' && window.this_chid !== null ? window.this_chid : null);
-        const chars = ctx.characters || (typeof window !== 'undefined' ? window.characters : null);
+            : null;
+        const chars = ctx.characters;
         const ch = chIdx !== null ? chars?.[chIdx] : null;
         if (ch?.avatar) {
             charId = String(ch.avatar);
@@ -410,16 +410,7 @@ export function getBindingKey() {
         }
     }
 
-    let chatId = _currentChatId(ctx) || 'default';
-    try {
-        if (chatId === 'default' || !chatId) {
-            if (typeof window.chat_file_name === 'string' && window.chat_file_name) {
-                chatId = String(window.chat_file_name);
-            } else if (typeof window.chat_id !== 'undefined' && window.chat_id !== null) {
-                chatId = String(window.chat_id);
-            }
-        }
-    } catch (_) {}
+    const chatId = _currentChatId(ctx) || 'default';
 
     return { charId, chatId };
 }
@@ -462,17 +453,13 @@ export function hasSessionOverrides() {
 
 // ─── Storage Subsystem (v5 Centralized Registry) ─────────────────────────────
 
-export async function saveSessionFile(file_id, payload, useKeepalive = false) {
-    return saveUserJsonFile(file_id, payload, useKeepalive);
-}
+
 
 export async function deleteSessionFile(file_id) {
     return deleteUserJsonFile(file_id);
 }
 
-export async function loadSessionFile(file_id) {
-    return loadUserJsonFile(file_id);
-}
+
 
 export function isBucketForCurrentChat() {
     return isContextCurrent();
@@ -486,9 +473,7 @@ export async function initChatBucket({ forceReset = false } = {}) {
     });
 }
 
-export async function commitBucketChanges(force = false) {
-    return commitActiveSessionChanges(force);
-}
+
 
 export function saveSessionsToMetadata() {
     commitActiveSessionChanges(false);
@@ -557,20 +542,9 @@ export function addMessage(session, role, content, extra = {}) {
     return msg;
 }
 
-export function insertMessageAfter(session, afterMsgId, role, content, extra = {}) {
-    const msg = { id: genId('msg'), role, content, timestamp: Date.now(), ...extra };
-    const idx = afterMsgId ? session.messages.findIndex(m => m.id === afterMsgId) : -1;
-    if (idx !== -1) session.messages.splice(idx + 1, 0, msg);
-    else session.messages.push(msg);
-    if (session.messages.length > 400) session.messages = session.messages.slice(-400);
-    saveSessionsToMetadata();
-    return msg;
-}
 
-export function updateMessage(session, msgId, newContent) {
-    const msg = session.messages.find(m => m.id === msgId);
-    if (msg) { msg.content = newContent; saveSessionsToMetadata(); }
-}
+
+
 
 export function truncateAfter(session, msgId) {
     const idx = session.messages.findIndex(m => m.id === msgId);
@@ -595,9 +569,6 @@ export function expandMacros(text) {
         const ctx = SillyTavern.getContext();
         if (typeof ctx.substituteParams === 'function') {
             return ctx.substituteParams(text);
-        }
-        if (typeof window.substituteParams === 'function') {
-            return window.substituteParams(text, ctx.name1, ctx.name2);
         }
     } catch (e) {
         console.warn(`[${EXT_DISPLAY}] Macro expansion error:`, e);

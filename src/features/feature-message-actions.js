@@ -10,7 +10,8 @@ import { getSettings, getCurrentSession, getActiveSession } from '../session.js'
 import { getSTContext } from '../core/st-bridge.js';
 import { escHtml, autoResize } from '../utils/util-dom.js';
 import { showWindow, bringWindowToFront } from '../ui/ui-window.js';
-import { getPickedChatIndices, setPickedChatIndices, updateMsgCount } from '../ui/ui-chat.js';
+import { getPickedChatIndices, setPickedChatIndices } from '../ui/ui-chat.js';
+import { updateMsgCount } from '../ui/token-meter.js';
 import { renderContextPills } from '../ui/ui-composer.js';
 
 const BTN_CLASS = 'scp-mes-ask-btn';
@@ -321,8 +322,8 @@ export function initChatMessageActions() {
     _initialized = true;
 
     const ctx = getSTContext();
-    const es = ctx.eventSource || (typeof window !== 'undefined' ? window.eventSource : null);
-    const et = ctx.event_types || (typeof window !== 'undefined' ? window.event_types : null) || {};
+    const es = ctx.eventSource;
+    const et = ctx.event_types || {};
     if (es && typeof es.on === 'function') {
         const evts = [
             et.CHAT_CHANGED || 'chat_id_changed',

@@ -2,7 +2,7 @@ import { DEFAULT_TOOLS_PROMPT, TOOL_CALL_FORMAT_BLOCK, TOOL_DEFINITIONS } from '
 import { getSettings, getCurrentSession, getEffectiveSettings } from '../session.js';
 import { getSessionPreset, readPresetItems } from './feature-preset-engine.js';
 import { _ensureWrapped } from '../utils/util-text.js';
-import { getCharInfo, getTagsForCharacter } from '../utils/util-st.js';
+import { getTagsForCharacter } from '../utils/util-st.js';
 import { getWorldNames, getAllCharacters, getRequestHeaders } from '../core/st-bridge.js';
 import { getWorkspaceLorebookNames, getWorkspaceCharacterEntities, getCharacterBoundLorebooks } from '../core/workspace.js';
 import { fetchWorldInfoBook, getDisplayName, getActiveLorebookNames, wiEntriesToArray, isEntryOutlet, getEntryOutletName, getBookSourceType } from './feature-lorebook-engine.js';
@@ -56,518 +56,551 @@ export function getEnabledTools() {
     return tools;
 }
 
-export async function executeTool(toolName, toolInput) {
-    const ctx = SillyTavern.getContext();
-    switch (toolName) {
-        case 'read_preset':
-            return readPresetItems(getSessionPreset(getCurrentSession()), toolInput || {});
-        case 'get_card_craft_guide':
-            return { guide: getCardCraftGuideText(getEffectiveSettings()) };
-        case 'search_chat': {
-            const msgs = ctx.chat || [];
-            let rawQueries = Array.isArray(toolInput.queries) ? toolInput.queries : (Array.isArray(toolInput.query) ? toolInput.query : [toolInput.query || '']);
-            const parsedQueries = rawQueries.map(q => {
-                const s = String(q);
-                const regexMatch = s.match(/^\/(.+)\/([gimsuy]*)$/);
-                if (regexMatch) {
-                    try { return { type: 'regex', re: new RegExp(regexMatch[1], regexMatch[2]) }; } catch(_) {}
-                }
-                return { type: 'text', lq: s.toLowerCase() };
-            });
-            const role = toolInput.role || 'all';
-            const fromIdx = toolInput.from_index ?? 0;
-            const toIdx = toolInput.to_index ?? msgs.length - 1;
-            const maxResults = Math.min(toolInput.max_results ?? 10, 50);
-            const includeContent = toolInput.include_content !== false;
-            
-            const results = [];
-            for (let i = Math.max(0, fromIdx); i <= Math.min(msgs.length - 1, toIdx); i++) {
-                const m = msgs[i];
-                if (role === 'user' && !m.is_user) continue;
-                if (role === 'assistant' && m.is_user) continue;
-                const text = m.mes || '';
-                
-                let matched = false;
-                for (const pq of parsedQueries) {
-                    if (pq.type === 'regex' && pq.re) {
-                        pq.re.lastIndex = 0;
-                        if (pq.re.test(text)) { matched = true; break; }
-                    } else {
-                        if (text.toLowerCase().includes(pq.lq)) { matched = true; break; }
-                        const tokens = pq.lq.split(/\s+/).filter(Boolean);
-                        if (tokens.length > 1 && tokens.every(t => text.toLowerCase().includes(t))) { matched = true; break; }
-                    }
-                }
-                
-                if (matched) {
-                    const entry = { index: i, role: m.is_user ? 'user' : 'assistant', name: m.name || (m.is_user ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')) };
-                    if (includeContent) entry.content = text.length > 500 ? text.slice(0, 500) + '...[truncated]' : text;
-                    results.push(entry);
-                    if (results.length >= maxResults) break;
-                }
-            }
-            return { found: results.length, results, note: `Use 'index' values in chat-changes proposals. Total messages searched: ${Math.min(msgs.length - 1, toIdx) - Math.max(0, fromIdx) + 1}` };
-        }
-        case 'list_lorebooks':
-        case 'get_lorebooks': {
-            const activeSet = new Set(getActiveLorebookNames());
-            const wsBooks = getWorkspaceLorebookNames();
-            const combined = [...new Set([...activeSet, ...wsBooks])];
-            const books = [];
-            for (const name of combined) {
-                const data = await fetchWorldInfoBook(name).catch(() => null);
-                const entries = data ? wiEntriesToArray(data) : [];
-                let enabledCount = 0, disabledCount = 0, constantCount = 0, outletCount = 0;
-                for (const e of entries) {
-                    if (e.disable) disabledCount++;
-                    else enabledCount++;
-                    if (e.constant && !e.disable) constantCount++;
-                    if (isEntryOutlet(e)) outletCount++;
-                }
-                books.push({
-                    name,
-                    displayName: getDisplayName(name),
-                    source: activeSet.has(name) ? getBookSourceType(name) : 'workspace',
-                    inWorkspace: wsBooks.includes(name),
-                    entryCount: entries.length,
-                    enabledCount,
-                    disabledCount,
-                    constantCount,
-                    outletCount,
-                });
-            }
-            return {
-                books,
-                total: books.length,
-                note: 'Use list_all_lorebooks to discover unbound installed books, or list_lorebook_entries / search_lorebook_entries to inspect entries.',
-            };
-        }
-        case 'list_all_lorebooks': {
-            let diskNames = getWorldNames();
-            if (!diskNames.length) {
-                try {
-                    const res = await fetch('/api/worldinfo/list', {
-                        method: 'POST',
-                        headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
-                        body: '{}',
-                    });
-                    if (res.ok) {
-                        const listData = await res.json();
-                        if (Array.isArray(listData)) diskNames = listData;
-                    }
-                } catch (_) {}
-            }
-            const activeSet = new Set(getActiveLorebookNames());
-            const wsSet = new Set(getWorkspaceLorebookNames());
-            const allNames = [...new Set([...diskNames, ...activeSet, ...wsSet])].sort((a, b) => String(a).localeCompare(String(b)));
+/** Finds a lorebook by file or display name, ignoring case when there is no exact match. */
+function resolveBookName(requested) {
+    const known = [...new Set([...getActiveLorebookNames(), ...getWorkspaceLorebookNames(), ...getWorldNames()])];
+    const lower = requested.toLowerCase();
+    return known.find(n => n === requested || getDisplayName(n) === requested)
+        || known.find(n => n.toLowerCase() === lower || getDisplayName(n).toLowerCase() === lower)
+        || requested;
+}
 
-            // Map bound characters for each lorebook
-            const boundByBook = new Map();
-            for (const c of getAllCharacters()) {
-                if (!c?.name) continue;
-                const { primary, extra } = getCharacterBoundLorebooks(c);
-                if (primary) {
-                    if (!boundByBook.has(primary)) boundByBook.set(primary, []);
-                    boundByBook.get(primary).push(`${c.name} (primary)`);
-                }
-                for (const ex of extra) {
-                    if (!boundByBook.has(ex)) boundByBook.set(ex, []);
-                    boundByBook.get(ex).push(`${c.name} (extra)`);
-                }
-            }
-
-            const lq = String(toolInput?.query || '').trim().toLowerCase();
-            const filtered = allNames.filter(n => !lq || String(n).toLowerCase().includes(lq) || getDisplayName(n).toLowerCase().includes(lq));
-            const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
-            const limit = Math.min(200, Math.max(1, Math.floor(Number(toolInput?.limit) || 50)));
-            const page = filtered.slice(offset, offset + limit);
-
-            return {
-                total: filtered.length,
-                offset,
-                limit,
-                hasMore: offset + page.length < filtered.length,
-                books: page.map(name => ({
-                    name,
-                    displayName: getDisplayName(name),
-                    isActive: activeSet.has(name),
-                    inWorkspace: wsSet.has(name),
-                    boundCharacters: boundByBook.get(name) || [],
-                })),
-            };
-        }
-        case 'list_lorebook_entries': {
-            const knownBooks = [...new Set([...getActiveLorebookNames(), ...getWorkspaceLorebookNames(), ...getWorldNames()])];
-            const requested = String(toolInput?.book_name || '').trim();
-            const bookName = knownBooks.find(n => n === requested || getDisplayName(n) === requested)
-                || knownBooks.find(n => n.toLowerCase() === requested.toLowerCase() || getDisplayName(n).toLowerCase() === requested.toLowerCase())
-                || requested;
-            if (!bookName) return { error: 'book_name is required. Call list_lorebooks or list_all_lorebooks first.' };
-            const data = await fetchWorldInfoBook(bookName).catch(() => null);
-            if (!data) return { error: `Lorebook "${requested}" not found.` };
-
-            const allEntries = wiEntriesToArray(data);
-            const filter = String(toolInput?.filter || 'all').toLowerCase();
-            let filtered = allEntries.filter(e => {
-                if (filter === 'enabled') return !e.disable;
-                if (filter === 'disabled') return !!e.disable;
-                if (filter === 'constant') return !!e.constant;
-                if (filter === 'outlet') return isEntryOutlet(e);
-                return true;
-            });
-
-            const sort = String(toolInput?.sort || 'order').toLowerCase();
-            if (sort === 'uid') {
-                filtered = [...filtered].sort((a, b) => Number(a.uid) - Number(b.uid));
-            } else if (sort === 'name') {
-                filtered = [...filtered].sort((a, b) => String(a.comment || '').localeCompare(String(b.comment || '')));
-            } else {
-                filtered = [...filtered].sort((a, b) => (Number(a.order ?? 100) - Number(b.order ?? 100)) || (Number(a.uid) - Number(b.uid)));
-            }
-
-            const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
-            const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 50)));
-            const previewChars = Math.min(300, Math.max(0, Math.floor(toolInput?.preview_chars ?? 100)));
-            const page = filtered.slice(offset, offset + limit);
-
-            return {
-                bookName,
-                displayName: getDisplayName(bookName),
-                total: allEntries.length,
-                filteredTotal: filtered.length,
-                offset,
-                limit,
-                hasMore: offset + page.length < filtered.length,
-                entries: page.map(e => {
-                    const content = String(e.content || '');
-                    const outlet = isEntryOutlet(e);
-                    return {
-                        uid: e.uid,
-                        name: e.comment || `Entry #${e.uid}`,
-                        keys: Array.isArray(e.key) ? e.key : [],
-                        secondaryKeys: Array.isArray(e.keysecondary) ? e.keysecondary : [],
-                        enabled: !e.disable,
-                        constant: !!e.constant,
-                        outlet,
-                        outletName: outlet ? (getEntryOutletName(e) || null) : null,
-                        order: e.order ?? 100,
-                        position: e.position ?? 0,
-                        depth: e.depth ?? 4,
-                        probability: e.probability ?? 100,
-                        preview: previewChars > 0
-                            ? (content.length > previewChars ? content.slice(0, previewChars) + '…' : content)
-                            : '',
-                        charCount: content.length,
-                    };
-                }),
-            };
-        }
-        case 'search_lorebook_entries':
-        case 'search_lorebook_entry': {
-            const targetBook = toolInput?.book_name ? String(toolInput.book_name).trim() : '';
-            const scopeBooks = [...new Set([...getActiveLorebookNames(), ...getWorkspaceLorebookNames()])];
-            const allKnown = [...new Set([...scopeBooks, ...getWorldNames()])];
-
-            let booksToSearch = scopeBooks;
-            if (targetBook) {
-                const matched = allKnown.filter(b => b.toLowerCase().includes(targetBook.toLowerCase()) || getDisplayName(b).toLowerCase().includes(targetBook.toLowerCase()));
-                booksToSearch = matched.length ? matched : [targetBook];
-            }
-
-            const rawQueries = Array.isArray(toolInput?.queries)
-                ? toolInput.queries
-                : (Array.isArray(toolInput?.query) ? toolInput.query : [toolInput?.query || '']);
-            const parsedQueries = rawQueries
-                .map(q => String(q || '').trim())
-                .filter(Boolean)
-                .map(s => {
-                    const regexMatch = s.match(/^\/(.+)\/([gimsuy]*)$/);
-                    if (regexMatch) {
-                        try { return { type: 'regex', re: new RegExp(regexMatch[1], regexMatch[2]) }; } catch (_) {}
-                    }
-                    return { type: 'text', lq: s.toLowerCase() };
-                });
-
-            const searchIn = toolInput?.search_in || 'all';
-            const filter = String(toolInput?.filter || 'all').toLowerCase();
-            const onlyConstant = !!toolInput?.only_constant || filter === 'constant';
-            const onlyOutlet = !!toolInput?.only_outlet || filter === 'outlet';
-            const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
-            const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 25)));
-            const snippetChars = Math.min(400, Math.max(40, Math.floor(Number(toolInput?.snippet_chars) || 160)));
-
-            const matches = [];
-            for (const bookName of booksToSearch) {
-                const data = await fetchWorldInfoBook(bookName).catch(() => null);
-                if (!data) continue;
-                for (const entry of wiEntriesToArray(data)) {
-                    const entryOutlet = isEntryOutlet(entry);
-                    if (onlyConstant && !entry.constant) continue;
-                    if (onlyOutlet && !entryOutlet) continue;
-                    if (filter === 'enabled' && entry.disable) continue;
-                    if (filter === 'disabled' && !entry.disable) continue;
-
-                    const name = String(entry.comment || '');
-                    const keys = (Array.isArray(entry.key) ? entry.key : []).join(' ');
-                    const secKeys = (Array.isArray(entry.keysecondary) ? entry.keysecondary : []).join(' ');
-                    const allKeys = secKeys ? `${keys} ${secKeys}` : keys;
-                    const text = String(entry.content || '');
-
-                    let matched = parsedQueries.length === 0;
-                    for (const pq of parsedQueries) {
-                        if (pq.type === 'regex' && pq.re) {
-                            pq.re.lastIndex = 0;
-                            if (searchIn === 'all') matched = pq.re.test(name) || pq.re.test(allKeys) || pq.re.test(text);
-                            else if (searchIn === 'name') matched = pq.re.test(name);
-                            else if (searchIn === 'keys') matched = pq.re.test(allKeys);
-                            else if (searchIn === 'content') matched = pq.re.test(text);
-                        } else {
-                            const lq = pq.lq;
-                            if (searchIn === 'all') matched = name.toLowerCase().includes(lq) || allKeys.toLowerCase().includes(lq) || text.toLowerCase().includes(lq);
-                            else if (searchIn === 'name') matched = name.toLowerCase().includes(lq);
-                            else if (searchIn === 'keys') matched = allKeys.toLowerCase().includes(lq);
-                            else if (searchIn === 'content') matched = text.toLowerCase().includes(lq);
-                        }
-                        if (matched) break;
-                    }
-
-                    if (matched) {
-                        matches.push({
-                            book: getDisplayName(bookName),
-                            worldName: bookName,
-                            uid: entry.uid,
-                            name: name || `Entry #${entry.uid}`,
-                            keys: Array.isArray(entry.key) ? entry.key : [],
-                            enabled: !entry.disable,
-                            disabled: !!entry.disable,
-                            constant: !!entry.constant,
-                            is_constant: !!entry.constant,
-                            outlet: entryOutlet,
-                            is_outlet: entryOutlet,
-                            outlet_name: entryOutlet ? (getEntryOutletName(entry) || null) : null,
-                            order: entry.order ?? 100,
-                            position: entry.position ?? 0,
-                            depth: entry.depth ?? 4,
-                            probability: entry.probability ?? 100,
-                            content_preview: text.length > snippetChars ? text.slice(0, snippetChars) + '…' : text,
-                            charCount: text.length,
-                        });
-                    }
-                }
-            }
-
-            const page = matches.slice(offset, offset + limit);
-            return {
-                found: page.length,
-                totalMatches: matches.length,
-                offset,
-                limit,
-                hasMore: offset + page.length < matches.length,
-                results: page,
-            };
-        }
-        case 'get_lorebook_entries': {
-            const knownBooks = [...new Set([...getActiveLorebookNames(), ...getWorkspaceLorebookNames(), ...getWorldNames()])];
-            const requested = String(toolInput?.book_name || '').trim();
-            const bookName = knownBooks.find(n => n === requested || getDisplayName(n) === requested)
-                || knownBooks.find(n => n.toLowerCase() === requested.toLowerCase() || getDisplayName(n).toLowerCase() === requested.toLowerCase())
-                || requested;
-            if (!bookName) return { error: 'book_name is required.' };
-            const rawUids = Array.isArray(toolInput?.uids) ? toolInput.uids : (toolInput?.uid !== undefined ? [toolInput.uid] : []);
-            if (!rawUids.length) return { error: 'uids array is required (max 20).' };
-            const cappedUids = rawUids.slice(0, 20);
-            const data = await fetchWorldInfoBook(bookName).catch(() => null);
-            if (!data) return { error: `Lorebook "${requested}" not found.` };
-
-            const allEntries = wiEntriesToArray(data);
-            const byUid = new Map(allEntries.map(e => [String(e.uid), e]));
-            const entries = [];
-            const notFound = [];
-            for (const u of cappedUids) {
-                const e = byUid.get(String(u));
-                if (!e) { notFound.push(u); continue; }
-                const outlet = isEntryOutlet(e);
-                entries.push({
-                    uid: e.uid,
-                    name: e.comment || `Entry #${e.uid}`,
-                    keys: Array.isArray(e.key) ? e.key : [],
-                    secondaryKeys: Array.isArray(e.keysecondary) ? e.keysecondary : [],
-                    content: e.content || '',
-                    enabled: !e.disable,
-                    disable: !!e.disable,
-                    constant: !!e.constant,
-                    selective: e.selective !== false,
-                    selectiveLogic: e.selectiveLogic ?? 0,
-                    order: e.order ?? 100,
-                    position: e.position ?? 0,
-                    depth: e.depth ?? 4,
-                    role: e.role ?? null,
-                    probability: e.probability ?? 100,
-                    useProbability: e.useProbability !== false,
-                    sticky: e.sticky ?? 0,
-                    cooldown: e.cooldown ?? 0,
-                    delay: e.delay ?? 0,
-                    group: e.group || '',
-                    outlet,
-                    outletName: outlet ? (getEntryOutletName(e) || null) : null,
-                });
-            }
-            return {
-                bookName,
-                displayName: getDisplayName(bookName),
-                entries,
-                notFound,
-                truncated: rawUids.length > 20,
-            };
-        }
-        case 'ask_user': {
-            return { __ask_user: true, question: toolInput.question, context: toolInput.context };
-        }
-        case 'list_all_characters': {
-            const allChars = getAllCharacters().filter(c => c && c.avatar);
-            const wsIds = new Set(getWorkspaceCharacterEntities().map(e => e.id));
-            const lq = String(toolInput?.query || '').trim().toLowerCase();
-            const tagFilter = String(toolInput?.tag || '').trim().toLowerCase();
-
-            const filtered = allChars.filter(c => {
-                const tags = getTagsForCharacter(c);
-                if (tagFilter && !tags.some(t => t.toLowerCase() === tagFilter || t.toLowerCase().includes(tagFilter))) {
-                    return false;
-                }
-                if (lq) {
-                    const d = c.data || {};
-                    const hay = [
-                        c.name || '',
-                        c.avatar || '',
-                        tags.join(' '),
-                        String(d.description || c.description || '').slice(0, 800),
-                        String(d.creator_notes || c.creatorcomment || '').slice(0, 400),
-                    ].join(' ').toLowerCase();
-                    if (!hay.includes(lq)) return false;
-                }
-                return true;
-            });
-
-            const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
-            const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 30)));
-            const page = filtered.slice(offset, offset + limit);
-
-            return {
-                total: filtered.length,
-                offset,
-                limit,
-                hasMore: offset + page.length < filtered.length,
-                characters: page.map(c => {
-                    const d = c.data || {};
-                    const tags = getTagsForCharacter(c);
-                    const { primary, extra } = getCharacterBoundLorebooks(c);
-                    const descLen = String(d.description || c.description || '').length;
-                    const persLen = String(d.personality || c.personality || '').length;
-                    const scenLen = String(d.scenario || c.scenario || '').length;
-                    const fmLen = String(d.first_mes || c.first_mes || '').length;
-                    return {
-                        name: c.name || '',
-                        avatar: c.avatar,
-                        tags,
-                        inWorkspace: wsIds.has(c.avatar),
-                        primaryLorebook: primary,
-                        extraLorebooks: extra,
-                        approxTokens: Math.ceil((descLen + persLen + scenLen + fmLen) / 3.5),
-                        fieldChars: { description: descLen, personality: persLen, scenario: scenLen, first_mes: fmLen },
-                    };
-                }),
-            };
-        }
-        case 'get_card_fields':
-        case 'get_char_info': {
-            let charCtx = null;
-            if (toolInput?.character) {
-                charCtx = resolveCharacterByName(toolInput.character, null, { allowGlobal: true });
-                if (!charCtx) {
-                    return { error: `Character "${toolInput.character}" not found. Call list_all_characters to see installed cards.` };
-                }
-            }
-            if (!charCtx) {
-                charCtx = ctx.characters?.[ctx.characterId] || getWorkspaceCharacterEntities()[0]?.char || null;
-            }
-            if (!charCtx) return { error: 'No active or workspace character specified.' };
-
-            const requestedFields = Array.isArray(toolInput?.fields) && toolInput.fields.length
-                ? toolInput.fields
-                : ['description', 'personality', 'scenario'];
-            const { primary, extra } = getCharacterBoundLorebooks(charCtx);
-            const result = {
-                name: charCtx.name || '',
-                avatar: charCtx.avatar || '',
-                bound_lorebooks: { primary, extra },
-            };
-            const d = charCtx.data || {};
-            for (const f of requestedFields) {
-                if (f === 'tags') result.tags = getTagsForCharacter(charCtx);
-                else if (f === 'lorebooks') result.lorebooks = { primary, extra };
-                else if (f === 'alternate_greetings') {
-                    const arr = Array.isArray(d.alternate_greetings) ? d.alternate_greetings : [];
-                    result.alternate_greetings = arr.map((text, idx) => ({ index: idx + 1, text }));
-                } else if (f === 'authors_note') {
-                    result.authors_note = getCharFieldValue(charCtx, 'authors_note');
-                } else if (f === 'creator_notes') {
-                    result.creator_notes = d.creator_notes || charCtx.creator_notes || charCtx.creatorcomment || '';
-                } else if (f === 'creator') {
-                    result.creator = d.creator || charCtx.creator || '';
-                } else if (f === 'character_version') {
-                    result.character_version = d.character_version || charCtx.character_version || '';
-                } else if (f === 'depth_prompt') {
-                    result.depth_prompt = d.extensions?.depth_prompt || null;
-                } else {
-                    result[f] = d[f] ?? charCtx[f] ?? '';
-                }
-            }
-            return result;
-        }
-        case 'get_chat_stats': {
-            const msgs = ctx.chat || [];
-            const userMsgs = msgs.filter(m => m.is_user);
-            const asMsgs = msgs.filter(m => !m.is_user);
-            const totalChars = msgs.reduce((s, m) => s + (m.mes || '').length, 0);
-            return {
-                total_messages: msgs.length,
-                user_messages: userMsgs.length,
-                assistant_messages: asMsgs.length,
-                approx_tokens: Math.ceil(totalChars / 3.5),
-                first_message_index: 0,
-                last_message_index: msgs.length - 1,
-                char_name: ctx.name2 || 'Character',
-                user_name: ctx.name1 || 'User',
-            };
-        }
-        case 'get_recent_messages': {
-            const msgs = ctx.chat || [];
-            const count = Math.min(toolInput.count ?? 10, 50);
-            const fromEnd = toolInput.from_end !== false;
-            const role = toolInput.role || 'all';
-            let filtered = msgs.map((m, i) => ({ ...m, _idx: i }));
-            if (role === 'user') filtered = filtered.filter(m => m.is_user);
-            if (role === 'assistant') filtered = filtered.filter(m => !m.is_user);
-            if (fromEnd) filtered = filtered.slice(-count);
-            else filtered = filtered.slice(0, count);
-            return {
-                messages: filtered.map(m => ({
-                    index: m._idx,
-                    role: m.is_user ? 'user' : 'assistant',
-                    name: m.name || (m.is_user ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')),
-                    content: (m.mes || '').length > 600 ? m.mes.slice(0, 600) + '...[truncated]' : (m.mes || ''),
-                })),
-                note: 'Use "index" values in chat-changes proposals for precise targeting.',
-            };
-        }
-        case 'list_personas': {
-            return listPersonas();
-        }
-        case 'get_persona': {
-            return getPersona(toolInput?.persona || toolInput?.name || toolInput?.avatarId || null);
-        }
-        default: return { error: `Unknown tool: ${toolName}` };
+/** "/pattern/flags" searches by regular expression; anything else is plain text. */
+function parseSearchQuery(query) {
+    const regexMatch = query.match(/^\/(.+)\/([gimsuy]*)$/);
+    if (regexMatch) {
+        try { return { type: 'regex', re: new RegExp(regexMatch[1], regexMatch[2]) }; } catch (_) {}
     }
+    return { type: 'text', lq: query.toLowerCase() };
+}
+
+function readPreset(toolInput) {
+    return readPresetItems(getSessionPreset(getCurrentSession()), toolInput || {});
+}
+
+function getCardCraftGuide() {
+    return { guide: getCardCraftGuideText(getEffectiveSettings()) };
+}
+
+function searchChat(toolInput) {
+    const ctx = SillyTavern.getContext();
+    const msgs = ctx.chat || [];
+    let rawQueries = Array.isArray(toolInput.queries) ? toolInput.queries : (Array.isArray(toolInput.query) ? toolInput.query : [toolInput.query || '']);
+    const parsedQueries = rawQueries.map(q => parseSearchQuery(String(q)));
+    const role = toolInput.role || 'all';
+    const fromIdx = toolInput.from_index ?? 0;
+    const toIdx = toolInput.to_index ?? msgs.length - 1;
+    const maxResults = Math.min(toolInput.max_results ?? 10, 50);
+    const includeContent = toolInput.include_content !== false;
+    
+    const results = [];
+    for (let i = Math.max(0, fromIdx); i <= Math.min(msgs.length - 1, toIdx); i++) {
+        const m = msgs[i];
+        if (role === 'user' && !m.is_user) continue;
+        if (role === 'assistant' && m.is_user) continue;
+        const text = m.mes || '';
+        
+        let matched = false;
+        for (const pq of parsedQueries) {
+            if (pq.type === 'regex' && pq.re) {
+                pq.re.lastIndex = 0;
+                if (pq.re.test(text)) { matched = true; break; }
+            } else {
+                if (text.toLowerCase().includes(pq.lq)) { matched = true; break; }
+                const tokens = pq.lq.split(/\s+/).filter(Boolean);
+                if (tokens.length > 1 && tokens.every(t => text.toLowerCase().includes(t))) { matched = true; break; }
+            }
+        }
+        
+        if (matched) {
+            const entry = { index: i, role: m.is_user ? 'user' : 'assistant', name: m.name || (m.is_user ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')) };
+            if (includeContent) entry.content = text.length > 500 ? text.slice(0, 500) + '...[truncated]' : text;
+            results.push(entry);
+            if (results.length >= maxResults) break;
+        }
+    }
+    return { found: results.length, results, note: `Use 'index' values in chat-changes proposals. Total messages searched: ${Math.min(msgs.length - 1, toIdx) - Math.max(0, fromIdx) + 1}` };
+}
+
+async function listLorebooks() {
+    const activeSet = new Set(getActiveLorebookNames());
+    const wsBooks = getWorkspaceLorebookNames();
+    const combined = [...new Set([...activeSet, ...wsBooks])];
+    const books = [];
+    for (const name of combined) {
+        const data = await fetchWorldInfoBook(name).catch(() => null);
+        const entries = data ? wiEntriesToArray(data) : [];
+        let enabledCount = 0, disabledCount = 0, constantCount = 0, outletCount = 0;
+        for (const e of entries) {
+            if (e.disable) disabledCount++;
+            else enabledCount++;
+            if (e.constant && !e.disable) constantCount++;
+            if (isEntryOutlet(e)) outletCount++;
+        }
+        books.push({
+            name,
+            displayName: getDisplayName(name),
+            source: activeSet.has(name) ? getBookSourceType(name) : 'workspace',
+            inWorkspace: wsBooks.includes(name),
+            entryCount: entries.length,
+            enabledCount,
+            disabledCount,
+            constantCount,
+            outletCount,
+        });
+    }
+    return {
+        books,
+        total: books.length,
+        note: 'Use list_all_lorebooks to discover unbound installed books, or list_lorebook_entries / search_lorebook_entries to inspect entries.',
+    };
+}
+
+async function listAllLorebooks(toolInput) {
+    let diskNames = getWorldNames();
+    if (!diskNames.length) {
+        try {
+            const res = await fetch('/api/worldinfo/list', {
+                method: 'POST',
+                headers: { ...getRequestHeaders(), 'Content-Type': 'application/json' },
+                body: '{}',
+            });
+            if (res.ok) {
+                const listData = await res.json();
+                if (Array.isArray(listData)) diskNames = listData;
+            }
+        } catch (_) {}
+    }
+    const activeSet = new Set(getActiveLorebookNames());
+    const wsSet = new Set(getWorkspaceLorebookNames());
+    const allNames = [...new Set([...diskNames, ...activeSet, ...wsSet])].sort((a, b) => String(a).localeCompare(String(b)));
+
+    // Map bound characters for each lorebook
+    const boundByBook = new Map();
+    for (const c of getAllCharacters()) {
+        if (!c?.name) continue;
+        const { primary, extra } = getCharacterBoundLorebooks(c);
+        if (primary) {
+            if (!boundByBook.has(primary)) boundByBook.set(primary, []);
+            boundByBook.get(primary).push(`${c.name} (primary)`);
+        }
+        for (const ex of extra) {
+            if (!boundByBook.has(ex)) boundByBook.set(ex, []);
+            boundByBook.get(ex).push(`${c.name} (extra)`);
+        }
+    }
+
+    const lq = String(toolInput?.query || '').trim().toLowerCase();
+    const filtered = allNames.filter(n => !lq || String(n).toLowerCase().includes(lq) || getDisplayName(n).toLowerCase().includes(lq));
+    const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
+    const limit = Math.min(200, Math.max(1, Math.floor(Number(toolInput?.limit) || 50)));
+    const page = filtered.slice(offset, offset + limit);
+
+    return {
+        total: filtered.length,
+        offset,
+        limit,
+        hasMore: offset + page.length < filtered.length,
+        books: page.map(name => ({
+            name,
+            displayName: getDisplayName(name),
+            isActive: activeSet.has(name),
+            inWorkspace: wsSet.has(name),
+            boundCharacters: boundByBook.get(name) || [],
+        })),
+    };
+}
+
+async function listLorebookEntries(toolInput) {
+    const requested = String(toolInput?.book_name || '').trim();
+    const bookName = resolveBookName(requested);
+    if (!bookName) return { error: 'book_name is required. Call list_lorebooks or list_all_lorebooks first.' };
+    const data = await fetchWorldInfoBook(bookName).catch(() => null);
+    if (!data) return { error: `Lorebook "${requested}" not found.` };
+
+    const allEntries = wiEntriesToArray(data);
+    const filter = String(toolInput?.filter || 'all').toLowerCase();
+    let filtered = allEntries.filter(e => {
+        if (filter === 'enabled') return !e.disable;
+        if (filter === 'disabled') return !!e.disable;
+        if (filter === 'constant') return !!e.constant;
+        if (filter === 'outlet') return isEntryOutlet(e);
+        return true;
+    });
+
+    const sort = String(toolInput?.sort || 'order').toLowerCase();
+    if (sort === 'uid') {
+        filtered = [...filtered].sort((a, b) => Number(a.uid) - Number(b.uid));
+    } else if (sort === 'name') {
+        filtered = [...filtered].sort((a, b) => String(a.comment || '').localeCompare(String(b.comment || '')));
+    } else {
+        filtered = [...filtered].sort((a, b) => (Number(a.order ?? 100) - Number(b.order ?? 100)) || (Number(a.uid) - Number(b.uid)));
+    }
+
+    const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
+    const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 50)));
+    const previewChars = Math.min(300, Math.max(0, Math.floor(toolInput?.preview_chars ?? 100)));
+    const page = filtered.slice(offset, offset + limit);
+
+    return {
+        bookName,
+        displayName: getDisplayName(bookName),
+        total: allEntries.length,
+        filteredTotal: filtered.length,
+        offset,
+        limit,
+        hasMore: offset + page.length < filtered.length,
+        entries: page.map(e => {
+            const content = String(e.content || '');
+            const outlet = isEntryOutlet(e);
+            return {
+                uid: e.uid,
+                name: e.comment || `Entry #${e.uid}`,
+                keys: Array.isArray(e.key) ? e.key : [],
+                secondaryKeys: Array.isArray(e.keysecondary) ? e.keysecondary : [],
+                enabled: !e.disable,
+                constant: !!e.constant,
+                outlet,
+                outletName: outlet ? (getEntryOutletName(e) || null) : null,
+                order: e.order ?? 100,
+                position: e.position ?? 0,
+                depth: e.depth ?? 4,
+                probability: e.probability ?? 100,
+                preview: previewChars > 0
+                    ? (content.length > previewChars ? content.slice(0, previewChars) + '…' : content)
+                    : '',
+                charCount: content.length,
+            };
+        }),
+    };
+}
+
+async function searchLorebookEntries(toolInput) {
+    const targetBook = toolInput?.book_name ? String(toolInput.book_name).trim() : '';
+    const scopeBooks = [...new Set([...getActiveLorebookNames(), ...getWorkspaceLorebookNames()])];
+    const allKnown = [...new Set([...scopeBooks, ...getWorldNames()])];
+
+    let booksToSearch = scopeBooks;
+    if (targetBook) {
+        const matched = allKnown.filter(b => b.toLowerCase().includes(targetBook.toLowerCase()) || getDisplayName(b).toLowerCase().includes(targetBook.toLowerCase()));
+        booksToSearch = matched.length ? matched : [targetBook];
+    }
+
+    const rawQueries = Array.isArray(toolInput?.queries)
+        ? toolInput.queries
+        : (Array.isArray(toolInput?.query) ? toolInput.query : [toolInput?.query || '']);
+    const parsedQueries = rawQueries
+        .map(q => String(q || '').trim())
+        .filter(Boolean)
+        .map(parseSearchQuery);
+
+    const searchIn = toolInput?.search_in || 'all';
+    const filter = String(toolInput?.filter || 'all').toLowerCase();
+    const onlyConstant = !!toolInput?.only_constant || filter === 'constant';
+    const onlyOutlet = !!toolInput?.only_outlet || filter === 'outlet';
+    const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
+    const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 25)));
+    const snippetChars = Math.min(400, Math.max(40, Math.floor(Number(toolInput?.snippet_chars) || 160)));
+
+    const matches = [];
+    for (const bookName of booksToSearch) {
+        const data = await fetchWorldInfoBook(bookName).catch(() => null);
+        if (!data) continue;
+        for (const entry of wiEntriesToArray(data)) {
+            const entryOutlet = isEntryOutlet(entry);
+            if (onlyConstant && !entry.constant) continue;
+            if (onlyOutlet && !entryOutlet) continue;
+            if (filter === 'enabled' && entry.disable) continue;
+            if (filter === 'disabled' && !entry.disable) continue;
+
+            const name = String(entry.comment || '');
+            const keys = (Array.isArray(entry.key) ? entry.key : []).join(' ');
+            const secKeys = (Array.isArray(entry.keysecondary) ? entry.keysecondary : []).join(' ');
+            const allKeys = secKeys ? `${keys} ${secKeys}` : keys;
+            const text = String(entry.content || '');
+
+            let matched = parsedQueries.length === 0;
+            for (const pq of parsedQueries) {
+                if (pq.type === 'regex' && pq.re) {
+                    pq.re.lastIndex = 0;
+                    if (searchIn === 'all') matched = pq.re.test(name) || pq.re.test(allKeys) || pq.re.test(text);
+                    else if (searchIn === 'name') matched = pq.re.test(name);
+                    else if (searchIn === 'keys') matched = pq.re.test(allKeys);
+                    else if (searchIn === 'content') matched = pq.re.test(text);
+                } else {
+                    const lq = pq.lq;
+                    if (searchIn === 'all') matched = name.toLowerCase().includes(lq) || allKeys.toLowerCase().includes(lq) || text.toLowerCase().includes(lq);
+                    else if (searchIn === 'name') matched = name.toLowerCase().includes(lq);
+                    else if (searchIn === 'keys') matched = allKeys.toLowerCase().includes(lq);
+                    else if (searchIn === 'content') matched = text.toLowerCase().includes(lq);
+                }
+                if (matched) break;
+            }
+
+            if (matched) {
+                matches.push({
+                    book: getDisplayName(bookName),
+                    worldName: bookName,
+                    uid: entry.uid,
+                    name: name || `Entry #${entry.uid}`,
+                    keys: Array.isArray(entry.key) ? entry.key : [],
+                    enabled: !entry.disable,
+                    disabled: !!entry.disable,
+                    constant: !!entry.constant,
+                    is_constant: !!entry.constant,
+                    outlet: entryOutlet,
+                    is_outlet: entryOutlet,
+                    outlet_name: entryOutlet ? (getEntryOutletName(entry) || null) : null,
+                    order: entry.order ?? 100,
+                    position: entry.position ?? 0,
+                    depth: entry.depth ?? 4,
+                    probability: entry.probability ?? 100,
+                    content_preview: text.length > snippetChars ? text.slice(0, snippetChars) + '…' : text,
+                    charCount: text.length,
+                });
+            }
+        }
+    }
+
+    const page = matches.slice(offset, offset + limit);
+    return {
+        found: page.length,
+        totalMatches: matches.length,
+        offset,
+        limit,
+        hasMore: offset + page.length < matches.length,
+        results: page,
+    };
+}
+
+async function getLorebookEntries(toolInput) {
+    const requested = String(toolInput?.book_name || '').trim();
+    const bookName = resolveBookName(requested);
+    if (!bookName) return { error: 'book_name is required.' };
+    const rawUids = Array.isArray(toolInput?.uids) ? toolInput.uids : (toolInput?.uid !== undefined ? [toolInput.uid] : []);
+    if (!rawUids.length) return { error: 'uids array is required (max 20).' };
+    const cappedUids = rawUids.slice(0, 20);
+    const data = await fetchWorldInfoBook(bookName).catch(() => null);
+    if (!data) return { error: `Lorebook "${requested}" not found.` };
+
+    const allEntries = wiEntriesToArray(data);
+    const byUid = new Map(allEntries.map(e => [String(e.uid), e]));
+    const entries = [];
+    const notFound = [];
+    for (const u of cappedUids) {
+        const e = byUid.get(String(u));
+        if (!e) { notFound.push(u); continue; }
+        const outlet = isEntryOutlet(e);
+        entries.push({
+            uid: e.uid,
+            name: e.comment || `Entry #${e.uid}`,
+            keys: Array.isArray(e.key) ? e.key : [],
+            secondaryKeys: Array.isArray(e.keysecondary) ? e.keysecondary : [],
+            content: e.content || '',
+            enabled: !e.disable,
+            disable: !!e.disable,
+            constant: !!e.constant,
+            selective: e.selective !== false,
+            selectiveLogic: e.selectiveLogic ?? 0,
+            order: e.order ?? 100,
+            position: e.position ?? 0,
+            depth: e.depth ?? 4,
+            role: e.role ?? null,
+            probability: e.probability ?? 100,
+            useProbability: e.useProbability !== false,
+            sticky: e.sticky ?? 0,
+            cooldown: e.cooldown ?? 0,
+            delay: e.delay ?? 0,
+            group: e.group || '',
+            outlet,
+            outletName: outlet ? (getEntryOutletName(e) || null) : null,
+        });
+    }
+    return {
+        bookName,
+        displayName: getDisplayName(bookName),
+        entries,
+        notFound,
+        truncated: rawUids.length > 20,
+    };
+}
+
+function askUser(toolInput) {
+    return { __ask_user: true, question: toolInput.question, context: toolInput.context };
+}
+
+function listAllCharacters(toolInput) {
+    const allChars = getAllCharacters().filter(c => c && c.avatar);
+    const wsIds = new Set(getWorkspaceCharacterEntities().map(e => e.id));
+    const lq = String(toolInput?.query || '').trim().toLowerCase();
+    const tagFilter = String(toolInput?.tag || '').trim().toLowerCase();
+
+    const filtered = allChars.filter(c => {
+        const tags = getTagsForCharacter(c);
+        if (tagFilter && !tags.some(t => t.toLowerCase() === tagFilter || t.toLowerCase().includes(tagFilter))) {
+            return false;
+        }
+        if (lq) {
+            const d = c.data || {};
+            const hay = [
+                c.name || '',
+                c.avatar || '',
+                tags.join(' '),
+                String(d.description || c.description || '').slice(0, 800),
+                String(d.creator_notes || c.creatorcomment || '').slice(0, 400),
+            ].join(' ').toLowerCase();
+            if (!hay.includes(lq)) return false;
+        }
+        return true;
+    });
+
+    const offset = Math.max(0, Math.floor(Number(toolInput?.offset) || 0));
+    const limit = Math.min(100, Math.max(1, Math.floor(Number(toolInput?.limit) || 30)));
+    const page = filtered.slice(offset, offset + limit);
+
+    return {
+        total: filtered.length,
+        offset,
+        limit,
+        hasMore: offset + page.length < filtered.length,
+        characters: page.map(c => {
+            const d = c.data || {};
+            const tags = getTagsForCharacter(c);
+            const { primary, extra } = getCharacterBoundLorebooks(c);
+            const descLen = String(d.description || c.description || '').length;
+            const persLen = String(d.personality || c.personality || '').length;
+            const scenLen = String(d.scenario || c.scenario || '').length;
+            const fmLen = String(d.first_mes || c.first_mes || '').length;
+            return {
+                name: c.name || '',
+                avatar: c.avatar,
+                tags,
+                inWorkspace: wsIds.has(c.avatar),
+                primaryLorebook: primary,
+                extraLorebooks: extra,
+                approxTokens: Math.ceil((descLen + persLen + scenLen + fmLen) / 3.5),
+                fieldChars: { description: descLen, personality: persLen, scenario: scenLen, first_mes: fmLen },
+            };
+        }),
+    };
+}
+
+function getCardFields(toolInput) {
+    const ctx = SillyTavern.getContext();
+    let charCtx = null;
+    if (toolInput?.character) {
+        charCtx = resolveCharacterByName(toolInput.character, null, { allowGlobal: true });
+        if (!charCtx) {
+            return { error: `Character "${toolInput.character}" not found. Call list_all_characters to see installed cards.` };
+        }
+    }
+    if (!charCtx) {
+        charCtx = ctx.characters?.[ctx.characterId] || getWorkspaceCharacterEntities()[0]?.char || null;
+    }
+    if (!charCtx) return { error: 'No active or workspace character specified.' };
+
+    const requestedFields = Array.isArray(toolInput?.fields) && toolInput.fields.length
+        ? toolInput.fields
+        : ['description', 'personality', 'scenario'];
+    const { primary, extra } = getCharacterBoundLorebooks(charCtx);
+    const result = {
+        name: charCtx.name || '',
+        avatar: charCtx.avatar || '',
+        bound_lorebooks: { primary, extra },
+    };
+    const d = charCtx.data || {};
+    for (const f of requestedFields) {
+        if (f === 'tags') result.tags = getTagsForCharacter(charCtx);
+        else if (f === 'lorebooks') result.lorebooks = { primary, extra };
+        else if (f === 'alternate_greetings') {
+            const arr = Array.isArray(d.alternate_greetings) ? d.alternate_greetings : [];
+            result.alternate_greetings = arr.map((text, idx) => ({ index: idx + 1, text }));
+        } else if (f === 'authors_note') {
+            result.authors_note = getCharFieldValue(charCtx, 'authors_note');
+        } else if (f === 'creator_notes') {
+            result.creator_notes = d.creator_notes || charCtx.creator_notes || charCtx.creatorcomment || '';
+        } else if (f === 'creator') {
+            result.creator = d.creator || charCtx.creator || '';
+        } else if (f === 'character_version') {
+            result.character_version = d.character_version || charCtx.character_version || '';
+        } else if (f === 'depth_prompt') {
+            result.depth_prompt = d.extensions?.depth_prompt || null;
+        } else {
+            result[f] = d[f] ?? charCtx[f] ?? '';
+        }
+    }
+    return result;
+}
+
+function getChatStats() {
+    const ctx = SillyTavern.getContext();
+    const msgs = ctx.chat || [];
+    const userMsgs = msgs.filter(m => m.is_user);
+    const asMsgs = msgs.filter(m => !m.is_user);
+    const totalChars = msgs.reduce((s, m) => s + (m.mes || '').length, 0);
+    return {
+        total_messages: msgs.length,
+        user_messages: userMsgs.length,
+        assistant_messages: asMsgs.length,
+        approx_tokens: Math.ceil(totalChars / 3.5),
+        first_message_index: 0,
+        last_message_index: msgs.length - 1,
+        char_name: ctx.name2 || 'Character',
+        user_name: ctx.name1 || 'User',
+    };
+}
+
+function getRecentMessages(toolInput) {
+    const ctx = SillyTavern.getContext();
+    const msgs = ctx.chat || [];
+    const count = Math.min(toolInput.count ?? 10, 50);
+    const fromEnd = toolInput.from_end !== false;
+    const role = toolInput.role || 'all';
+    let filtered = msgs.map((m, i) => ({ ...m, _idx: i }));
+    if (role === 'user') filtered = filtered.filter(m => m.is_user);
+    if (role === 'assistant') filtered = filtered.filter(m => !m.is_user);
+    if (fromEnd) filtered = filtered.slice(-count);
+    else filtered = filtered.slice(0, count);
+    return {
+        messages: filtered.map(m => ({
+            index: m._idx,
+            role: m.is_user ? 'user' : 'assistant',
+            name: m.name || (m.is_user ? (ctx.name1 || 'User') : (ctx.name2 || 'Character')),
+            content: (m.mes || '').length > 600 ? m.mes.slice(0, 600) + '...[truncated]' : (m.mes || ''),
+        })),
+        note: 'Use "index" values in chat-changes proposals for precise targeting.',
+    };
+}
+
+function getPersonaDetails(toolInput) {
+    return getPersona(toolInput?.persona || toolInput?.name || toolInput?.avatarId || null);
+}
+
+/** Tool name -> handler. Older names stay as aliases, because saved conversations still use them. */
+const TOOL_HANDLERS = {
+    read_preset: readPreset,
+    get_card_craft_guide: getCardCraftGuide,
+    search_chat: searchChat,
+    list_lorebooks: listLorebooks,
+    get_lorebooks: listLorebooks,
+    list_all_lorebooks: listAllLorebooks,
+    list_lorebook_entries: listLorebookEntries,
+    search_lorebook_entries: searchLorebookEntries,
+    search_lorebook_entry: searchLorebookEntries,
+    get_lorebook_entries: getLorebookEntries,
+    ask_user: askUser,
+    list_all_characters: listAllCharacters,
+    get_card_fields: getCardFields,
+    get_char_info: getCardFields,
+    get_chat_stats: getChatStats,
+    get_recent_messages: getRecentMessages,
+    list_personas: listPersonas,
+    get_persona: getPersonaDetails,
+};
+
+export async function executeTool(toolName, toolInput) {
+    if (!Object.hasOwn(TOOL_HANDLERS, toolName)) return { error: `Unknown tool: ${toolName}` };
+    return TOOL_HANDLERS[toolName](toolInput);
 }
 
 export function parseToolCallsFromText(text) {
@@ -772,4 +805,4 @@ export function buildToolCallsSystemBlock() {
         .replace('{{tool_call_format}}', TOOL_CALL_FORMAT_BLOCK);
 
     return '\n\n' + _ensureWrapped(finalPrompt, 'tool_calls_system');
-}
+}

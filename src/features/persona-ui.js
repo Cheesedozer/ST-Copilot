@@ -16,8 +16,8 @@ import {
     resolvePersonaAvatarId,
 } from './persona-engine.js';
 import { getActivePersonaId } from '../core/st-bridge.js';
-import { addHistoryToSwipe } from '../ui/ui-chat.js';
-import { appendLBHistoryEl } from './feature-lorebook-ui.js';
+import { addHistoryToSwipe } from '../ui/message-history.js';
+import { appendLBHistoryEl } from '../ui/message-history.js';
 
 export function reconstructPersonaChangesBlock(pending) {
     if (!pending || !pending.length) return '';
@@ -101,6 +101,41 @@ function _findNoteInInfo(info, op) {
     return list.find(n => n.id === lookup || n.name === lookup)
         || list.find(n => String(n.id || '').toLowerCase() === lower || String(n.name || '').toLowerCase() === lower)
         || null;
+}
+
+/** Shows what one proposed persona edit would change. */
+export function openPersonaDiff(persona, op) {
+    const info = getPersona(persona);
+    const kind = String(op.op || op.action || '').toLowerCase();
+    if (kind === 'add_scenario_note') {
+        openTextDiffModal(`New Scenario Note: "${op.name || 'Scenario Note'}"`, '', String(op.description ?? op.value ?? op.text ?? ''));
+        return;
+    }
+    if (kind === 'edit_scenario_note' || kind === 'patch_scenario_note' || kind === 'delete_scenario_note') {
+        const existing = _findNoteInInfo(info, op);
+        const origNote = existing?.description || '';
+        let nextNote = origNote;
+        if (kind === 'delete_scenario_note') nextNote = '';
+        else if (kind === 'edit_scenario_note') nextNote = op.description !== undefined ? String(op.description) : (op.value !== undefined ? String(op.value) : origNote);
+        else if (kind === 'patch_scenario_note') {
+            const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
+            for (const p of patches) nextNote = applySearchReplaceToField(nextNote, p.search || p.anchor || '', p.replace ?? '').result;
+        }
+        openTextDiffModal(`Diff: Scenario Note "${existing?.name || op.note || op.name || ''}"`, origNote, nextNote);
+        return;
+    }
+    const orig = info.error ? '' : (info.description || '');
+    let next = orig;
+    if (kind === 'set_description' || kind === 'overwrite') next = String(op.description ?? op.value ?? '');
+    else if (kind === 'prepend_description') next = String(op.value ?? op.text ?? '') + (orig ? '\n\n' + orig : '');
+    else if (kind === 'append_description') next = (orig ? orig + '\n\n' : '') + String(op.value ?? op.text ?? '');
+    else if (kind === 'patch_description' || kind === 'replace') {
+        const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
+        for (const p of patches) {
+            next = applySearchReplaceToField(next, p.search || p.anchor || '', p.replace ?? '').result;
+        }
+    }
+    openTextDiffModal(`Diff: Persona "${info.name || 'Active'}"`, orig, next);
 }
 
 export function renderPersonaProposalCard(changes, msgEl) {
@@ -241,38 +276,7 @@ export function renderPersonaProposalCard(changes, msgEl) {
         items,
         onDiff: (item) => {
             if (item.data.kind !== 'edit') return;
-            const info = getPersona(item.data.persona);
-            const op = item.data.op;
-            const kind = String(op.op || op.action || '').toLowerCase();
-            if (kind === 'add_scenario_note') {
-                openTextDiffModal(`New Scenario Note: "${op.name || 'Scenario Note'}"`, '', String(op.description ?? op.value ?? op.text ?? ''));
-                return;
-            }
-            if (kind === 'edit_scenario_note' || kind === 'patch_scenario_note' || kind === 'delete_scenario_note') {
-                const existing = _findNoteInInfo(info, op);
-                const origNote = existing?.description || '';
-                let nextNote = origNote;
-                if (kind === 'delete_scenario_note') nextNote = '';
-                else if (kind === 'edit_scenario_note') nextNote = op.description !== undefined ? String(op.description) : (op.value !== undefined ? String(op.value) : origNote);
-                else if (kind === 'patch_scenario_note') {
-                    const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
-                    for (const p of patches) nextNote = applySearchReplaceToField(nextNote, p.search || p.anchor || '', p.replace ?? '').result;
-                }
-                openTextDiffModal(`Diff: Scenario Note "${existing?.name || op.note || op.name || ''}"`, origNote, nextNote);
-                return;
-            }
-            const orig = info.error ? '' : (info.description || '');
-            let next = orig;
-            if (kind === 'set_description' || kind === 'overwrite') next = String(op.description ?? op.value ?? '');
-            else if (kind === 'prepend_description') next = String(op.value ?? op.text ?? '') + (orig ? '\n\n' + orig : '');
-            else if (kind === 'append_description') next = (orig ? orig + '\n\n' : '') + String(op.value ?? op.text ?? '');
-            else if (kind === 'patch_description' || kind === 'replace') {
-                const patches = Array.isArray(op.patches) ? op.patches : (op.anchor || op.search ? [{ search: op.anchor || op.search, replace: op.replace ?? '' }] : []);
-                for (const p of patches) {
-                    next = applySearchReplaceToField(next, p.search || p.anchor || '', p.replace ?? '').result;
-                }
-            }
-            openTextDiffModal(`Diff: Persona "${info.name || 'Active'}"`, orig, next);
+            openPersonaDiff(item.data.persona, item.data.op);
         },
         renderEditPanel: (item, container) => {
             const mkRow = (lblText, el) => {
