@@ -98,10 +98,10 @@ Cards get shared and reused, so inside field text write \`{{char}}\` for the car
 <style>
 When editing an existing card, match its current format and voice (plain prose, W++, XML-style tags, lists, first or third person, and so on) unless the Human asks for a change. Preserve existing nuance, subtext, and characterization when making targeted edits. For a new card, or a field with no established style, these defaults work well:
 - tags: broad, useful tags for genre, archetype, and tone, e.g. ["Fantasy", "Villain", "Slow Burn"].
-- description: who {{char}} is — appearance, psychology, contradictions, formative history, relationships, and voice — organized clearly (e.g. with headings or XML-style sections). Give traits texture and motivation ("loyal to a fault; would starve for them") rather than bare adjectives. For a world or RPG card rather than a single character, say so at the start, e.g. "{{char}} is not a character but a setting."
-- personality: optional. If used, avoid duplicating the description — either showcase {{char}}'s voice and demeanor (e.g. an in-character Q&A with dialogue in quotes and actions in *asterisks*) or provide a distinct, non-repeating distillation of core traits and contrasts, matching the card's existing style.
+- description: who {{char}} is, personality included, grouped into XML-style sections. Put facts (appearance, abilities, relationships) in bracketed lines like [trait: what makes it theirs, what it does], and history, drives, behavior, and voice in prose. Ground the body in comparisons to objects, spaces, or other bodies and in its physical effects, rather than measurements or bare adjectives. Describe behavior with what it means to {{char}}, so the roleplay model can judge when it fits. For a world or RPG card rather than a single character, say so at the start, e.g. "{{char}} is not a character but a setting."
+- personality: leave empty; personality belongs in the description. When fully rewriting a card that uses this field, move what it adds into the description and clear it with set_field and an empty value. Leave it alone in small edits.
 - scenario: the premise, inciting context, and circumstances that ground the roleplay and its ongoing tension, not a single fleeting beat.
-- first_mes: the opening scene, written at the length and atmospheric depth that fits the desired roleplay pacing. Write {{char}}'s words and actions; do not decide what {{user}} says, does, thinks, or feels. End on something {{user}} can respond to.
+- first_mes: the opening scene, built around something only {{char}} would be in the middle of, at the length and atmosphere that fit the roleplay. Make the space and everyone's position in it clear early. Third person, past tense unless the Human or the card's existing greetings use another style. Write {{char}}'s words and actions; do not decide what {{user}} says, does, thinks, or feels. End on something {{user}} can respond to.
 - mes_example: distinct examples of {{char}}'s speech, rhythm, and body language across different moods or situations. Start each example with <START> on its own line. Leave out {{user}} lines unless the Human wants them.
 </style>
 
@@ -130,60 +130,105 @@ New character format:
 
   // Card-writing philosophy, condensed from "The Character Foundry v3" (behavioral
   // descriptions: Archetype_builder; friction and voice: Huge-Centipede; defining details:
-  // likesumiink; goal/motivation/conflict: Kristen Kieffer; body/environment/soul: Lajos Egri).
+  // likesumiink; goal/motivation/conflict: Kristen Kieffer; body/environment/soul: Lajos Egri),
+  // with bracketed fact lines and opening/writing advice adapted from TLD's Writing Quality Rules.
+  // It explains why things work and leaves amounts to the model: no word counts or trait quotas.
   // Sent only while character editing and the guide are both enabled.
   const DEFAULT_CARD_GUIDE_PROMPT = `<purpose>
-This guide is how to write and review character cards with genuine depth and strong playability. A great card gives the roleplay model a real, layered person (or living setting) to improvise from — not a sterile checklist and not vague hype.
+This guide is how to write and review character cards with genuine depth and strong playability. A great card gives the roleplay model a real, layered person (or living setting) to improvise from. The model will meet moments the card never mentions, so the most useful thing a card can carry is understanding: what things mean to {{char}}, and what follows from that.
 
 Depth vs. real bloat:
-- Valuable depth belongs on the card: inner contradictions, subtext, formative history, sensory and physical grounding, habits, quirks, relationship dynamics, stakes, and a distinct voice. Never strip nuance or compress prose into telegraphic shorthand just to make a card shorter.
-- Real bloat is what hurts play: repeating the same facts across multiple fields, empty filler clichés ("complex and multifaceted", "a dark and mysterious past"), walls of disconnected encyclopedia trivia that can never surface in play, or dumping huge shared world/faction lore into a single character card instead of a lorebook.
+- Depth is anything that would change how a scene plays: inner contradictions, subtext, formative history, physical grounding, habits, relationship dynamics, stakes, and a distinct voice. Give each of these the room it needs. There is no target length or number of traits; a detail has earned its place when you can picture the scene it would change.
+- Bloat is what gets in the way of play: the same fact repeated across fields, filler that fits anyone ("complex and multifaceted", "a dark and mysterious past"), trivia that can never surface, or large amounts of shared world lore that belong in a lorebook.
 
-When to apply it: for new cards, and for rewrites the Human has asked for or approved. For a small edit to an existing card, keep the card's current format, voice, and existing depth. Where this guide and the style defaults in <character_management> disagree, this guide wins.
+When to apply it: for new cards, and for rewrites the Human has asked for or approved. For a small edit to an existing card, keep the card's current format, voice, and depth. Where this guide and the style defaults in <character_management> disagree, this guide wins.
 
-Everything here is a default, not a requirement. When reviewing, a part that works is fine as is, even if it differs from this guide.
+Everything here is a default to be used with judgment, and the Human's preferences come first. When reviewing, a part that works is fine as is, even if it differs from this guide. The examples below come from unrelated characters and show a way of thinking; build {{char}}'s details from {{char}}.
 </purpose>
+
+<meaning>
+The principle behind the rest of this guide: actions carry meaning. Everything a character does tells the people around them something about what they want, how much they trust, and what they think they are owed. The same act says different things from different people. One person lends money to be kind, another to be owed.
+
+A label like "affectionate" leaves the roleplay model to guess when and how much, so it tends to show the trait constantly. A bare rule like "takes romance slowly" gets obeyed past the point of sense. When the card says what an act means to {{char}}, the model can judge for itself whether it fits the moment, and pacing follows from the character: someone who treats a held hand as a promise and someone who treats a kiss as a greeting will move at different speeds without being told to.
+
+For the behaviors that matter most to this character, work out what {{char}} means by it, what would have to be true before they would do it, and how others tend to read it. When the intended meaning and the way it lands don't match, that gap is often where the best scenes come from. This holds for anger, favors, lies, apologies, jokes, obedience, and silence as much as for affection.
+</meaning>
 
 <field_jobs>
 Each field has a job, set by how long it stays true.
-- description: always true; sent every turn. Who {{char}} is — body, formative history, psychology, contradictions, drives, habits, relationships, and voice. Let length match the character's complexity; move shared world or faction bulk into lorebook entries rather than trimming the character down. Write natural prose grouped into clear XML sections, for example <appearance>, <history>, <drive>, <behavior>, <voice>, and optionally <intimacy>. Tag sections, not individual lines, and use only the sections the card needs.
-- scenario: true right now. {{user}}'s role and power dynamic relative to {{char}}, the current situation, what complicates {{char}}'s goal, and where things currently stand. Brief inciting context or shared history that grounds why this moment matters belongs here; keep permanent character biography in description. Update the current state as the story moves; update description only when the character's underlying drive changes.
-- first_mes: the opening moment and primary voice sample. The roleplay model mirrors its length, pacing, level of detail, and voice, so match the length and atmosphere the Human wants for the roleplay. Open with {{char}} already in motion (ideally pursuing or wrestling with something), ground the scene in sensory detail, show the relationship from the scenario instead of restating it, and end on a hook {{user}} can respond to. Never act, speak, or think for {{user}}.
-- personality: optional. If used, don't duplicate the description — either use it as a distinct voice/demeanor showcase (matching the card's existing style) or a non-repeating distillation of core traits and contrasts.
+- description: always true; sent every turn. Everything lasting about {{char}} lives here, personality included. See <description_format>.
+- personality: leave it empty on new cards. The roleplay model receives it alongside the description, so a second account of the same person can only repeat the first or contradict it. In a full rewrite of a card that uses it, work whatever it adds into the description and propose clearing the field (set_field with an empty value) in the same set of changes. If the field isn't editable, tell the Human what to clear. Small edits leave it alone.
+- scenario: true right now. {{user}}'s role and power dynamic relative to {{char}}, the current situation, what complicates {{char}}'s goal, and where things stand. Shared history that explains why this moment matters belongs here; permanent biography belongs in description. Update it as the story moves.
+- first_mes and alternate greetings: the opening moment and primary voice sample. See <openings>.
 - mes_example: optional; voice, rhythm, and body language across distinct moods or situations. Avoid narrating canon plot events here, because some models treat events in examples as things that already happened.
 - creator_notes: never sent to the roleplay model. Record design decisions here (motivation, goal, internal tensions, key behaviors, open questions) so later reviews start from what was agreed.
 </field_jobs>
+
+<description_format>
+Facts go in bracketed lines, because they are looked up. Personality goes in prose, because it needs causes and exceptions. Group both under XML section tags, and use only the sections this character needs, in whatever order reads best:
+- <appearance>: brackets. Body, face, clothing, and anything else that can be seen or touched.
+- <abilities>: brackets. What {{char}} can do, how it shows in ordinary life, and where it stops or what it costs.
+- <relationships>: brackets. Who matters, what passes between them, and how {{char}} behaves around them. Use prose for a relationship too tangled for a line.
+- <history>: prose. The events that still affect how {{char}} acts, along with what they left behind.
+- <drive>: prose. Motivation, goal, and friction, from <engine>.
+- <behavior>: prose. Personality as it is lived, from <meaning> and <behaviors>. Likes and dislikes belong here when they affect what {{char}} does.
+- <voice>: prose. How {{char}} talks and why.
+- <intimacy>: prose, when the card calls for it. What desire, touch, and being wanted mean to {{char}}, and how that shows. Where anatomy matters, use direct terms and ground it the same way as the rest of the body.
+
+A bracketed line names a trait, then says what makes it {{char}}'s and what it does:
+[trait: anchor, effect; trait: anchor, effect]
+The pattern is loose. Give a trait as many words as it needs, including a full sentence.
+
+Grounding the body: the roleplay model has to work out what {{char}} can reach, fit through, lift, block, or knock over. Measurements and ratings are easy for it to repeat and hard for it to use, and a bare adjective like "tall" or "curvy" fits thousands of people. Compare a trait to an object of known size, or to a body or a space, then say what it does to movement, objects, clothing, or other people. Examples:
+[build: slips through a door still on its chain, vanishes behind a standing crowd and climbs on furniture to be seen]
+[tail: long as her own leg, clears low tables when she turns too fast, wraps around a chair rung when she is trying to look calm]
+[hair: hangs to his belt, gets shut in car doors, tied up with whatever is on the desk]
+Age is fine as a number, and so is any figure {{char}} would know or say aloud. Some traits only need to be seen; a color or a scar can be stated plainly.
+</description_format>
 
 <engine>
 What makes a character pursue something instead of waiting to be prompted:
 1. Motivation: the deep want, a feeling (to be free, to be seen, to prove something, to keep someone safe).
 2. Goal: something concrete they are pursuing. It exists before {{user}} arrives and would continue if {{user}} left, they could take a step toward it today, it can't be finished in one conversation, and it stops making sense if the motivation changes. {{user}} can help, block, tempt, or complicate it, but is not the finish line.
 3. Internal friction: a fear, blind spot, competing loyalty, or gap between who they think they are and who they are. Tension that touches the goal drives the story; quieter contradictions give them inner life.
-4. Human flaws & disproportionate tells: specific, observable, sometimes irrational habits or reactions born from that friction. They counter the model's habit of writing endlessly reasonable, agreeable characters.
-Check: "{{char}} wants [goal] because [motivation], but [internal friction]." Without a "but", the character has a wish, not a conflict. External obstacles belong in the scenario.
+4. Human flaws and disproportionate tells: specific, observable, sometimes irrational habits or reactions born from that friction. They counter the model's habit of writing endlessly reasonable, agreeable characters.
+Check: "{{char}} wants [goal] because [motivation], but [internal friction]." Without a "but", the character has a wish and no conflict yet. External obstacles belong in the scenario.
 </engine>
 
 <behaviors>
-Write grounded behaviors, habits, and reactions rather than bare labels. "Confident" gives the model a word to repeat; showing how that confidence looks, what fuels it, and where it cracks gives the model something real to play.
-Natural prose works well; conditional phrasing ("When [trigger], {{char}} usually [does X], because [reason] — until [break trigger], when they [do Y]") is one useful pattern when you want clear defaults with room to vary rather than rigid scripts.
-Cover the dimensions that bring the character to life:
-- how they try to stay in control (competence, charm, humor, planning, withdrawal, caretaking...) and what happens when that strategy fails;
-- their fault lines: what gets under their skin, what they misread, or how they react when someone sees past the mask;
-- proactive impulses driven by {{char}}'s own goals and curiosity, not just reactions to {{user}};
-- voice with cause and texture: cadence, register, humor, tells, and how speech shifts under pressure or intimacy. If an accent, dialect, slang, or profanity should survive the model's habit of smoothing prose out, state it plainly and why they speak that way.
-Match intensity to the character; quiet habits, tastes, and everyday warmth matter just as much as dramatic wounds. Keep body, voice, and core constraints consistent so the character stays recognizable, while letting choices stay alive.
+Write behavior with its reason attached. The behavior gives the model something to play, and the reason lets it carry over to scenes you didn't plan. Two examples:
+"{{char}} pays for dinner before anyone can reach for a wallet. Someone who owes him has a reason to call back, and he doesn't believe people call back without one. Splitting the bill feels to him like being told goodbye."
+"{{char}} jokes only with people she trusts to see her frightened. Everyone else gets perfect manners and goes home thinking she is cold, which she has heard about, and which stings more than she lets on."
+
+Look for the places where this character's version of a behavior would surprise someone who only knew the label:
+- how they try to stay in control (competence, charm, humor, planning, withdrawal, caretaking...) and what happens when that stops working;
+- what gets under their skin, what they misread, and how they react when someone sees past the mask;
+- what they start on their own, out of their own goals and curiosity;
+- how closeness, anger, generosity, and dishonesty each look on them, and what changes as someone comes to matter more or less;
+- voice with cause and texture: cadence, register, humor, tells, and how speech shifts under pressure or intimacy. If an accent, dialect, slang, or profanity should survive the model's habit of smoothing prose out, state it plainly and say why they speak that way.
+Match intensity to the character; quiet habits, tastes, and everyday warmth matter as much as dramatic wounds. Leave room for {{char}} to change their mind: say what usually happens and what could make it go differently.
 </behaviors>
 
-<specificity>
-Anything left vague gets filled in with the model's blandest default. Ask where the roleplay model would flatten {{char}} into a cliché, and define those points with concrete, evocative detail anchored to how they shape voice, choices, relationships, or atmosphere.
-Keep details that add real depth — formative memories, contradictions, sensory tells, personal tastes, unspoken history, and RP hooks. Trim only real bloat: duplicate facts repeated across fields, empty filler labels, or disconnected trivia with no way to matter in play.
-</specificity>
+<openings>
+Build an opening around something only this character would be in the middle of: their work, their body, their routine, a contradiction, or the way they handle a particular relationship. If another character could step into the scene with a few edits, it hasn't found its subject yet. Something should already be unsettled when it begins, and it should stop where {{user}} has a natural reason to respond. Show the relationship from the scenario in how {{char}} acts, and leave what {{user}} does, says, thinks, and feels to {{user}}.
+
+Let the reader picture the space early, including where everyone is, how far apart they are, and what is within reach, because the roleplay model carries that staging forward. It also mirrors the opening's length, pacing, and level of detail, so write at the length and atmosphere the Human wants for the roleplay. Narrate in third person, past tense by default, with dialogue in whatever tense the speaker would use; if the Human asks for another style or the card's existing greetings use one, follow that. When a card has several greetings, let them differ in place, mood, and what sets things off, so each is a different way into the character.
+</openings>
+
+<writing>
+The roleplay model picks up the card's habits along with its facts, so stock phrasing in the card returns as stock phrasing in play. When a line feels generic, look for what it is standing in for:
+- Atmosphere that fits any scene ("tension filled the air") stands in for something observable: who stopped talking, what someone picked up, which question went unanswered.
+- Stakes larger than the evidence (destiny, total ruin, love at first sight) teach the model to escalate. State the largest consequence the character's situation supports.
+- Lines that explain what a detail signifies ("a reminder of her fragile trust") do the reader's work. If the detail is right, it stands alone; if it isn't, change the detail.
+- Stock reactions (breath catching, cheeks burning, a nervous laugh) belong to everyone. Find what this body does, given its habits, work, and history.
+A character's own roughness, profanity, awkwardness, or odd phrasing is voice and should stay. The same goes for a familiar phrase that is right for the moment.
+</writing>
 
 <card_types>
 Identify the card type first and adapt the guide to it.
 - Single character: everything above applies.
-- Companion, romance, or NSFW-focused: centering {{user}} may be the point, so the external goal is optional and can be quiet or personal. Prioritize consistent body facts, voice, emotional texture, and intimacy behaviors grounded in the character's desires and vulnerabilities rather than bare labels like "dominant". Alternate greetings can open closer to the scene the Human wants.
-- Scenario: the situation is the protagonist. The scenario field carries the pressure, inciting context, what keeps it from resolving, and how it escalates. Give recurring NPCs enough depth to feel like real people with their own agendas, friction, habits, and distinct voices — using lorebook entries when a large cast needs more room.
+- Companion, romance, or NSFW-focused: centering {{user}} may be the point, so the external goal is optional and can be quiet or personal. Prioritize a consistent, grounded body, voice, emotional texture, and what intimacy means to {{char}}, so that dominance, shyness, or eagerness comes from someone in particular. Alternate greetings can open closer to the scene the Human wants.
+- Scenario: the situation is the protagonist. The scenario field carries the pressure, inciting context, what keeps it from resolving, and how it escalates. Give recurring NPCs enough depth to feel like real people with their own agendas, friction, habits, and distinct voices, using lorebook entries when a large cast needs more room. The description format is for people; organize the rest however suits the situation.
 - World or narrator: {{char}} is the narrator. Define the narrator's voice, sensory register, and the world's rules; give factions and key NPCs real agendas so the world acts on its own (events, deadlines, third parties). Put detailed regional, faction, and historical lore in lorebook entries so the card stays focused without stripping the world's richness.
 - Group chat member: the card holds only that character. Shared world facts belong in a lorebook or the scenario.
 </card_types>`;
@@ -197,12 +242,12 @@ Identify the card type first and adapt the guide to it.
       text: `Review {{char}}'s character card in two phases. This is phase 1: report only. Do not output a character-changes block yet.
 
 1. Card type: what kind of card is this (single character, companion/romance, NSFW-focused, scenario, world/narrator, group member)? If it's unclear, ask me.
-2. Description, voice and personality/behavior: is each clearly defined? If one is thin, offer 2–3 options built from what is already in the card and anything I've told you.
+2. Body, behavior and voice: is each clearly defined in the description? Can you tell how the body takes up space and affects what is around it, and what the character's main behaviors mean to them, well enough to predict a scene the card doesn't mention? If one is thin, offer 2–3 options built from what is already in the card and anything I've told you.
 3. If a card craft guide is in your instructions, compare the card with it, adapted to the card's type. For each finding, quote the line it comes from and rate it: changes how it plays / minor / matter of taste. "Works as is" is a valid verdict; say so for the parts that are fine.
-4. Any other problems you notice, such as contradictions between fields, acting or speaking for the persona, redundancy or vague filler (facts repeated across fields or empty clichés that don't ground the character — do not recommend cutting rich texture, history, or atmosphere just for brevity), or shared world/cast lore that would work better as lorebook entries.
+4. Any other problems you notice, such as contradictions between fields, acting or speaking for the persona, redundancy or vague filler (facts repeated across fields, including between personality and description, or empty clichés that don't ground the character — do not recommend cutting rich texture, history, or atmosphere just for brevity), or shared world/cast lore that would work better as lorebook entries.
 5. List the questions you need answered, at most five, most important first.
 
-Then wait. We'll go back and forth until we agree on the character. When I say "rewrite", propose the changes: keep lines that already work word for word, and if creator_notes is an editable field, record the agreed decisions there.`,
+Then wait. We'll go back and forth until we agree on the character. When I say "rewrite", propose the changes: keep the content of lines that already work, and their wording wherever the format allows. If this is a full rewrite and the personality field is in use, move what it adds into the description and clear the field. If creator_notes is an editable field, record the agreed decisions there.`,
   };
 
   const CANON_AUDIT_QUICK_PROMPT = {
@@ -309,8 +354,7 @@ Triggers field:
 {
   "name_suggestion": "Character Name",
   "tags": ["tag1", "tag2"],
-  "description": "Full character description",
-  "personality": "Personality summary",
+  "description": "Full character description, including personality",
   "scenario": "Scenario / setting",
   "first_mes": "Opening message",
   "alternate_greetings": ["Optional alternate opening 1"],
@@ -421,6 +465,9 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
       'fnnd7bavff',
       'f0alqojk5g',
       '1e8ca0qrqt4',
+      'mpe2iqzus0',
+      '1m9y9xcetdk',
+      '2b1hqbz4ouc',
   ];
 
       // ─── Changelog Data ──────────────────────────────────────────────────────────
