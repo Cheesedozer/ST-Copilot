@@ -139,3 +139,39 @@ Then wait. We'll go back and forth until we agree on the character. When I say "
     assert.equal(s.quickPromptSets.BackupSet[0].text, CARD_REVIEW_QUICK_PROMPT.text);
     assert.equal(s.quickPromptSets.CustomSet[0].text, 'My custom review prompt.');
 });
+
+test('personality belongs in the description, in the guide and the prompts around it', async () => {
+    const { DEFAULT_CHAR_EDIT_DIRECTIVE, CHAR_CREATE_FORMAT_BLOCK } = await import('../src/constants.js');
+    assert.match(DEFAULT_CARD_GUIDE_PROMPT, /- personality: leave it empty on new cards/);
+    assert.match(DEFAULT_CHAR_EDIT_DIRECTIVE, /- personality: leave empty/);
+    assert.doesNotMatch(CHAR_CREATE_FORMAT_BLOCK, /"personality"/);
+    assert.match(CARD_REVIEW_QUICK_PROMPT.text, /move what it adds into the description and clear the field/);
+});
+
+test('the guide sets no word counts or trait quotas', () => {
+    assert.match(DEFAULT_CARD_GUIDE_PROMPT, /There is no target length or number of traits/);
+    assert.doesNotMatch(DEFAULT_CARD_GUIDE_PROMPT, /\d+\+?\s*(?:[–-]\s*\d+\s*)?(?:words|tokens|traits|sentences|paragraphs)\b/i);
+});
+
+test('clearing the personality field in a rewrite is parsed and saved as an empty value', async () => {
+    const { applyCardOpsEngine } = await import('../src/features/feature-character-engine.js');
+    const block = { character: 'Rose', ops: [
+        { op: 'set_field', field: 'description', value: 'New description' },
+        { op: 'set_field', field: 'personality', value: '' },
+    ] };
+    const changes = parseCharChangesFromText('Done.\n```character-changes\n' + JSON.stringify(block) + '\n```');
+    assert.deepEqual(changes.map(c => [c.field, c.value]), [['description', 'New description'], ['personality', '']]);
+
+    const char = { name: 'Rose', avatar: 'rose.png', description: 'Old', personality: 'Shy', data: { name: 'Rose', description: 'Old', personality: 'Shy' } };
+    Object.assign(globalThis.__stContext, { characters: [char], getRequestHeaders: () => ({}) });
+    const realFetch = globalThis.fetch;
+    let sent;
+    globalThis.fetch = async (url, opts) => {
+        if (String(url).includes('merge-attributes')) sent = JSON.parse(opts.body);
+        return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+    };
+    try { await applyCardOpsEngine(char, changes); } finally { globalThis.fetch = realFetch; }
+    assert.equal(sent.data.personality, '');
+    assert.equal(char.data.personality, '');
+    assert.equal(char.personality, '');
+});
