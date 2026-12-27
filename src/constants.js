@@ -1040,13 +1040,13 @@ export const TOOL_DEFINITIONS = [
             name: 'get_lorebook_entries',
             label: 'Read Lorebook Entries',
             icon: 'fa-file-lines',
-            description: 'Fetch full content and all SillyTavern settings (order, depth, position, probability, sticky, cooldown, delay, triggers) for up to 20 entries by UID from any lorebook.',
+            description: 'Fetch full content and all SillyTavern settings (order, depth, position, probability, sticky, cooldown, delay, triggers) for up to 100 entries by UID from any lorebook.',
             settingKey: 'toolsEnabled_get_lorebook_entries',
             schema: {
                 type: 'object',
                 properties: {
                     book_name: { type: 'string', description: 'Exact lorebook name' },
-                    uids: { type: 'array', items: { type: 'number' }, description: 'Array of entry UIDs to fetch (max 20)' },
+                    uids: { type: 'array', items: { type: 'number' }, description: 'Array of entry UIDs to fetch (max 100)' },
                 },
                 required: ['book_name', 'uids'],
             },

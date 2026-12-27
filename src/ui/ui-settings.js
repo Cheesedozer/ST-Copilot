@@ -1,3 +1,4 @@
+import { DEFAULT_TOOL_HISTORY_CHARS, DEFAULT_TOOL_RESULT_CHARS, parseCharLimit } from '../llm/tool-results.js';
 import { updateMsgCount } from './token-meter.js';
 import { THEME_PRESETS, THEME_VAR_DEFS, THEME_CSS_MAP, EXT_DISPLAY, DEFAULT_SYSTEM_PROMPT, DEFAULT_CHAR_EDIT_DIRECTIVE, DEFAULT_LB_MANAGE_PROMPT, DEFAULT_CHAT_EDIT_DIRECTIVE, DEFAULT_CARD_GUIDE_PROMPT, DEFAULT_TOOLS_PROMPT, DEFAULT_MEMORY_PROMPT, I } from '../constants.js';
 import { state } from '../state.js';
@@ -152,6 +153,10 @@ const _SETTINGS_DEF = [
     { key: 'toolsEnabled', stId: 'scp-tools-enabled', spId: 'scp-sp-tools-enabled', type: 'checkbox', updCtx: true },
     { key: 'toolsMaxRounds', stId: null, spId: 'scp-sp-tools-max-rounds', type: 'input',
       fromSetting: s => s.toolsMaxRounds ?? 5, toVal: v => parseInt(v) || 5 },
+    { key: 'toolResultChars', stId: null, spId: 'scp-sp-tool-result-chars', type: 'input', updCtx: true,
+      toVal: v => parseCharLimit(v, DEFAULT_TOOL_RESULT_CHARS) },
+    { key: 'toolHistoryChars', stId: null, spId: 'scp-sp-tool-history-chars', type: 'input', updCtx: true,
+      toVal: v => parseCharLimit(v, DEFAULT_TOOL_HISTORY_CHARS) },
     { key: 'toolsSystemPrompt', stId: null, spId: 'scp-sp-tools-prompt', type: 'textarea', updCtx: true,
       fromSetting: s => (typeof s.toolsSystemPrompt === 'string' && s.toolsSystemPrompt.trim()) ? s.toolsSystemPrompt : DEFAULT_TOOLS_PROMPT,
       toVal: v => (!v.trim() || v.trim() === DEFAULT_TOOLS_PROMPT.trim()) ? '' : v },

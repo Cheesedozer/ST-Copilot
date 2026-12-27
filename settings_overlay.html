@@ -697,6 +697,17 @@
                 <input type="number" class="scp-sp-input" id="scp-sp-tools-max-rounds" min="1" max="10" placeholder="5" style="width:64px">
               </div>
             </div>
+            <div class="scp-sp-row" style="flex-wrap:wrap;gap:10px;margin-top:8px">
+              <div class="scp-sp-row" style="gap:6px">
+                <label class="scp-sp-label" for="scp-sp-tool-result-chars" style="margin:0">Characters per earlier result</label>
+                <input type="number" class="scp-sp-input" id="scp-sp-tool-result-chars" min="0" step="1000" placeholder="8000" style="width:96px">
+              </div>
+              <div class="scp-sp-row" style="gap:6px">
+                <label class="scp-sp-label" for="scp-sp-tool-history-chars" style="margin:0">All earlier results together</label>
+                <input type="number" class="scp-sp-input" id="scp-sp-tool-history-chars" min="0" step="1000" placeholder="32000" style="width:96px">
+              </div>
+            </div>
+            <span class="scp-sp-hint">How much of the tool results from earlier replies is sent again with each message. 0 = no limit. Results are never cut while the reply that asked for them is being written. For editing large lorebooks, set both to 0 if your model's context has room; it uses more tokens on every message.</span>
             <details class="scp-prompt-drawer" style="margin-top:8px">
               <summary class="scp-prompt-drawer-sum"><span>Tools System Prompt</span><span class="scp-sp-hint">{{tools_list}}, {{tool_call_format}}</span></summary>
               <div class="scp-prompt-drawer-body">

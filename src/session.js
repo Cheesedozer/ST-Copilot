@@ -154,6 +154,8 @@ export function getSettings() {
         toolsEnabled: true,
         toolsSystemPrompt: '',
         toolsMaxRounds: 5,
+        toolResultChars: 8000,
+        toolHistoryChars: 32000,
         toolsEnabled_search_chat: true,
         toolsEnabled_search_lorebook: true,
         toolsEnabled_get_lorebooks: true,

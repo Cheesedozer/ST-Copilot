@@ -86,7 +86,7 @@ async function _recordTokens(tokensIn, reply) {
 function _attachToolCalls(msg) {
     if (!state.activeToolCalls.length) return false;
     cacheFullToolCalls(msg.id, state.activeToolCalls);
-    msg.toolCalls = _compactToolCallsForStorage(state.activeToolCalls);
+    msg.toolCalls = _compactToolCallsForStorage(state.activeToolCalls, getEffectiveSettings());
     return true;
 }
 

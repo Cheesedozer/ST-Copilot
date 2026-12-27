@@ -373,13 +373,15 @@ async function searchLorebookEntries(toolInput) {
     };
 }
 
+// Also stated in the tool description in constants.js.
+const MAX_ENTRIES_PER_CALL = 100;
 async function getLorebookEntries(toolInput) {
     const requested = String(toolInput?.book_name || '').trim();
     const bookName = resolveBookName(requested);
     if (!bookName) return { error: 'book_name is required.' };
     const rawUids = Array.isArray(toolInput?.uids) ? toolInput.uids : (toolInput?.uid !== undefined ? [toolInput.uid] : []);
-    if (!rawUids.length) return { error: 'uids array is required (max 20).' };
-    const cappedUids = rawUids.slice(0, 20);
+    if (!rawUids.length) return { error: `uids array is required (max ${MAX_ENTRIES_PER_CALL}).` };
+    const cappedUids = rawUids.slice(0, MAX_ENTRIES_PER_CALL);
     const data = await fetchWorldInfoBook(bookName).catch(() => null);
     if (!data) return { error: `Lorebook "${requested}" not found.` };
 
@@ -421,7 +423,7 @@ async function getLorebookEntries(toolInput) {
         displayName: getDisplayName(bookName),
         entries,
         notFound,
-        truncated: rawUids.length > 20,
+        truncated: rawUids.length > MAX_ENTRIES_PER_CALL,
     };
 }
 
