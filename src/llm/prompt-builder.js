@@ -7,6 +7,7 @@ import { escHtml } from '../utils/util-dom.js';
 import { _ensureWrapped } from '../utils/util-text.js';
 import { getCharInfo, getUserPersona, buildActivePresetBlock } from '../utils/util-st.js';
 import { _mergeContent } from './content.js';
+import { buildToolResultHistory } from './tool-results.js';
 
 import { _getAspectEvolutiaPersonaFields } from '../integrations/integ-evolutia.js';
 import { _getSummaryceptionSummary } from '../integrations/integ-summaryception.js';
@@ -269,7 +270,9 @@ export async function assembleMessages(session, settings, pendingUserText, pendi
         }
     }
     const limit = Math.max(1, parseInt(settings.localHistoryLimit) || 50);
-    for (const m of (session?.messages || []).slice(-limit)) {
+    const history = (session?.messages || []).slice(-limit);
+    const toolResults = buildToolResultHistory(history);
+    for (const m of history) {
         let content = m.content;
 
         const currentSwipe = m.swipes?.[m.swipeIndex || 0];
@@ -286,6 +289,7 @@ export async function assembleMessages(session, settings, pendingUserText, pendi
             const outMsg = { role: apiRole, content: finalContent };
             if (apiRole === 'assistant' && m.signature) outMsg.signature = m.signature;
             messages.push(outMsg);
+            if (toolResults.has(m)) messages.push({ role: 'user', content: toolResults.get(m) });
 
             if (hasAttachedHistory) {
                 let cat = 'system_action_results';
@@ -427,7 +431,11 @@ export async function getPayloadTokenBreakdown(session = null, settings = null, 
     }
 
     const limit = Math.max(1, parseInt(eff.localHistoryLimit) || 50);
-    const historyText = (sess?.messages || []).slice(-limit).map(m => typeof m.content === 'string' ? m.content : '').join('\n');
+    const history = (sess?.messages || []).slice(-limit);
+    const historyText = [
+        ...history.map(m => typeof m.content === 'string' ? m.content : ''),
+        ...buildToolResultHistory(history).values(),
+    ].join('\n');
     const draftText = typeof pendingUserText === 'string' ? pendingUserText : '';
 
     const baseBreakdown = await calculateTokenBreakdown(sess, eff, estimateTokens, {

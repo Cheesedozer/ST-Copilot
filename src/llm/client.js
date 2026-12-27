@@ -271,7 +271,7 @@ function _wantsStream(ctx, settings) {
 /** Sends straight to the OpenAI-compatible URL from Copilot's own settings. */
 async function _callCustomEndpoint({ settings, messages, maxTokens, stream, reasoningParams, signal, onChunk }) {
     const url = (settings.customUrl || 'http://localhost:5000/v1').replace(/\/+$/, '') + '/chat/completions';
-    const payload = { model: settings.customModel || 'gpt-3.5-turbo', messages, max_tokens: maxTokens, stream };
+    const payload = { model: settings.customModel || 'gpt-3.5-turbo', messages: _withoutSignatures(messages), max_tokens: maxTokens, stream };
     if (reasoningParams.mode === 'override') {
         const { effort, budget } = reasoningParams;
         payload.reasoning_effort = effort;
@@ -343,6 +343,18 @@ function _resolveProfileId(ctx, settings, live) {
     return document.getElementById('connection_profiles')?.value || ctx.extensionSettings?.connectionManager?.selectedProfile || null;
 }
 
+/**
+ * Whether the host can send a thought signature back to this model. Only Gemini takes them, as in
+ * SillyTavern's own chat. For other sources the host passes the field on as it is, and Claude
+ * rejects requests with fields it does not know.
+ */
+function _takesSignatures({ chat_completion_source: source, model }) {
+    if (['makersuite', 'vertexai', 'gemini_interactions'].includes(source)) return true;
+    return ['openrouter', 'linkapi'].includes(source) && /gemini/i.test(model || '');
+}
+
+const _withoutSignatures = messages => messages.map(({ signature: _signature, ...message }) => message);
+
 /** Last changes to the request body, after the host has applied the preset (see request-tap.js). */
 function _adjustRequest(body, url, reasoningParams, liveFields) {
     if (url.includes('/chat-completions/generate')) {
@@ -359,6 +371,7 @@ function _adjustRequest(body, url, reasoningParams, liveFields) {
         }
         // Applying the saved preset can put the preset's own source/model back in.
         if (liveFields.chat_completion_source) Object.assign(body, liveFields);
+        if (Array.isArray(body.messages) && !_takesSignatures(body)) body.messages = _withoutSignatures(body.messages);
     }
 
     for (const key of ['custom_prompt_post_processing', 'request_image_resolution', 'request_image_aspect_ratio']) {
@@ -393,8 +406,12 @@ async function _callHost({ ctx, settings, messages, maxTokens, stream, live, rea
     const profileId = _resolveProfileId(ctx, settings, live);
     const liveFields = settings.connectionSource === 'profile' ? {} : _liveChatCompletionFields(live);
     let diagnosis = null;
+    let keepSignature = true;
     const tap = tapRequest({
-        transform: (body, url) => _adjustRequest(body, url, reasoningParams, liveFields),
+        transform: (body, url) => {
+            _adjustRequest(body, url, reasoningParams, liveFields);
+            keepSignature = _takesSignatures(body);
+        },
         onResponse: response => { diagnosis = diagnoseResponse(response); },
     });
 
@@ -434,9 +451,11 @@ async function _callHost({ ctx, settings, messages, maxTokens, stream, live, rea
         tap.release();
     }
 
+    // A signature this model cannot take back must not be saved: a later switch to Gemini would send it.
+    const finish = result => _withDiagnosis(keepSignature ? result : { ...result, signature: null }, diagnosis);
     const chunks = typeof response === 'function' ? response() : response;
     if (typeof chunks?.next !== 'function' && typeof chunks?.[Symbol.asyncIterator] !== 'function') {
-        return _withDiagnosis(_readWhole(response), diagnosis);
+        return finish(_readWhole(response));
     }
 
     const reply = new ReplyCollector(onChunk);
@@ -450,7 +469,7 @@ async function _callHost({ ctx, settings, messages, maxTokens, stream, live, rea
         reply.add(value, false);
     }
     reply.finishReason = finishReasonOf(last);
-    return _withDiagnosis(reply.result(), diagnosis);
+    return finish(reply.result());
 }
 
 /**

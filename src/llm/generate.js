@@ -11,13 +11,14 @@ import { recordStat, SM } from '../features/feature-stats.js';
 import { processMemoryUpdates, stripMemoryBlock } from '../features/feature-memory.js';
 import { getEnabledTools } from '../features/feature-tools-engine.js';
 import { setSessionPreset } from '../features/feature-preset-engine.js';
-import { setGeneratingState, showGenerationError, _renderMsgBodyContent, _refreshSwipeBars, _refreshContinueBtns, appendMsgEl, updateSwipeBar } from '../ui/ui-chat.js';
+import { setGeneratingState, showGenerationError, _renderMsgBodyContent, _refreshSwipeBars, _refreshContinueBtns, appendMsgEl, updateSwipeBar, keepSwipeToolCalls } from '../ui/ui-chat.js';
 import { ensureReasoningBlock, renderLiveReply, startStreamCursor, streamingToolCalls } from '../ui/live-reply.js';
 import { updateMsgCount } from '../ui/token-meter.js';
 import { playCompletionSound } from '../ui/ui-widgets.js';
 import { assembleMessages, estimateTokens } from './prompt-builder.js';
 import { callGenerate } from './client.js';
-import { _compactToolCallsForStorage, _joinContinuation, buildContinuationRequest, cacheFullToolCalls, getFullToolCalls, runToolRounds } from './tool-loop.js';
+import { _joinContinuation, buildContinuationRequest, runToolRounds } from './tool-loop.js';
+import { _compactToolCallsForStorage, cacheFullToolCalls, getFullToolCalls } from './tool-results.js';
 
 const isBlank = text => !String(text || '').trim();
 const maxTokensOf = settings => parseInt(settings.maxTokens) || 8200;
@@ -97,6 +98,7 @@ const _swipeOf = msg => ({
     reasoningRounds: msg.reasoningRounds || undefined,
     signature: msg.signature || undefined,
     cutoffReason: msg.cutoffReason || null,
+    toolCalls: msg.toolCalls || null,
 });
 
 function _reportFailure(err, what) {
@@ -439,7 +441,7 @@ async function _animateToEmptySwipe(session, msg, wrapEl) {
 
     msg.swipes.push({ content: '', reasoning: null, reasoningMs: null });
     msg.swipeIndex = msg.swipes.length - 1;
-    Object.assign(msg, { content: '', reasoning: null, reasoningMs: null, reasoningRounds: undefined });
+    Object.assign(msg, { content: '', reasoning: null, reasoningMs: null, reasoningRounds: undefined, signature: undefined, toolCalls: undefined });
     saveSessionsToMetadata();
     updateSwipeBar(wrapEl, session, msg.id);
 
@@ -465,6 +467,7 @@ export async function regenerateSwipe(session, msgId, wrapEl) {
         msg.swipes = [_swipeOf(msg)];
         msg.swipeIndex = 0;
     }
+    keepSwipeToolCalls(msg);
 
     state.generating = true;
     state.activeToolCalls = [];
@@ -512,8 +515,8 @@ export async function regenerateSwipe(session, msgId, wrapEl) {
             signature: result.signature || undefined,
             cutoffReason: onlyThought ? 'thinking' : (hitMaxTokens ? 'max_tokens' : null),
         });
-        msg.swipes[msg.swipeIndex] = _swipeOf(msg);
         if (!_attachToolCalls(msg)) msg.toolCalls = undefined;
+        msg.swipes[msg.swipeIndex] = _swipeOf(msg);
         state.activeToolCalls = [];
         show();
 
