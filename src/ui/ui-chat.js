@@ -474,6 +474,12 @@ export function getSwipesForMsg(session, msgId) {
 
 
 
+/** Swipes saved by older versions have no tool calls of their own; the message holds those of the one shown. */
+export function keepSwipeToolCalls(msg) {
+    const shown = msg.swipes?.[msg.swipeIndex || 0];
+    if (shown && shown.toolCalls === undefined) shown.toolCalls = msg.toolCalls || null;
+}
+
 export function navigateSwipe(session, msgId, dir) {
     const msg = getSwipesForMsg(session, msgId);
     if (!msg || msg.swipes.length < 2) return false;
@@ -482,6 +488,7 @@ export function navigateSwipe(session, msgId, dir) {
 
     _dbgAdd('SWIPE_NAVIGATE', { msgId, dir, newIdx });
 
+    keepSwipeToolCalls(msg);
     msg.swipeIndex = newIdx;
     const sw = msg.swipes[newIdx];
     msg.content = sw.content;
@@ -490,6 +497,7 @@ export function navigateSwipe(session, msgId, dir) {
     msg.reasoningRounds = sw.reasoningRounds || undefined;
     msg.signature = sw.signature || undefined;
     msg.cutoffReason = sw.cutoffReason || null;
+    msg.toolCalls = sw.toolCalls || undefined;
     saveSessionsToMetadata();
     updateMsgCount(session);
     return true;

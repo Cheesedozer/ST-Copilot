@@ -5,44 +5,11 @@ import { _dbgAdd } from '../utils/util-debug.js';
 import { formatReasoningLabel } from '../utils/util-reasoning.js';
 import { stripMemoryBlock } from '../features/feature-memory.js';
 import { parseToolCallsLenient, mentionsToolCall, executeTool, getEnabledTools, stripToolCallsFromText } from '../features/feature-tools-engine.js';
-import { protectVerbatim } from '../features/feature-preset-engine.js';
 import { executeAskUser } from '../features/feature-tools-ui.js';
 
 import { callGenerate } from './client.js';
+import { formatToolResults, getFullToolCalls } from './tool-results.js';
 import { renderLiveReply } from '../ui/live-reply.js';
-
-// Tool results are only shown in the UI after the turn (they are not resent to the model), so
-// long ones are trimmed before being saved with the message.
-const STORED_TOOL_RESULT_CHARS = 4000;
-export function _compactToolCallsForStorage(toolCalls) {
-    return toolCalls.map(tc => {
-        const copy = JSON.parse(JSON.stringify(tc));
-        const s = typeof copy.result === 'string' ? copy.result : (copy.result === undefined ? '' : JSON.stringify(copy.result));
-        if (s.length > STORED_TOOL_RESULT_CHARS) copy.result = `${s.slice(0, STORED_TOOL_RESULT_CHARS)}\n… (${(s.length - STORED_TOOL_RESULT_CHARS).toLocaleString()} more characters not saved)`;
-        return copy;
-    });
-}
-
-// Keep full (untruncated) tool call results in memory for recent messages so clicking Continue
-// after a mid-thinking cutoff hands the model the exact tool outputs without re-running tools.
-const _liveToolResultsByMsgId = new Map();
-const MAX_CACHED_TOOL_MSGS = 15;
-export function cacheFullToolCalls(msgId, toolCalls) {
-    if (!msgId || !Array.isArray(toolCalls) || !toolCalls.length) return;
-    _liveToolResultsByMsgId.delete(msgId);
-    _liveToolResultsByMsgId.set(msgId, JSON.parse(JSON.stringify(toolCalls)));
-    while (_liveToolResultsByMsgId.size > MAX_CACHED_TOOL_MSGS) {
-        const oldest = _liveToolResultsByMsgId.keys().next().value;
-        _liveToolResultsByMsgId.delete(oldest);
-    }
-}
-export function getFullToolCalls(msg) {
-    if (!msg) return [];
-    if (msg.id && _liveToolResultsByMsgId.has(msg.id)) {
-        return _liveToolResultsByMsgId.get(msg.id);
-    }
-    return Array.isArray(msg.toolCalls) ? msg.toolCalls : [];
-}
 
 // Calls to run for one round: from the reply text, or, if the text has none, from the thinking
 // (e.g. a reasoning template that captured an unclosed <think> holding the call).
@@ -162,16 +129,11 @@ export async function runToolRounds({
         if (roundSignature) assistantTurn.signature = roundSignature;
         extraHistory.push(assistantTurn);
 
-        const toolResultsText = roundEntries.map(e => {
-            const body = typeof e.result === 'string' ? e.result : JSON.stringify(e.result, null, 2);
-            return `<tool_result name="${e.name}" status="${e.status}">\n${e.name === 'read_preset' ? protectVerbatim(body) : body}\n</tool_result>`;
-        }).join("\n");
-
         const lastRound = round === maxRounds - 1;
         const nextStep = lastRound
             ? 'This was the last tool round: further tool calls will NOT run. Do not call any more tools. Using what you have, write your complete final answer now.'
             : 'CONTINUE your response using these results. Write exactly where you left off.';
-        extraHistory.push({ role: 'user', content: `<tool_results>\n${toolResultsText}\n</tool_results>\n\n${nextStep}` });
+        extraHistory.push({ role: 'user', content: `<tool_results>\n${formatToolResults(roundEntries)}\n</tool_results>\n\n${nextStep}` });
 
         const stepNum = round + 2;
         const thinkingText = document.getElementById('scp-thinking-text');
@@ -314,11 +276,6 @@ export function buildContinuationRequest(session, targetMsg) {
         return `<interrupted_thinking>\n${trimmed}\n</interrupted_thinking>`;
     };
 
-    const buildToolResultsXml = () => fullToolCalls.map(e => {
-        const body = typeof e.result === 'string' ? e.result : JSON.stringify(e.result, null, 2);
-        return `<tool_result name="${e.name}" status="${e.status || 'done'}">\n${e.name === 'read_preset' ? protectVerbatim(body) : body}\n</tool_result>`;
-    }).join('\n');
-
     const buildToolCallsEcho = () => fullToolCalls.map(tc =>
         '```tool_call\n' + JSON.stringify({ name: tc.name, input: tc.input || {} }) + '\n```'
     ).join('\n');
@@ -340,7 +297,7 @@ export function buildContinuationRequest(session, targetMsg) {
         if (targetMsg.signature) callTurn.signature = targetMsg.signature;
         tempMsgs.push(callTurn);
 
-        const toolResultsBlock = `<tool_results>\n${buildToolResultsXml()}\n</tool_results>`;
+        const toolResultsBlock = `<tool_results>\n${formatToolResults(fullToolCalls)}\n</tool_results>`;
         if (wasThinkingCutoff || !visibleAnswer) {
             const parts = [toolResultsBlock];
             const thinkBlock = buildThinkingSnippet();

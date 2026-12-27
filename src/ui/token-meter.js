@@ -1,6 +1,7 @@
 import { getEffectiveSettings, getActiveSession } from '../session.js';
 import { state } from '../state.js';
 import { assembleMessages, estimateTokens } from '../llm/prompt-builder.js';
+import { buildToolResultHistory } from '../llm/tool-results.js';
 
 let _tokenCalcTid = null;
 
@@ -73,9 +74,11 @@ export function updateMsgCount(session) {
                 }
 
                 const limit = Math.max(1, parseInt(settings.localHistoryLimit) || 50);
-                for (const m of msgs.slice(-limit)) {
+                const history = msgs.slice(-limit);
+                for (const m of history) {
                     totalChars += (m.content || '').length;
                 }
+                for (const results of buildToolResultHistory(history).values()) totalChars += results.length;
 
                 totalChars += currentInput.length;
                 const count = Math.ceil(totalChars / 3.5);

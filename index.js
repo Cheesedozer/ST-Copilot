@@ -7367,6 +7367,80 @@ ${PRESET_CHANGES_FORMAT}
       return combinedText;
   }
 
+  // Stored tool results, and how they are shown to the model in later turns.
+
+
+  // Long results are trimmed before being saved with the message.
+  const STORED_TOOL_RESULT_CHARS = 4000;
+  // Limits for results of earlier replies that are sent again. The newest replies are served first.
+  const HISTORY_RESULT_CHARS = 8000;
+  const HISTORY_TOTAL_CHARS = 32000;
+
+  function _compactToolCallsForStorage(toolCalls) {
+      return toolCalls.map(tc => {
+          const copy = JSON.parse(JSON.stringify(tc));
+          const s = typeof copy.result === 'string' ? copy.result : (copy.result === undefined ? '' : JSON.stringify(copy.result));
+          if (s.length > STORED_TOOL_RESULT_CHARS) copy.result = `${s.slice(0, STORED_TOOL_RESULT_CHARS)}\n… (${(s.length - STORED_TOOL_RESULT_CHARS).toLocaleString()} more characters not saved)`;
+          return copy;
+      });
+  }
+
+  // Full (untruncated) results are kept in memory for recent messages, so follow-up questions and
+  // Continue give the model the exact tool outputs without re-running tools.
+  const _liveToolResultsByMsgId = new Map();
+  const MAX_CACHED_TOOL_MSGS = 15;
+  function cacheFullToolCalls(msgId, toolCalls) {
+      if (!msgId || !Array.isArray(toolCalls) || !toolCalls.length) return;
+      _liveToolResultsByMsgId.delete(msgId);
+      _liveToolResultsByMsgId.set(msgId, JSON.parse(JSON.stringify(toolCalls)));
+      while (_liveToolResultsByMsgId.size > MAX_CACHED_TOOL_MSGS) {
+          const oldest = _liveToolResultsByMsgId.keys().next().value;
+          _liveToolResultsByMsgId.delete(oldest);
+      }
+  }
+
+  /** The tool calls of a message, with full results where they are still in memory. */
+  function getFullToolCalls(msg) {
+      if (!Array.isArray(msg?.toolCalls)) return [];
+      // Matched by call: the cache can belong to another swipe of the same message.
+      const cached = _liveToolResultsByMsgId.get(msg.id) || [];
+      return msg.toolCalls.map(tc => cached.find(c => c.id === tc.id) || tc);
+  }
+
+  const _resultText = result => typeof result === 'string' ? result : (JSON.stringify(result, null, 2) ?? '(no result: the call did not finish)');
+
+  const _toolResultXml = (tc, body) =>
+      `<tool_result name="${tc.name}" status="${tc.status || 'done'}">\n${tc.name === 'read_preset' ? protectVerbatim(body) : body}\n</tool_result>`;
+
+  const formatToolResults = toolCalls => toolCalls.map(tc => _toolResultXml(tc, _resultText(tc.result))).join('\n');
+
+  /**
+   * Results of tool calls made in earlier replies, as text to send after each of those replies.
+   * Without them the model sees its own calls and conclusions, but not what the tools returned.
+   * @param {object[]} messages Session messages that are being sent
+   * @returns {Map<object, string>}
+   */
+  function buildToolResultHistory(messages) {
+      const history = new Map();
+      let left = HISTORY_TOTAL_CHARS;
+      for (const msg of [...messages].reverse()) {
+          if (msg.role !== 'assistant') continue;
+          const calls = getFullToolCalls(msg);
+          if (!calls.length) continue;
+          const results = calls.map(tc => {
+              const text = _resultText(tc.result);
+              const room = Math.min(HISTORY_RESULT_CHARS, left);
+              const shown = text.slice(0, room);
+              left -= shown.length;
+              if (shown.length === text.length) return _toolResultXml(tc, text);
+              const note = '(removed to save space; look it up again if you need it)';
+              return _toolResultXml(tc, shown ? `${shown}\n… ${note}` : note);
+          });
+          history.set(msg, `<earlier_tool_results>\nResults of the tool calls in your message above, in order. They show how things were at that time.\n${results.join('\n')}\n</earlier_tool_results>`);
+      }
+      return history;
+  }
+
   function _getSummaryceptionSummary() {
       try {
           const ctx = SillyTavern.getContext();
@@ -12235,7 +12309,9 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
           }
       }
       const limit = Math.max(1, parseInt(settings.localHistoryLimit) || 50);
-      for (const m of (session?.messages || []).slice(-limit)) {
+      const history = (session?.messages || []).slice(-limit);
+      const toolResults = buildToolResultHistory(history);
+      for (const m of history) {
           let content = m.content;
 
           const currentSwipe = m.swipes?.[m.swipeIndex || 0];
@@ -12252,6 +12328,7 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
               const outMsg = { role: apiRole, content: finalContent };
               if (apiRole === 'assistant' && m.signature) outMsg.signature = m.signature;
               messages.push(outMsg);
+              if (toolResults.has(m)) messages.push({ role: 'user', content: toolResults.get(m) });
 
               if (hasAttachedHistory) {
                   let cat = 'system_action_results';
@@ -12393,7 +12470,11 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
       }
 
       const limit = Math.max(1, parseInt(eff.localHistoryLimit) || 50);
-      const historyText = (sess?.messages || []).slice(-limit).map(m => typeof m.content === 'string' ? m.content : '').join('\n');
+      const history = (sess?.messages || []).slice(-limit);
+      const historyText = [
+          ...history.map(m => typeof m.content === 'string' ? m.content : ''),
+          ...buildToolResultHistory(history).values(),
+      ].join('\n');
       const draftText = typeof pendingUserText === 'string' ? pendingUserText : '';
 
       const baseBreakdown = await calculateTokenBreakdown(sess, eff, estimateTokens, {
@@ -12484,9 +12565,11 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
                   }
 
                   const limit = Math.max(1, parseInt(settings.localHistoryLimit) || 50);
-                  for (const m of msgs.slice(-limit)) {
+                  const history = msgs.slice(-limit);
+                  for (const m of history) {
                       totalChars += (m.content || '').length;
                   }
+                  for (const results of buildToolResultHistory(history).values()) totalChars += results.length;
 
                   totalChars += currentInput.length;
                   const count = Math.ceil(totalChars / 3.5);
@@ -21360,6 +21443,12 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
 
 
 
+  /** Swipes saved by older versions have no tool calls of their own; the message holds those of the one shown. */
+  function keepSwipeToolCalls(msg) {
+      const shown = msg.swipes?.[msg.swipeIndex || 0];
+      if (shown && shown.toolCalls === undefined) shown.toolCalls = msg.toolCalls || null;
+  }
+
   function navigateSwipe(session, msgId, dir) {
       const msg = getSwipesForMsg(session, msgId);
       if (!msg || msg.swipes.length < 2) return false;
@@ -21368,6 +21457,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
 
       _dbgAdd('SWIPE_NAVIGATE', { msgId, dir, newIdx });
 
+      keepSwipeToolCalls(msg);
       msg.swipeIndex = newIdx;
       const sw = msg.swipes[newIdx];
       msg.content = sw.content;
@@ -21376,6 +21466,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
       msg.reasoningRounds = sw.reasoningRounds || undefined;
       msg.signature = sw.signature || undefined;
       msg.cutoffReason = sw.cutoffReason || null;
+      msg.toolCalls = sw.toolCalls || undefined;
       saveSessionsToMetadata();
       updateMsgCount(session);
       return true;
@@ -22412,6 +22503,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
     handleDelete: handleDelete,
     handleEdit: handleEdit,
     handleMessageRegen: handleMessageRegen,
+    keepSwipeToolCalls: keepSwipeToolCalls,
     navigateSearch: navigateSearch,
     navigateSwipe: navigateSwipe,
     onChatChanged: onChatChanged,
@@ -23203,7 +23295,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
   /** Sends straight to the OpenAI-compatible URL from Copilot's own settings. */
   async function _callCustomEndpoint({ settings, messages, maxTokens, stream, reasoningParams, signal, onChunk }) {
       const url = (settings.customUrl || 'http://localhost:5000/v1').replace(/\/+$/, '') + '/chat/completions';
-      const payload = { model: settings.customModel || 'gpt-3.5-turbo', messages, max_tokens: maxTokens, stream };
+      const payload = { model: settings.customModel || 'gpt-3.5-turbo', messages: _withoutSignatures(messages), max_tokens: maxTokens, stream };
       if (reasoningParams.mode === 'override') {
           const { effort, budget } = reasoningParams;
           payload.reasoning_effort = effort;
@@ -23275,6 +23367,18 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
       return document.getElementById('connection_profiles')?.value || ctx.extensionSettings?.connectionManager?.selectedProfile || null;
   }
 
+  /**
+   * Whether the host can send a thought signature back to this model. Only Gemini takes them, as in
+   * SillyTavern's own chat. For other sources the host passes the field on as it is, and Claude
+   * rejects requests with fields it does not know.
+   */
+  function _takesSignatures({ chat_completion_source: source, model }) {
+      if (['makersuite', 'vertexai', 'gemini_interactions'].includes(source)) return true;
+      return ['openrouter', 'linkapi'].includes(source) && /gemini/i.test(model || '');
+  }
+
+  const _withoutSignatures = messages => messages.map(({ signature: _signature, ...message }) => message);
+
   /** Last changes to the request body, after the host has applied the preset (see request-tap.js). */
   function _adjustRequest(body, url, reasoningParams, liveFields) {
       if (url.includes('/chat-completions/generate')) {
@@ -23291,6 +23395,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
           }
           // Applying the saved preset can put the preset's own source/model back in.
           if (liveFields.chat_completion_source) Object.assign(body, liveFields);
+          if (Array.isArray(body.messages) && !_takesSignatures(body)) body.messages = _withoutSignatures(body.messages);
       }
 
       for (const key of ['custom_prompt_post_processing', 'request_image_resolution', 'request_image_aspect_ratio']) {
@@ -23325,8 +23430,12 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
       const profileId = _resolveProfileId(ctx, settings, live);
       const liveFields = settings.connectionSource === 'profile' ? {} : _liveChatCompletionFields(live);
       let diagnosis = null;
+      let keepSignature = true;
       const tap = tapRequest({
-          transform: (body, url) => _adjustRequest(body, url, reasoningParams, liveFields),
+          transform: (body, url) => {
+              _adjustRequest(body, url, reasoningParams, liveFields);
+              keepSignature = _takesSignatures(body);
+          },
           onResponse: response => { diagnosis = diagnoseResponse(response); },
       });
 
@@ -23366,9 +23475,11 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
           tap.release();
       }
 
+      // A signature this model cannot take back must not be saved: a later switch to Gemini would send it.
+      const finish = result => _withDiagnosis(keepSignature ? result : { ...result, signature: null }, diagnosis);
       const chunks = typeof response === 'function' ? response() : response;
       if (typeof chunks?.next !== 'function' && typeof chunks?.[Symbol.asyncIterator] !== 'function') {
-          return _withDiagnosis(_readWhole(response), diagnosis);
+          return finish(_readWhole(response));
       }
 
       const reply = new ReplyCollector(onChunk);
@@ -23382,7 +23493,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
           reply.add(value, false);
       }
       reply.finishReason = finishReasonOf(last);
-      return _withDiagnosis(reply.result(), diagnosis);
+      return finish(reply.result());
   }
 
   /**
@@ -23415,39 +23526,6 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
 
   // Runs the tool calls in a reply, and builds the request that continues a cut-off reply.
 
-
-  // Tool results are only shown in the UI after the turn (they are not resent to the model), so
-  // long ones are trimmed before being saved with the message.
-  const STORED_TOOL_RESULT_CHARS = 4000;
-  function _compactToolCallsForStorage(toolCalls) {
-      return toolCalls.map(tc => {
-          const copy = JSON.parse(JSON.stringify(tc));
-          const s = typeof copy.result === 'string' ? copy.result : (copy.result === undefined ? '' : JSON.stringify(copy.result));
-          if (s.length > STORED_TOOL_RESULT_CHARS) copy.result = `${s.slice(0, STORED_TOOL_RESULT_CHARS)}\n… (${(s.length - STORED_TOOL_RESULT_CHARS).toLocaleString()} more characters not saved)`;
-          return copy;
-      });
-  }
-
-  // Keep full (untruncated) tool call results in memory for recent messages so clicking Continue
-  // after a mid-thinking cutoff hands the model the exact tool outputs without re-running tools.
-  const _liveToolResultsByMsgId = new Map();
-  const MAX_CACHED_TOOL_MSGS = 15;
-  function cacheFullToolCalls(msgId, toolCalls) {
-      if (!msgId || !Array.isArray(toolCalls) || !toolCalls.length) return;
-      _liveToolResultsByMsgId.delete(msgId);
-      _liveToolResultsByMsgId.set(msgId, JSON.parse(JSON.stringify(toolCalls)));
-      while (_liveToolResultsByMsgId.size > MAX_CACHED_TOOL_MSGS) {
-          const oldest = _liveToolResultsByMsgId.keys().next().value;
-          _liveToolResultsByMsgId.delete(oldest);
-      }
-  }
-  function getFullToolCalls(msg) {
-      if (!msg) return [];
-      if (msg.id && _liveToolResultsByMsgId.has(msg.id)) {
-          return _liveToolResultsByMsgId.get(msg.id);
-      }
-      return Array.isArray(msg.toolCalls) ? msg.toolCalls : [];
-  }
 
   // Calls to run for one round: from the reply text, or, if the text has none, from the thinking
   // (e.g. a reasoning template that captured an unclosed <think> holding the call).
@@ -23567,16 +23645,11 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
           if (roundSignature) assistantTurn.signature = roundSignature;
           extraHistory.push(assistantTurn);
 
-          const toolResultsText = roundEntries.map(e => {
-              const body = typeof e.result === 'string' ? e.result : JSON.stringify(e.result, null, 2);
-              return `<tool_result name="${e.name}" status="${e.status}">\n${e.name === 'read_preset' ? protectVerbatim(body) : body}\n</tool_result>`;
-          }).join("\n");
-
           const lastRound = round === maxRounds - 1;
           const nextStep = lastRound
               ? 'This was the last tool round: further tool calls will NOT run. Do not call any more tools. Using what you have, write your complete final answer now.'
               : 'CONTINUE your response using these results. Write exactly where you left off.';
-          extraHistory.push({ role: 'user', content: `<tool_results>\n${toolResultsText}\n</tool_results>\n\n${nextStep}` });
+          extraHistory.push({ role: 'user', content: `<tool_results>\n${formatToolResults(roundEntries)}\n</tool_results>\n\n${nextStep}` });
 
           const stepNum = round + 2;
           const thinkingText = document.getElementById('scp-thinking-text');
@@ -23719,11 +23792,6 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
           return `<interrupted_thinking>\n${trimmed}\n</interrupted_thinking>`;
       };
 
-      const buildToolResultsXml = () => fullToolCalls.map(e => {
-          const body = typeof e.result === 'string' ? e.result : JSON.stringify(e.result, null, 2);
-          return `<tool_result name="${e.name}" status="${e.status || 'done'}">\n${e.name === 'read_preset' ? protectVerbatim(body) : body}\n</tool_result>`;
-      }).join('\n');
-
       const buildToolCallsEcho = () => fullToolCalls.map(tc =>
           '```tool_call\n' + JSON.stringify({ name: tc.name, input: tc.input || {} }) + '\n```'
       ).join('\n');
@@ -23745,7 +23813,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
           if (targetMsg.signature) callTurn.signature = targetMsg.signature;
           tempMsgs.push(callTurn);
 
-          const toolResultsBlock = `<tool_results>\n${buildToolResultsXml()}\n</tool_results>`;
+          const toolResultsBlock = `<tool_results>\n${formatToolResults(fullToolCalls)}\n</tool_results>`;
           if (wasThinkingCutoff || !visibleAnswer) {
               const parts = [toolResultsBlock];
               const thinkBlock = buildThinkingSnippet();
@@ -23880,6 +23948,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
       reasoningRounds: msg.reasoningRounds || undefined,
       signature: msg.signature || undefined,
       cutoffReason: msg.cutoffReason || null,
+      toolCalls: msg.toolCalls || null,
   });
 
   function _reportFailure(err, what) {
@@ -24222,7 +24291,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
 
       msg.swipes.push({ content: '', reasoning: null, reasoningMs: null });
       msg.swipeIndex = msg.swipes.length - 1;
-      Object.assign(msg, { content: '', reasoning: null, reasoningMs: null, reasoningRounds: undefined });
+      Object.assign(msg, { content: '', reasoning: null, reasoningMs: null, reasoningRounds: undefined, signature: undefined, toolCalls: undefined });
       saveSessionsToMetadata();
       updateSwipeBar(wrapEl, session, msg.id);
 
@@ -24248,6 +24317,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
           msg.swipes = [_swipeOf(msg)];
           msg.swipeIndex = 0;
       }
+      keepSwipeToolCalls(msg);
 
       state.generating = true;
       state.activeToolCalls = [];
@@ -24295,8 +24365,8 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
               signature: result.signature || undefined,
               cutoffReason: onlyThought ? 'thinking' : (hitMaxTokens ? 'max_tokens' : null),
           });
-          msg.swipes[msg.swipeIndex] = _swipeOf(msg);
           if (!_attachToolCalls(msg)) msg.toolCalls = undefined;
+          msg.swipes[msg.swipeIndex] = _swipeOf(msg);
           state.activeToolCalls = [];
           show();
 
@@ -26278,12 +26348,14 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
     buildContinuationRequest: buildContinuationRequest,
     buildMacroContextBlock: buildMacroContextBlock,
     buildSystemContent: buildSystemContent,
+    buildToolResultHistory: buildToolResultHistory,
     buildUserPersonaPromptBlock: buildUserPersonaPromptBlock,
     cacheFullToolCalls: cacheFullToolCalls,
     callGenerate: callGenerate,
     deepExtract: deepExtract,
     estimateTokens: estimateTokens,
     formatPayloadAsText: formatPayloadAsText,
+    formatToolResults: formatToolResults,
     getFullToolCalls: getFullToolCalls,
     getMainChatSlice: getMainChatSlice,
     getPayloadTokenBreakdown: getPayloadTokenBreakdown,
