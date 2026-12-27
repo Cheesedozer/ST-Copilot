@@ -147,13 +147,13 @@ test('search_lorebook_entries paginates matches and supports regex & filters', a
     assert.equal(p3.hasMore, false);
 });
 
-test('get_lorebook_entries fetches up to 20 entries with full ST settings and reports missing UIDs', async () => {
+test('get_lorebook_entries fetches up to 100 entries with full ST settings and reports missing UIDs', async () => {
     const books = { BigWorld: makeBigLorebook(500) };
     setupLorebookHost(books);
 
-    const uids = Array.from({ length: 25 }, (_, i) => i);
+    const uids = Array.from({ length: 120 }, (_, i) => i);
     const res = await executeTool('get_lorebook_entries', { book_name: 'BigWorld', uids });
-    assert.equal(res.entries.length, 20);
+    assert.equal(res.entries.length, 100);
     assert.equal(res.truncated, true);
     assert.ok(res.entries[0].content.includes('Detailed lore paragraph for entry 0'));
     assert.equal(res.entries[7].outlet, true);

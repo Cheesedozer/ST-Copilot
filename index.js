@@ -1043,13 +1043,13 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
               name: 'get_lorebook_entries',
               label: 'Read Lorebook Entries',
               icon: 'fa-file-lines',
-              description: 'Fetch full content and all SillyTavern settings (order, depth, position, probability, sticky, cooldown, delay, triggers) for up to 20 entries by UID from any lorebook.',
+              description: 'Fetch full content and all SillyTavern settings (order, depth, position, probability, sticky, cooldown, delay, triggers) for up to 100 entries by UID from any lorebook.',
               settingKey: 'toolsEnabled_get_lorebook_entries',
               schema: {
                   type: 'object',
                   properties: {
                       book_name: { type: 'string', description: 'Exact lorebook name' },
-                      uids: { type: 'array', items: { type: 'number' }, description: 'Array of entry UIDs to fetch (max 20)' },
+                      uids: { type: 'array', items: { type: 'number' }, description: 'Array of entry UIDs to fetch (max 100)' },
                   },
                   required: ['book_name', 'uids'],
               },
@@ -11637,13 +11637,15 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
       };
   }
 
+  // Also stated in the tool description in constants.js.
+  const MAX_ENTRIES_PER_CALL = 100;
   async function getLorebookEntries(toolInput) {
       const requested = String(toolInput?.book_name || '').trim();
       const bookName = resolveBookName(requested);
       if (!bookName) return { error: 'book_name is required.' };
       const rawUids = Array.isArray(toolInput?.uids) ? toolInput.uids : (toolInput?.uid !== undefined ? [toolInput.uid] : []);
-      if (!rawUids.length) return { error: 'uids array is required (max 20).' };
-      const cappedUids = rawUids.slice(0, 20);
+      if (!rawUids.length) return { error: `uids array is required (max ${MAX_ENTRIES_PER_CALL}).` };
+      const cappedUids = rawUids.slice(0, MAX_ENTRIES_PER_CALL);
       const data = await fetchWorldInfoBook(bookName).catch(() => null);
       if (!data) return { error: `Lorebook "${requested}" not found.` };
 
@@ -11685,7 +11687,7 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
           displayName: getDisplayName(bookName),
           entries,
           notFound,
-          truncated: rawUids.length > 20,
+          truncated: rawUids.length > MAX_ENTRIES_PER_CALL,
       };
   }
 
