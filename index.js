@@ -2764,6 +2764,8 @@ To call a tool, output a \`tool_call\` block. The result is returned to you, and
           toolsEnabled: true,
           toolsSystemPrompt: '',
           toolsMaxRounds: 5,
+          toolResultChars: 8000,
+          toolHistoryChars: 32000,
           toolsEnabled_search_chat: true,
           toolsEnabled_search_lorebook: true,
           toolsEnabled_get_lorebooks: true,
@@ -7346,41 +7348,28 @@ ${PRESET_CHANGES_FORMAT}
       return problems;
   }
 
-  function _mergeContent(baseText, atts) {
-      if (!atts || !atts.length) return baseText;
-      // Attachment text is wrapped as verbatim so macro/outlet expansion never touches it.
-      const textParts = atts.filter(a => a.textContent).map(a => protectVerbatim(
-          a.isTextFile || !a.sendAsText ? `[Attached file "${a.name}"]\n${a.textContent}\n[End of attached file "${a.name}"]` : a.textContent
-      ));
-      const textPrefix = textParts.join('\n\n');
-      
-      let combinedText = '';
-      if (textPrefix && baseText) combinedText = `${textPrefix}\n\n${baseText}`;
-      else if (textPrefix) combinedText = textPrefix;
-      else combinedText = baseText;
-      
-      const imgBlocks = atts.filter(a => a.isImage && !a.sendAsText).map(a => ({ type: 'image_url', image_url: { url: a.dataUrl } }));
-      
-      if (imgBlocks.length > 0) {
-          return [...imgBlocks, { type: 'text', text: combinedText }];
-      }
-      return combinedText;
-  }
-
   // Stored tool results, and how they are shown to the model in later turns.
 
 
-  // Long results are trimmed before being saved with the message.
-  const STORED_TOOL_RESULT_CHARS = 4000;
-  // Limits for results of earlier replies that are sent again. The newest replies are served first.
-  const HISTORY_RESULT_CHARS = 8000;
-  const HISTORY_TOTAL_CHARS = 32000;
+  // Limits for results of earlier replies that are sent again. 0 means no limit. Results of the reply
+  // being written are never cut.
+  const DEFAULT_TOOL_RESULT_CHARS = 8000;
+  const DEFAULT_TOOL_HISTORY_CHARS = 32000;
 
-  function _compactToolCallsForStorage(toolCalls) {
+  /** Reads a limit setting: 0 is no limit, and anything unusable is the default. */
+  function parseCharLimit(value, fallback) {
+      const n = parseInt(value);
+      return n >= 0 ? n : fallback;
+  }
+  const _limitOf = (value, fallback) => parseCharLimit(value, fallback) || Infinity;
+
+  /** Copies tool calls for saving. A result is saved as far as it can be sent again later. */
+  function _compactToolCallsForStorage(toolCalls, settings = {}) {
+      const limit = _limitOf(settings.toolResultChars, DEFAULT_TOOL_RESULT_CHARS);
       return toolCalls.map(tc => {
           const copy = JSON.parse(JSON.stringify(tc));
           const s = typeof copy.result === 'string' ? copy.result : (copy.result === undefined ? '' : JSON.stringify(copy.result));
-          if (s.length > STORED_TOOL_RESULT_CHARS) copy.result = `${s.slice(0, STORED_TOOL_RESULT_CHARS)}\n… (${(s.length - STORED_TOOL_RESULT_CHARS).toLocaleString()} more characters not saved)`;
+          if (s.length > limit) copy.result = `${s.slice(0, limit)}\n… (${(s.length - limit).toLocaleString()} more characters not saved)`;
           return copy;
       });
   }
@@ -7417,19 +7406,22 @@ ${PRESET_CHANGES_FORMAT}
   /**
    * Results of tool calls made in earlier replies, as text to send after each of those replies.
    * Without them the model sees its own calls and conclusions, but not what the tools returned.
+   * The newest replies are served first when the total limit is reached.
    * @param {object[]} messages Session messages that are being sent
+   * @param {{ toolResultChars?: number, toolHistoryChars?: number }} [settings]
    * @returns {Map<object, string>}
    */
-  function buildToolResultHistory(messages) {
+  function buildToolResultHistory(messages, settings = {}) {
       const history = new Map();
-      let left = HISTORY_TOTAL_CHARS;
+      const perResult = _limitOf(settings.toolResultChars, DEFAULT_TOOL_RESULT_CHARS);
+      let left = _limitOf(settings.toolHistoryChars, DEFAULT_TOOL_HISTORY_CHARS);
       for (const msg of [...messages].reverse()) {
           if (msg.role !== 'assistant') continue;
           const calls = getFullToolCalls(msg);
           if (!calls.length) continue;
           const results = calls.map(tc => {
               const text = _resultText(tc.result);
-              const room = Math.min(HISTORY_RESULT_CHARS, left);
+              const room = Math.min(perResult, left);
               const shown = text.slice(0, room);
               left -= shown.length;
               if (shown.length === text.length) return _toolResultXml(tc, text);
@@ -7439,6 +7431,27 @@ ${PRESET_CHANGES_FORMAT}
           history.set(msg, `<earlier_tool_results>\nResults of the tool calls in your message above, in order. They show how things were at that time.\n${results.join('\n')}\n</earlier_tool_results>`);
       }
       return history;
+  }
+
+  function _mergeContent(baseText, atts) {
+      if (!atts || !atts.length) return baseText;
+      // Attachment text is wrapped as verbatim so macro/outlet expansion never touches it.
+      const textParts = atts.filter(a => a.textContent).map(a => protectVerbatim(
+          a.isTextFile || !a.sendAsText ? `[Attached file "${a.name}"]\n${a.textContent}\n[End of attached file "${a.name}"]` : a.textContent
+      ));
+      const textPrefix = textParts.join('\n\n');
+      
+      let combinedText = '';
+      if (textPrefix && baseText) combinedText = `${textPrefix}\n\n${baseText}`;
+      else if (textPrefix) combinedText = textPrefix;
+      else combinedText = baseText;
+      
+      const imgBlocks = atts.filter(a => a.isImage && !a.sendAsText).map(a => ({ type: 'image_url', image_url: { url: a.dataUrl } }));
+      
+      if (imgBlocks.length > 0) {
+          return [...imgBlocks, { type: 'text', text: combinedText }];
+      }
+      return combinedText;
   }
 
   function _getSummaryceptionSummary() {
@@ -12310,7 +12323,7 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
       }
       const limit = Math.max(1, parseInt(settings.localHistoryLimit) || 50);
       const history = (session?.messages || []).slice(-limit);
-      const toolResults = buildToolResultHistory(history);
+      const toolResults = buildToolResultHistory(history, settings);
       for (const m of history) {
           let content = m.content;
 
@@ -12473,7 +12486,7 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
       const history = (sess?.messages || []).slice(-limit);
       const historyText = [
           ...history.map(m => typeof m.content === 'string' ? m.content : ''),
-          ...buildToolResultHistory(history).values(),
+          ...buildToolResultHistory(history, eff).values(),
       ].join('\n');
       const draftText = typeof pendingUserText === 'string' ? pendingUserText : '';
 
@@ -12569,7 +12582,7 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
                   for (const m of history) {
                       totalChars += (m.content || '').length;
                   }
-                  for (const results of buildToolResultHistory(history).values()) totalChars += results.length;
+                  for (const results of buildToolResultHistory(history, settings).values()) totalChars += results.length;
 
                   totalChars += currentInput.length;
                   const count = Math.ceil(totalChars / 3.5);
@@ -12840,6 +12853,10 @@ ${hasScenarioNotes ? PERSONA_SCENARIO_NOTES_FORMAT_BLOCK : PERSONA_FORMAT_BLOCK}
       { key: 'toolsEnabled', stId: 'scp-tools-enabled', spId: 'scp-sp-tools-enabled', type: 'checkbox', updCtx: true },
       { key: 'toolsMaxRounds', stId: null, spId: 'scp-sp-tools-max-rounds', type: 'input',
         fromSetting: s => s.toolsMaxRounds ?? 5, toVal: v => parseInt(v) || 5 },
+      { key: 'toolResultChars', stId: null, spId: 'scp-sp-tool-result-chars', type: 'input', updCtx: true,
+        toVal: v => parseCharLimit(v, DEFAULT_TOOL_RESULT_CHARS) },
+      { key: 'toolHistoryChars', stId: null, spId: 'scp-sp-tool-history-chars', type: 'input', updCtx: true,
+        toVal: v => parseCharLimit(v, DEFAULT_TOOL_HISTORY_CHARS) },
       { key: 'toolsSystemPrompt', stId: null, spId: 'scp-sp-tools-prompt', type: 'textarea', updCtx: true,
         fromSetting: s => (typeof s.toolsSystemPrompt === 'string' && s.toolsSystemPrompt.trim()) ? s.toolsSystemPrompt : DEFAULT_TOOLS_PROMPT,
         toVal: v => (!v.trim() || v.trim() === DEFAULT_TOOLS_PROMPT.trim()) ? '' : v },
@@ -18908,6 +18925,8 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
       const setV = (id, val) => { const el = document.getElementById(id); if (el) el.value = val ?? ''; };
       setC('scp-sp-tools-enabled', s.toolsEnabled);
       setV('scp-sp-tools-max-rounds', s.toolsMaxRounds ?? 5);
+      setV('scp-sp-tool-result-chars', s.toolResultChars);
+      setV('scp-sp-tool-history-chars', s.toolHistoryChars);
 
       const streamingOff = s.forceStreaming === 'off';
 
@@ -23936,7 +23955,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
   function _attachToolCalls(msg) {
       if (!state.activeToolCalls.length) return false;
       cacheFullToolCalls(msg.id, state.activeToolCalls);
-      msg.toolCalls = _compactToolCallsForStorage(state.activeToolCalls);
+      msg.toolCalls = _compactToolCallsForStorage(state.activeToolCalls, getEffectiveSettings());
       return true;
   }
 
@@ -26339,6 +26358,8 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
 
   var api = /*#__PURE__*/Object.freeze({
     __proto__: null,
+    DEFAULT_TOOL_HISTORY_CHARS: DEFAULT_TOOL_HISTORY_CHARS,
+    DEFAULT_TOOL_RESULT_CHARS: DEFAULT_TOOL_RESULT_CHARS,
     _buildAiContextForHistoryMsg: _buildAiContextForHistoryMsg,
     _compactToolCallsForStorage: _compactToolCallsForStorage,
     _getLiveConnection: _getLiveConnection,
@@ -26359,6 +26380,7 @@ ${tc.result !== undefined ? `<div class="scp-tool-call-section-label" style="mar
     getFullToolCalls: getFullToolCalls,
     getMainChatSlice: getMainChatSlice,
     getPayloadTokenBreakdown: getPayloadTokenBreakdown,
+    parseCharLimit: parseCharLimit,
     regenerateSwipe: regenerateSwipe,
     registerPersonaPromptBuilder: registerPersonaPromptBuilder,
     resolveReasoningParams: resolveReasoningParams,

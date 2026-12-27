@@ -78,7 +78,7 @@ export function updateMsgCount(session) {
                 for (const m of history) {
                     totalChars += (m.content || '').length;
                 }
-                for (const results of buildToolResultHistory(history).values()) totalChars += results.length;
+                for (const results of buildToolResultHistory(history, settings).values()) totalChars += results.length;
 
                 totalChars += currentInput.length;
                 const count = Math.ceil(totalChars / 3.5);

@@ -97,6 +97,8 @@ export function setupToolsSettingsUI() {
     const setV = (id, val) => { const el = document.getElementById(id); if (el) el.value = val ?? ''; };
     setC('scp-sp-tools-enabled', s.toolsEnabled);
     setV('scp-sp-tools-max-rounds', s.toolsMaxRounds ?? 5);
+    setV('scp-sp-tool-result-chars', s.toolResultChars);
+    setV('scp-sp-tool-history-chars', s.toolHistoryChars);
 
     const streamingOff = s.forceStreaming === 'off';
 

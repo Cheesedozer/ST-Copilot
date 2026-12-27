@@ -271,7 +271,7 @@ export async function assembleMessages(session, settings, pendingUserText, pendi
     }
     const limit = Math.max(1, parseInt(settings.localHistoryLimit) || 50);
     const history = (session?.messages || []).slice(-limit);
-    const toolResults = buildToolResultHistory(history);
+    const toolResults = buildToolResultHistory(history, settings);
     for (const m of history) {
         let content = m.content;
 
@@ -434,7 +434,7 @@ export async function getPayloadTokenBreakdown(session = null, settings = null, 
     const history = (sess?.messages || []).slice(-limit);
     const historyText = [
         ...history.map(m => typeof m.content === 'string' ? m.content : ''),
-        ...buildToolResultHistory(history).values(),
+        ...buildToolResultHistory(history, eff).values(),
     ].join('\n');
     const draftText = typeof pendingUserText === 'string' ? pendingUserText : '';
 

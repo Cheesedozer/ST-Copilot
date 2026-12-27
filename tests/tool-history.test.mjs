@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 globalThis.document = globalThis.document || { getElementById: () => null };
-const { assembleMessages, buildToolResultHistory, cacheFullToolCalls, callGenerate, getFullToolCalls } = await import('../src/api.js');
+const { assembleMessages, buildToolResultHistory, _compactToolCallsForStorage, parseCharLimit, cacheFullToolCalls, callGenerate, getFullToolCalls } = await import('../src/api.js');
 const { navigateSwipe } = await import('../src/ui/ui-chat.js?real');
 
 const call = (id, result, name = 'search_chat') => ({ id, name, input: {}, status: 'done', result });
@@ -30,6 +30,22 @@ test('results are limited, newest reply first, and removed ones are marked', () 
     assert.ok(!history.get(messages[0]).includes('00'));
     assert.match(history.get(messages[0]), /<tool_result name="search_chat" status="done">\n\(removed to save space/);
     assert.ok([...history.values()].join('').length < 36000);
+});
+
+test('the limits can be changed, and 0 sends and saves everything', () => {
+    const messages = Array.from({ length: 6 }, (_, i) => reply(`n${i}`, [call(`d${i}`, String(i).repeat(50000))]));
+    const all = [...buildToolResultHistory(messages, { toolResultChars: 0, toolHistoryChars: 0 }).values()].join('');
+    for (let i = 0; i < 6; i++) assert.ok(all.includes(String(i).repeat(50000)));
+    assert.doesNotMatch(all, /removed to save space/);
+
+    const small = buildToolResultHistory(messages, { toolResultChars: 10, toolHistoryChars: 0 }).get(messages[0]);
+    assert.match(small, /\n0{10}\n… \(removed/);
+
+    const saved = settings => _compactToolCallsForStorage(messages[0].toolCalls, settings)[0].result;
+    assert.equal(saved({ toolResultChars: 0 }).length, 50000);
+    assert.match(saved({}), /42,000 more characters not saved/);
+
+    assert.deepEqual(['0', '500', '', '-5'].map(v => parseCharLimit(v, 8000)), [0, 500, 8000, 8000]);
 });
 
 test('an unfinished call says so', () => {
